@@ -351,10 +351,10 @@ class Codify(unittest.TestCase):
         policy.write_text(policy.read_text() + "const headers = { Authorization: 'Bearer %s' };\n" % DEMO_JWT)
         plan = codify.plan(self.root, RUN)
         self.assertEqual(sorted(r["file"] for r in plan["refused"]), ["tests/e2e/deep-qa/policy.ts", "tests/e2e/deep-qa/specs/checkout.spec.ts"])     # no spec runs without its policy
-        self.assertEqual([f["dst"] for f in plan["files"]], ["tests/hurl/deep-qa/orders.hurl"])
+        self.assertEqual([f["dst"] for f in copied(plan)], ["tests/hurl/deep-qa/orders.hurl"])
         self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
         self.assertNotIn(DEMO_JWT, self.err + self.out)
-        self.assertEqual(self.committed(), ["tests/hurl/deep-qa/orders.hurl"])
+        self.assertEqual(without_companions(self.committed()), ["tests/hurl/deep-qa/orders.hurl"])
 
     def test_a_hurl_flow_with_a_reference_is_codified_and_a_literal_next_to_one_is_not(self):
         flow = self.run_dir / "api/flows/orders.hurl"
@@ -764,7 +764,7 @@ class Codify(unittest.TestCase):
         self.assertEqual(self.main("write", "--run", RUN, "--dir", str(pulled), "--yes"), 0, self.err)
         self.assertEqual(self.committed(), ["tests/hurl/deep-qa/orders.hurl"])                          # the policy and the spec that needs it stay out
         document = json.loads((self.root / ".deep-qa/codify" / (RUN + ".json")).read_text())
-        self.assertEqual([f["dst"] for f in document["files"]], ["tests/hurl/deep-qa/orders.hurl"])
+        self.assertEqual([f["dst"] for f in copied(document)], ["tests/hurl/deep-qa/orders.hurl"])
         self.assertNotIn(DEMO_JWT, self.out + self.err)
 
     def test_an_existing_record_is_refused_before_git_is_touched(self):
@@ -1676,7 +1676,7 @@ class Maestro(unittest.TestCase):
                               if r["flow"] == "login"], [("login", True, True)], literal)             # the plan says which flow and why
             self.assertEqual(self.dsts(), [".maestro/deep-qa/checkout.yaml", ".maestro/deep-qa/helpers/enter.yaml"], literal)
             self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, (literal, self.err))      # the flow with the literal is left out, the others are written
-            self.assertEqual(sorted(git(self.root, "show", "--name-only", "--format=", "deep-qa/" + RUN).split()), [".maestro/deep-qa/checkout.yaml", ".maestro/deep-qa/helpers/enter.yaml"], literal)
+            self.assertEqual(without_companions(sorted(git(self.root, "show", "--name-only", "--format=", "deep-qa/" + RUN).split())), [".maestro/deep-qa/checkout.yaml", ".maestro/deep-qa/helpers/enter.yaml"], literal)
             self.assertNotIn(SECRET_VALUE, self.err + self.out)
             self.assertNotIn("example-not-a-token", self.err + self.out)
             git(self.root, "worktree", "remove", "--force", str(self.root / ".deep-qa/codify" / RUN))
@@ -2904,7 +2904,7 @@ class RefusedFiles(unittest.TestCase):
         self.assertIn("specs/helpers/data.ts", reasons[self.BASE + "/specs/checkout.spec.ts"])        # a spec says which refused file it imports
         self.assertNotIn(DEMO_JWT, json.dumps(plan))
         dsts = sorted(f["dst"] for f in plan["files"])
-        self.assertEqual(dsts, [self.BASE + "/deep-qa-fixture.ts", self.BASE + "/policy.ts", self.BASE + "/specs/profile.spec.ts", "tests/hurl/deep-qa/orders.hurl"])
+        self.assertEqual(without_companions(dsts), [self.BASE + "/deep-qa-fixture.ts", self.BASE + "/policy.ts", self.BASE + "/specs/profile.spec.ts", "tests/hurl/deep-qa/orders.hurl"])
         self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
         self.assertEqual(self.committed(), dsts)                                                       # write writes what plan listed, nothing more
         self.assertEqual(json.loads(self.out)["refused"], plan["refused"])
@@ -2917,22 +2917,23 @@ class RefusedFiles(unittest.TestCase):
         plan = codify.plan(self.root, RUN)
         self.assertEqual([r["file"] for r in plan["refused"]], ["tests/hurl/deep-qa/orders.hurl"])
         self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
-        self.assertEqual(self.committed(), [self.BASE + "/deep-qa-fixture.ts", self.BASE + "/policy.ts", self.BASE + "/specs/checkout.spec.ts", self.BASE + "/specs/helpers/data.ts",
-                                            self.BASE + "/specs/helpers/login.ts", self.BASE + "/specs/profile.spec.ts"])
+        self.assertEqual(without_companions(self.committed()), [self.BASE + "/deep-qa-fixture.ts", self.BASE + "/policy.ts", self.BASE + "/specs/checkout.spec.ts", self.BASE + "/specs/helpers/data.ts",
+                                                                self.BASE + "/specs/helpers/login.ts", self.BASE + "/specs/profile.spec.ts"])
 
     def test_a_refused_fixture_or_policy_refuses_every_spec_and_the_files_only_they_needed_are_not_written(self):
         self.put("web/project/policy.ts", (ASSETS / "policy.ts").read_text() + "export const leak = '%s';\n" % SECRET_VALUE)
         plan = codify.plan(self.root, RUN)
         self.assertEqual(sorted(r["file"] for r in plan["refused"]), [self.BASE + "/policy.ts", self.BASE + "/specs/checkout.spec.ts", self.BASE + "/specs/profile.spec.ts"])
-        self.assertEqual([f["dst"] for f in plan["files"]], ["tests/hurl/deep-qa/orders.hurl"])      # no fixture, policy or helper without a spec that uses it
+        self.assertEqual([f["dst"] for f in copied(plan)], ["tests/hurl/deep-qa/orders.hurl"])      # no fixture, policy or helper without a spec that uses it
         self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
-        self.assertEqual(self.committed(), ["tests/hurl/deep-qa/orders.hurl"])
+        self.assertEqual(without_companions(self.committed()), ["tests/hurl/deep-qa/orders.hurl"])
+        self.assertNotIn(self.BASE + "/playwright.deep-qa.config.ts", self.committed())               # no spec is left, so no Playwright config for them; RUNNING.md still tells how to run the Hurl file
 
     def test_a_helper_only_a_refused_spec_needs_is_not_written(self):
         self.put("web/project/specs/checkout.spec.ts", "import { test } from '../deep-qa-fixture';\nimport { login } from './helpers/login';\nconst t = { token: '%s' };\n" % DEMO_ISSUED)
         plan = codify.plan(self.root, RUN)
         self.assertEqual([r["file"] for r in plan["refused"]], [self.BASE + "/specs/checkout.spec.ts"])
-        self.assertEqual(sorted(f["dst"] for f in plan["files"]), [self.BASE + "/deep-qa-fixture.ts", self.BASE + "/policy.ts", self.BASE + "/specs/profile.spec.ts", "tests/hurl/deep-qa/orders.hurl"])
+        self.assertEqual(sorted(f["dst"] for f in copied(plan)), [self.BASE + "/deep-qa-fixture.ts", self.BASE + "/policy.ts", self.BASE + "/specs/profile.spec.ts", "tests/hurl/deep-qa/orders.hurl"])
 
     def test_when_every_file_is_refused_write_says_nothing_to_codify_and_names_the_refused_files(self):
         for rel in ("web/project/specs/checkout.spec.ts", "web/project/specs/profile.spec.ts"):
@@ -2973,7 +2974,35 @@ class RefusedFiles(unittest.TestCase):
     def test_plan_reports_nothing_refused_for_a_clean_run(self):
         plan = codify.plan(self.root, RUN)
         self.assertEqual(plan["refused"], [])
-        self.assertEqual(len(plan["files"]), 7)
+        self.assertEqual(len(copied(plan)), 7)
+
+    # ---- pilot fix lane codify3 after codify2: the two companions beside refused files
+
+    def test_a_write_that_makes_both_companions_passes_the_check_of_the_bytes_it_writes(self):
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(sorted(f["dst"] for f in plan["files"] if companion(f["dst"])), ["deep-qa/RUNNING.md", self.BASE + "/playwright.deep-qa.config.ts"])
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertEqual(sorted(n for n in self.committed() if companion(n)), ["deep-qa/RUNNING.md", self.BASE + "/playwright.deep-qa.config.ts"])
+        self.assertNotIn("looks like a secret", self.err)
+
+    def test_running_md_names_a_refused_hurl_file_and_a_refused_spec_with_their_reasons(self):
+        self.put("api/flows/orders.hurl", "GET {{base_url}}/orders\nAuthorization: Bearer %s\nHTTP 200\n" % DEMO_HEX)
+        self.put("web/project/specs/profile.spec.ts", "import { test } from '../deep-qa-fixture';\nconst t = { token: '%s' };\n" % DEMO_ISSUED)
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(sorted(r["file"] for r in plan["refused"]), [self.BASE + "/specs/profile.spec.ts", "tests/hurl/deep-qa/orders.hurl"])
+        left = codify._left_out(plan, self.BASE)
+        self.assertEqual(sorted(left), ["api", "web"])
+        self.assertTrue(left["api"][0].startswith("tests/hurl/deep-qa/orders.hurl: "))
+        self.assertTrue(left["web"][0].startswith(self.BASE + "/specs/profile.spec.ts: "))
+        self.assertNotIn("None", " ".join(left["api"] + left["web"]))
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        text = git(self.root, "show", "deep-qa/%s:deep-qa/RUNNING.md" % RUN)
+        section = text.split("## What was not generated, and why")[1]
+        self.assertIn("`api`: nothing was generated: tests/hurl/deep-qa/orders.hurl: ", section)
+        self.assertIn("`web`: some files were left out: %s/specs/profile.spec.ts: " % self.BASE, section)
+        self.assertNotIn("None:", section)
+        for value in (DEMO_HEX, DEMO_ISSUED):
+            self.assertNotIn(value, text)
 
 
 # ---------------------------------------------------------------- plan 6, pilot fix lane codify3: the branch says how to run itself

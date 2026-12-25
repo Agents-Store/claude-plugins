@@ -771,13 +771,18 @@ def _layer_of(item: Mapping[str, str], base: str) -> Optional[str]:
     return None
 
 
-def _left_out(plan: Mapping[str, Any]) -> Dict[str, List[str]]:
-    """`{layer: ["name: reason", ...]}` of everything the plan names as left out, in the words the run gave."""
+def _left_out(plan: Mapping[str, Any], base: str = "") -> Dict[str, List[str]]:
+    """`{layer: ["name: reason", ...]}` of everything the plan names as left out, in the words the run gave. A `refused` row has one of two shapes: `{flow, reason}` for a Maestro flow (layer: its surface, `mobile`
+    when the row does not say) and `{file, reason}` for any other file the secret check or an import turned down (layer: the one its destination belongs to, `web` for the fixture and the policy)."""
     left: Dict[str, List[str]] = {}
     for row in plan["web"]["not_passed"]:
         left.setdefault("web", []).append("%s: %s" % (_t(row.get("flow"), 80), _t(row.get("reason"), 200)))
     for row in plan["refused"]:
-        left.setdefault("mobile", []).append("%s: %s" % (_t(row.get("flow"), 80), _t(row.get("reason"), 200)))
+        if "file" in row:
+            layer = _layer_of({"dst": str(row["file"])}, base) or "web"
+            left.setdefault(layer, []).append("%s: %s" % (_t(row["file"], 120), _t(row.get("reason"), 200)))
+        else:
+            left.setdefault("mobile", []).append("%s: %s" % (_t(row.get("flow"), 80), _t(row.get("reason"), 200)))
     for row in plan["mcp"]["unsupported"]:
         left.setdefault("mcp", []).append("%s: %s" % (_t(row.get("target"), 80), _t(row.get("reason"), 300)))
     for row in plan["bats"]["not_passed"]:
@@ -949,7 +954,7 @@ def _running_text(root: Path, run_dir: Path, run_id: str, document: Mapping[str,
     out += [""]
 
     # what was not generated
-    left = _left_out(plan)
+    left = _left_out(plan, base)
     produced = {("mobile" if layer in flows.MOBILE_SURFACES else layer) for layer in layers}
     wanted = {("mobile" if f["surface"] in flows.MOBILE_SURFACES else f["surface"]) for f in document["flows"] if f["surface"] != "security"} | set(left)
     out += ["## What was not generated, and why", ""]
@@ -1546,7 +1551,7 @@ def _plan(root: Path, run_id: str, folder: Optional[str], mcp_framework: Optiona
     pins.update(bats_pins_found)
     pins.update(telegram_deps)
     warnings: List[str] = []
-    if specs:
+    if any("%s/%s" % (base, spec) in listed for spec in specs):          # a spec that was refused leaves no config behind
         config_dst = "%s/%s" % (base, CONFIG_NAME)
         _companion(run_dir, held, CONFIG_NAME, _playwright_config(config_dst, run_id), config_dst, add)
     branch = BRANCH_PREFIX + run_id
