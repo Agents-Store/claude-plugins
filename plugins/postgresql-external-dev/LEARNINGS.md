@@ -38,3 +38,11 @@
 **Root cause:** Upstream releases after the last review.
 **Severity:** Minor
 **Sources:** mcp-toolbox release notes v1.19.0 and v1.20.0, pull request 4449, `internal/prebuiltconfigs/tools/postgres.yaml` at v1.20.0; PostgREST release notes v16.7 and v16.8, pull request 5451.
+
+## 2026-12-25 — refresh: Toolbox 1.21.0, PostgREST 18.0, NocoDB 2026.12.0
+
+**Problem:** PostgREST 18.0 changes behaviour the reference described: `count=planned` and `count=estimated` now fail with `PGRST130` by default, the legacy embed target names are off, the old `jwt-role-claim-key` syntax is removed and PostgreSQL 14 is dropped. NocoDB 2026.12.0 added a narrow allow-list for private-network databases and changed what Meta Sync does with column types and link names; the plugin did not mention that NocoDB refuses private database hosts at all, or the 2026-12-16 NocoDB Cloud incident. Toolbox 1.21.0 is a hardening release and counts partitioned tables in `list_schemas`.
+**Fix:** Added "Upgrading to 18" and corrected the `count` row in `postgrest-api`; added the private-network and incident notes to `compatible-platforms` and the Meta Sync note to `modify-schema`; updated the Toolbox notes in `postgres-mcp-tools`; moved the alignment pins. PostgREST 18.0 was run in throwaway containers on PostgreSQL 17 (and started against PostgreSQL 14 to see the refusal). The prebuilt `postgres` config of Toolbox 1.21.0 is identical to 1.20.0, and NocoDB's `PgUi.ts` type mapping is identical in 2026.11.0 and 2026.12.0.
+**Root cause:** Upstream releases after the last review; the private-network check was missed by earlier reviews.
+**Severity:** Major
+**Sources:** mcp-toolbox release notes v1.21.0 and `internal/prebuiltconfigs/tools/postgres.yaml`; PostgREST release notes v18.0; NocoDB release notes 2026.12.0, `packages/nocodb/src/utils/ssrf.ts`, docs page Sync with Data Source and the 2026-12-16 incident report.
