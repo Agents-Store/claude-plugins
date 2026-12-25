@@ -121,6 +121,8 @@ the matrix, and log in again after `sandbox.py reset` of the whole sandbox or wh
   Between groups run `own` again for the owners of the next group (an `own` clears only that owner's flag); a rerun that sent nothing
   keeps the earlier row. So a full `run --writes` sends the first write group only: run the others with `--cell` after `own`.
   `check` is never refused for a stale owner: its own existence check says whether the object is there.
+  The `run` summary says how much was left out: `stale_groups_skipped` counts the groups (an operation on one owner's object) that were not sent, and a line in `notes` prints the exact
+  command for each owner's object (`role_matrix.py own --run RUN --role ROLE --operation 'OPERATION' --id <ID>`, the id being the one the sandbox holds now; at most five, then how many more).
 - **Candidates.** `candidates/api-matrix.json`, `API-` ids built as the other importers build them, oracle `bola` (a read), `bfla` (a
   write, CWE-285) or `ignored-auth` (anonymous). Evidence under `evidence/api/role-matrix/`: the owner's and the actor's status and a
   masked excerpt of at most 2000 characters of each response (for a write, the "owner" is the existence read). Without `--body` a

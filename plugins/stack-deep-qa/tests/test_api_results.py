@@ -268,7 +268,7 @@ class RealShapes(Base):
         self.assertEqual(api_results._invocation(d), {})
 
 
-def method_events(method, paths, status, operation_method="GET"):
+def method_events(method, paths, status, operation_method="GET", identity=None):
     """The NDJSON of a Schemathesis run that tested `operation_method` on every path and had `method` answered `status` on each: one failed
     `not_a_server_error` check per path, in the real shape (a recorder with the case, the check and the interaction)."""
     lines = [json.dumps({"Initialize": {"seed": 42}})]
@@ -276,7 +276,7 @@ def method_events(method, paths, status, operation_method="GET"):
         case = "u%02d" % number
         label = "%s %s" % (operation_method, path)
         lines.append(json.dumps({"ScenarioFinished": {"phase": "fuzzing", "label": label, "status": "failure", "is_final": True, "recorder": {
-            "label": label, "cases": {case: {"value": {"method": method, "path": path, "id": case}}},
+            "label": label, "cases": {case: {"value": {"method": method, "path": path, "id": case, **({"auth_identity": identity} if identity else {})}}},
             "checks": {case: [{"name": "not_a_server_error", "status": "failure", "failure_info": {"failure": {
                 "type": "ServerError", "operation": label, "case_id": case, "message": ""}}}]},
             "interactions": {case: {"request": {"method": method, "uri": "http://shop.example.test" + path, "headers": {}},
@@ -317,6 +317,20 @@ class GroupedMethods(Base):
         trace = self.read(method_events("TRACE", ["/a"], 501))["candidates"][0]
         self.assertEqual(trace["grouped_paths"], 1)
         self.assertNotIn("other path", trace["actual"])
+
+    def test_two_identities_hitting_the_same_undocumented_method_are_two_candidates(self):       # web-api-security-M5
+        both = method_events("TRACE", ["/a", "/b"], 501, identity="alice") + method_events("TRACE", ["/a", "/c"], 501, identity="bob").split("\n", 1)[1]
+        out = self.read(both)
+        found = sorted((c["signature"], c["route"], c["grouped_paths"]) for c in out["candidates"])
+        self.assertEqual(found, [("http-5xx|TRACE *|5xx|as=alice", "TRACE /a", 2), ("http-5xx|TRACE *|5xx|as=bob", "TRACE /a", 2)])
+        self.assertEqual(len({c["id"] for c in out["candidates"]}), 2)                                    # two ids and two evidence files, not one folded candidate
+        self.assertIn("identity", out["folding"]["key"])                                                  # the merge key says it
+
+    def test_one_identity_on_many_paths_is_still_one_candidate_and_the_run_role_adds_nothing(self):
+        d = self.folder({"events.ndjson": method_events("TRACE", ["/a", "/b", "/c"], 501, identity="alice"),
+                         "invocation.json": json.dumps({"schema": "x", "tool": "schemathesis", "role": "alice"})})
+        out = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        self.assertEqual([(c["signature"], c["grouped_paths"]) for c in out["candidates"]], [("http-5xx|TRACE *|5xx", 3)])      # the run's own role is in the id already
 
     def test_a_documented_method_is_still_one_candidate_per_path(self):
         out = self.read(method_events("GET", ["/a", "/b", "/c"], 500))

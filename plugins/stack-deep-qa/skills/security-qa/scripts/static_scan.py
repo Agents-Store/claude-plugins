@@ -824,7 +824,7 @@ def _said_nothing(done: Mapping[str, object]) -> Optional[str]:
     name = str(done["scanner"])
     scanned = done.get("files_scanned")
     count = scanned if scanned is not None else done.get("files_in_scope")
-    files = "%d files" % count if isinstance(count, int) else "an unknown number of files"     
+    files = "%d files" % count if isinstance(count, int) else "an unknown number of files"
     if name == "opengrep":
         return ("%s found nothing in %s with %s rules; a clean result is only as wide as its rule pack (see references/rules.md)"
                 % (name, files, done.get("rules")))

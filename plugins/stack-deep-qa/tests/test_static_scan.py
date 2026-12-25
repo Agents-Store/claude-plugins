@@ -584,7 +584,7 @@ class Scan(unittest.TestCase):
         row, stderr = self.run_scanner("opengrep", report=self.EMPTY_SARIF, err="no summary here")
         self.assertIsNone(row["files_scanned"])
         self.assertEqual((row["rules"], row["files_in_scope"]), (12, 3))
-        self.assertIn("found nothing", stderr)
+        self.assertEqual(stderr, "opengrep found nothing in 3 files with 12 rules; a clean result is only as wide as its rule pack (see references/rules.md)\n")   # web-api-security-M6: the exact line, the count included
         row, _ = self.run_scanner("opengrep", report=self.EMPTY_SARIF, err="Scanned 7 files\nRan 12 rules on 99999999999999999999999999 files")
         self.assertIn(row["files_scanned"], (7, None, 99999999999999999999999999))     # tolerant: never a crash
         row, _ = self.run_scanner("opengrep", report=self.EMPTY_SARIF, err="Scanned 4 files.")
@@ -600,7 +600,11 @@ class Scan(unittest.TestCase):
         self.assertEqual(row["files_in_scope"], 2)
         self.assertNotIn("rules", row)
         self.assertNotIn("files_scanned", row)
-        self.assertIn("mobsfscan found nothing in 2 files", stderr)
+        self.assertEqual(stderr, "mobsfscan found nothing in 2 files; a clean result is only as wide as what the tool looks for (see references/scanners.md)\n")
+
+    def test_the_scan_source_has_no_trailing_whitespace(self):                     # web-api-security-M6: the `files = ...` line had some
+        lines = (PLUGIN / "skills/security-qa/scripts/static_scan.py").read_text(encoding="utf-8").split("\n")
+        self.assertEqual([n + 1 for n, line in enumerate(lines) if line != line.rstrip()], [])
 
     def test_the_files_in_scope_are_bounded_and_skip_the_state_and_dependency_folders(self):    # F17
         project = make_project(self, {"a.py": "1\n", "src/b.py": "2\n", "node_modules/x/c.js": "3\n", ".git/HEAD": "ref\n", ".deep-qa/x": "4\n"})

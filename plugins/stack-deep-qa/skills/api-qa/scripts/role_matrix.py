@@ -941,6 +941,8 @@ class _Execution:
         self.rows: Dict[str, Dict[str, Any]] = {}
         self.hits: List[Dict[str, Any]] = []
         self.stopped: Optional[Tuple[int, str]] = None
+        self.stale_group_count = 0                                 # the groups (an operation on one owner's object) left out as stale
+        self.stale_groups: Dict[Tuple[str, str], str] = {}        # (owner, object) -> the first operation that addresses it, for each group left out as stale
 
 
 def _select(matrix: Mapping[str, Any], wanted: Sequence[str]) -> List[Mapping[str, Any]]:
@@ -1158,6 +1160,8 @@ def _execute(cells: _Cells, matrix: Mapping[str, Any], selected: Sequence[Mappin
         run_list = [c for c in group if c["id"] in chosen or c is owner_cell]
         run_list.sort(key=lambda c: c is not owner_cell)
         if cells.is_stale(group[0]):
+            done.stale_groups.setdefault((group[0]["owner"], group[0]["object"]), key[0])
+            done.stale_group_count += 1
             for cell in run_list:
                 _start(cells, done, cell).update(outcome="skipped", reason=STALE_REASON)
             continue
@@ -1188,6 +1192,22 @@ def _account_for_unsent(cells: _Cells, selected: Sequence[Mapping[str, Any]], do
             reason = "this cell was not sent in this run"
         out.update(outcome="skipped", reason=reason)
         done.rows[cell["id"]] = out
+
+
+def _stale_note(done: _Execution, run_id: str) -> Optional[str]:
+    """The sentence that says how many groups of cells a reset left out of this run (their owner ids are stale) and the exact `own` command that makes each owner's
+    object runnable again (the id is the one the sandbox holds now: `<ID>`); at most five commands, then how many more."""
+    if not done.stale_group_count:
+        return None
+    commands = ["role_matrix.py own --run %s --role %s --operation '%s' --id <ID>" % (run_id, owner, operation)
+                for (owner, _object), operation in sorted(done.stale_groups.items())]
+    shown = commands[:5]
+    many = done.stale_group_count != 1
+    text = "%d group%s of cells %s not sent because a reset left the owner ids stale: record the ids again, then run again: %s" % (
+        done.stale_group_count, "s" if many else "", "were" if many else "was", "; ".join(shown))
+    if len(commands) > len(shown):
+        text += "; and %d more owner object(s)" % (len(commands) - len(shown))
+    return text
 
 
 def _incomplete_note(matrix: Mapping[str, Any], counts: Mapping[str, int], cov: Mapping[str, Any]) -> Optional[str]:
@@ -1452,13 +1472,16 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     incomplete = _incomplete_note(matrix, counts, cov)
     if incomplete:
         notes.append(incomplete)
+    stale = _stale_note(done, args.run)
+    if stale:
+        notes.append(stale)
     ran = sum(counts[name] for name in JUDGED)
     summary: Dict[str, Any] = {
         **label, "results": "/".join(MATRIX_PARTS + (RESULTS_NAME,)), "base": base, "selected": len(selected), "ran": len(done.rows),
         "cells": {"in_matrix": len(matrix["cells"]), "selected": len(selected), "ran": ran, "not_run": len(matrix["cells"]) - ran},
         "counts": counts, "this_run": {name: sum(1 for r in done.rows.values() if r["outcome"] == name) for name in OUTCOMES},
         "candidates": found, "candidates_file": "candidates/" + CANDIDATES_NAME, "writes": writes,
-        "coverage": cov, "notes": notes}
+        "coverage": cov, "notes": notes, "stale_groups_skipped": done.stale_group_count}
     if done.stopped:
         summary["stopped"] = done.stopped[1]
     if guard is not None:

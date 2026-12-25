@@ -107,7 +107,7 @@ class, with the first path as its route, `grouped_paths` (how many paths answere
 and `high` otherwise. Candidate ids of these runs differ from those of a run before this grouping.
 
 **Folding is stated.** A run with a hundred failures reads as fifteen candidates because failures that share a key are one. Every
-`candidates` result (the printed line and `candidates/api-<tool>.json`) carries `folding`: `{"failures": N, "candidates": M, "folded": N - M, "key": "..."}`, where `key` names what merges them (Schemathesis: oracle, route and status class; CATS: fuzzer, route and status class; Hurl: project file and the line of the assert). Report both numbers, never only the smaller one. The JSON and JUnit reports are not read: the NDJSON holds the same checks, and XML is never parsed.
+`candidates` result (the printed line and `candidates/api-<tool>.json`) carries `folding`: `{"failures": N, "candidates": M, "folded": N - M, "key": "..."}`, where `key` names what merges them (Schemathesis: oracle, route and status class, and for an undocumented method on many paths the method, the status class and, when the case was sent as a peer other than the run's role, that peer's identity; CATS: fuzzer, route and status class; Hurl: project file and the line of the assert). Report both numbers, never only the smaller one. The JSON and JUnit reports are not read: the NDJSON holds the same checks, and XML is never parsed.
 
 ## The Host header, and a run that takes long
 

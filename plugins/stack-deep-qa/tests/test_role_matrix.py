@@ -1374,6 +1374,12 @@ class Sending(Running):
         self.assertEqual(len(stale), 3)
         self.assertEqual({r["reason"] for r in stale}, {STALE_REASON})
         self.assertEqual({(r["operation"], r["owner"]) for r in stale}, {("DELETE /orders/{id}", "bob")})
+        # web-api-security-M2: the summary counts the groups that were left out and prints the exact `own` command that makes each runnable again
+        self.assertEqual(summary["stale_groups_skipped"], 1)
+        note = next(n for n in summary["notes"] if "stale" in n and "own" in n)
+        self.assertIn("1 group of cells was not sent", note)
+        self.assertIn("role_matrix.py own --run %s --role bob --operation 'DELETE /orders/{id}' --id <ID>" % RUN, note)
+        self.assertNotIn("alice", note)
 
     def test_write_cells_need_the_sandbox_and_the_writes_flag(self):    # staging: read cells only (call made for the owner)
         code, summary = self.run_cells()

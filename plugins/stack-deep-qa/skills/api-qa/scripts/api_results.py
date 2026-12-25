@@ -140,7 +140,7 @@ BODY_ORACLES = ("http-5xx", "ignored-auth", "bola")
 BODY_METHODS = ("POST", "PUT", "PATCH")
 CHECK_NAMES = {oracle: check for check, oracle in CHECK_ORACLES.items()}
 FAILED = ("failure", "failed")
-FOLD_KEYS = {"schemathesis": "oracle, route and status class (an undocumented method: oracle, method and status class)",
+FOLD_KEYS = {"schemathesis": "oracle, route and status class (an undocumented method: oracle, method, status class and, for a peer other than the run's role, its identity)",
              "cats": "fuzzer, route and status class", "hurl": "project file and the line of the assert"}      # what a candidate is keyed by, per tool
 SEVERITY_RANK = {name: n for n, name in enumerate(findings.SEVERITIES)}
 TOOLS = ("schemathesis", "cats", "hurl")
@@ -747,10 +747,14 @@ class _Schemathesis:
         identity = _str(case.get("auth_identity")) if _str(failure.get("case_id")) else ""
         actor = {"actor": identity} if oracle == "bola" and _ROLE.fullmatch(identity) else None
         signature, severity, group = "%s|%s|%s" % (oracle, route, _status_class(status)), SEVERITY[oracle], None
+        # the identity of a peer (a case sent as another role than the run's own) is part of the group: two roles that hit the same undocumented method are two causes
+        # to look at, with their own id (the run's own role is in every id already, so it adds nothing)
+        who = _str(case.get("auth_identity"))
+        who = who if _ROLE.fullmatch(who) and who != (self.builder.invocation.get("role") or "") else ""
         if operation is not None:
             # a method the spec does not document (TRACE, OPTIONS) that the router answers the same way on every path is one cause, not
             # one candidate per path: keyed by the method and the status class, the first path names the route
-            group = (method, _status_class(status))
+            group = (method, _status_class(status), who)
             path = route.split(" ", 1)[1]
             known = self.groups.get(group)
             if known is not None:
@@ -759,7 +763,7 @@ class _Schemathesis:
                     known["paths"].add(path)
                 known["statuses"].add(status)
                 return
-            signature = "%s|%s *|%s" % (oracle, method, _status_class(status))
+            signature = "%s|%s *|%s%s" % (oracle, method, _status_class(status), "|as=" + who if who else "")
             severity = _grouped_severity({status})
         self.builder.add(
             oracle=oracle, route=route, signature=signature, kind=kind,
