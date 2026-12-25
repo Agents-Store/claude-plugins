@@ -1581,10 +1581,11 @@ def _android_failed(root: Path, rec: Mapping[str, Any], what: str, code: int, er
 
 
 # The look at the emulator's own record, before the preflight: `device.py up` writes `device.json` into the run folder (`emulator_pid`, `backend`), and the preflight expects a machine with no emulator on it
-# (its ports are taken). One record of a `local-kvm` emulator whose process is alive is the proof: the script prints `emulator-up` and nothing else. A damaged record, a pid that is gone or a record of another backend is none.
+# (its ports are taken). The remote shell expands one fixed pattern (`<project>/.deep-qa/runs/*/device.json`) into the script's arguments, so the script itself walks no folder. One record of a `local-kvm`
+# emulator whose process is alive is the proof: the script prints `emulator-up` and nothing else. A damaged record, a pid that is gone or a record of another backend is none.
 _EMULATOR_LOOK = (
-    "import glob, json, os, sys\n"
-    "for path in glob.glob(sys.argv[1]):\n"
+    "import json, os, sys\n"
+    "for path in sys.argv[1:]:\n"
     "    try:\n"
     "        with open(path, encoding='utf-8') as handle:\n"
     "            record = json.load(handle)\n"
@@ -1600,7 +1601,8 @@ EMULATOR_LOOK_TIMEOUT_S = 60
 
 def _emulator_is_up(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], project: str) -> bool:
     """True when a run folder on the machine holds the record of a local emulator whose process is alive. A failing look is no proof (the preflight then runs and says what it finds)."""
-    code, out, _err = _ssh(root, rec, environ, _timed(EMULATOR_LOOK_TIMEOUT_S, ["python3", "-c", _EMULATOR_LOOK, "%s/.deep-qa/runs/*/device.json" % project]), timeout=EMULATOR_LOOK_TIMEOUT_S + GRACE_S)
+    command = "timeout -k %d %d python3 -c %s %s/.deep-qa/runs/*/device.json" % (KILL_AFTER_S, EMULATOR_LOOK_TIMEOUT_S, shlex.quote(_EMULATOR_LOOK), shlex.quote(project))     # the pattern after the quoted project is the one thing the remote shell expands
+    code, out, _err = _ssh(root, rec, environ, command, timeout=EMULATOR_LOOK_TIMEOUT_S + GRACE_S)
     return code == 0 and out.decode("utf-8", "replace").strip() == "emulator-up"
 
 
