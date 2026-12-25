@@ -15,6 +15,7 @@ import provision
 import publish
 import sandbox
 import secret_file
+import state
 
 RUN = "20261204-101500-abcd"
 RUN2 = "20261204-101501-beef"
@@ -2625,6 +2626,64 @@ class PrivateFiles(unittest.TestCase):
             self.assertNotIn(".deep-qa", str(folder))
             (folder / "inner.txt").write_text("x")
         self.assertFalse(folder.exists())
+
+
+class LaneBase(unittest.TestCase):
+    """The fixture of the pilot-gap rows (plan 6, fix lane sandbox): a project with a Compose file and two run folders, `up` and `run_cmd` through the fake Docker."""
+    def setUp(self):
+        self.root = make_project(self, {"compose.yml": "services:\n  s:\n    image: example/s\n"})
+        for run in (RUN, RUN2):
+            (self.root / ".deep-qa/runs" / run).mkdir(parents=True)
+
+    def run_cmd(self, fake, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sandbox, "RUNNER", fake), mock.patch.object(compose_read, "RUNNER", with_yq(fake)), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            rc = sandbox.main(["--root", str(self.root), *args])
+        return rc, out.getvalue(), err.getvalue()
+
+    def up(self, fake, *extra, run=RUN):
+        return self.run_cmd(fake, "up", "--run", run, "--compose", "compose.yml", *extra)
+
+    def env_json(self, run=RUN):
+        return json.loads((self.root / ".deep-qa/runs" / run / "env.json").read_text())
+
+    def words(self, fake):
+        return [" ".join(c) for c in fake.calls]
+
+
+class BoundRun(LaneBase):
+    """Row 9: a run whose plan is bound to a leased Docker host is refused here (this machine's engine knows nothing of it); the run on the machine has no binding."""
+    def bind(self, run=RUN):
+        run_dir = self.root / ".deep-qa/runs" / run
+        (run_dir / "plan.json").write_text(json.dumps({"schema": state.SCHEMA, "tasks": [], "token_budget": 1000}))
+        state.bind_engine(run_dir, "lease-1a2b3c4d")
+
+    def test_every_sandbox_command_refuses_a_run_bound_to_a_lease(self):
+        self.assertEqual(self.up(FakeDocker())[0], 0)
+        self.bind()
+        for args in (("up", "--run", RUN, "--compose", "compose.yml"), ("reset", "--run", RUN), ("down", "--run", RUN),
+                     ("seed", "--run", RUN, "--service", "web", "--", "./seed.sh"), ("mail", "--run", RUN, "--to", "jane@example.test")):
+            fake = FakeDocker()
+            rc, _out, err = self.run_cmd(fake, *args)
+            self.assertEqual(rc, 2, args)
+            self.assertIn("lease-1a2b3c4d", err)
+            self.assertIn("remote.py exec", err)
+            self.assertEqual(fake.calls, [], args)
+
+    def test_a_run_without_a_binding_is_unchanged(self):
+        self.assertEqual(self.up(FakeDocker())[0], 0)
+        (self.root / ".deep-qa/runs" / RUN / "plan.json").write_text(json.dumps({"schema": state.SCHEMA, "tasks": [], "token_budget": 1000}))
+        self.assertEqual(self.run_cmd(FakeDocker(), "down", "--run", RUN)[0], 0)
+        self.assertEqual(self.up(FakeDocker())[0], 0)
+        (self.root / ".deep-qa/runs" / RUN / "plan.json").write_text("{not json")                  # an unreadable plan changes nothing
+        self.assertEqual(self.run_cmd(FakeDocker(), "down", "--run", RUN)[0], 0)
+        self.assertEqual(self.up(FakeDocker(), run=RUN2)[0], 0)                                          # no plan.json at all, as in every other test here
+
+    def test_ports_and_status_stay_open_for_a_bound_run(self):
+        self.assertEqual(self.up(FakeDocker())[0], 0)
+        self.bind()
+        self.assertEqual(self.run_cmd(FakeDocker(), "ports", "--run", RUN)[0], 0)
 
 
 @unittest.skipUnless(os.environ.get("DEEP_QA_LIVE") == "1", "set DEEP_QA_LIVE=1 to start real containers")

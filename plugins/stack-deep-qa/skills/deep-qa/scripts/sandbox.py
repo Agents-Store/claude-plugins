@@ -60,6 +60,7 @@ from compose_read import REMOTE_CONTEXT_RE, outside_project, read_problem  # noq
 import provision  # noqa: E402
 import publish  # noqa: E402
 import secrets_scrub  # noqa: E402
+import state  # noqa: E402
 from provision import Mount  # noqa: E402
 
 MIN_COMPOSE = (2, 24, 4)
@@ -208,6 +209,25 @@ def _need_run(root: Path, run_id: str) -> Path:
     directory = paths.run_dir(root, run_id)
     if not directory.is_dir():
         raise Exit(2, "no such run: start one with state.py new-run")
+    return directory
+
+
+def _refuse_bound_run(root: Path, run_id: str) -> None:
+    """Exit 2 for a run whose plan is bound to a leased Docker host (`state.bind_engine`, written by `remote.py push`): this machine's engine holds none of its containers, so `down` or `reset` here would find
+    nothing and report a clean state. The run that the same command makes on the machine has its own id and no binding, so it passes. A plan that is missing or unreadable changes nothing."""
+    try:
+        plan = state.load_plan(paths.run_dir(root, run_id))
+    except (ValueError, OSError):
+        return
+    if plan.get("engine"):
+        raise Exit(2, "run %s works on the Docker host of lease %s: run this command there, through remote.py exec (the run on the machine has its own id)"
+                   % (run_id, plain_text(str(plan.get("lease") or "?"), 80)))
+
+
+def _need_unbound_run(root: Path, run_id: str) -> Path:
+    """`_need_run`, and the run is not bound to a leased Docker host (`_refuse_bound_run`): for every command that drives this machine's engine."""
+    directory = _need_run(root, run_id)
+    _refuse_bound_run(root, run_id)
     return directory
 
 
@@ -1557,7 +1577,7 @@ def _publish(root: Path, run_id: str, targets: Mapping[str, Sequence[int]], netw
 
 def cmd_up(args: argparse.Namespace) -> int:
     root = args.root_path
-    _need_run(root, args.run)
+    _need_unbound_run(root, args.run)
     try:
         existing = load_env(root, args.run)
     except SandboxError:
@@ -1631,7 +1651,7 @@ def _replay(root: Path, seeds: Sequence[Tuple[Mapping[str, Any], Optional[str]]]
 
 def cmd_reset(args: argparse.Namespace) -> int:
     root = args.root_path
-    _need_run(root, args.run)
+    _need_unbound_run(root, args.run)
     env = load_env(root, args.run)
     _use_recorded_env_file(root, env)
     seeds = _read_seeds(root, env)            # a seed file that changed is exit 2 now, before anything is removed
@@ -1665,7 +1685,7 @@ def cmd_reset(args: argparse.Namespace) -> int:
 
 def cmd_down(args: argparse.Namespace) -> int:
     root = args.root_path
-    _need_run(root, args.run)
+    _need_unbound_run(root, args.run)
     try:
         recorded = load_env(root, args.run)
     except SandboxError:
@@ -1698,7 +1718,7 @@ def cmd_down(args: argparse.Namespace) -> int:
 
 def cmd_seed(args: argparse.Namespace) -> int:
     root = args.root_path
-    _need_run(root, args.run)
+    _need_unbound_run(root, args.run)
     if _NAME_RE.fullmatch(args.service) is None:
         raise Exit(2, "--service is a Compose service name")
     command = list(args.command)
@@ -1867,7 +1887,7 @@ def _mail_port(root: Path, run_id: str, env: Mapping[str, Any]) -> int:
 
 def cmd_mail(args: argparse.Namespace) -> int:
     root = args.root_path
-    _need_run(root, args.run)
+    _need_unbound_run(root, args.run)
     if _ADDRESS_RE.fullmatch(args.to) is None:
         raise Exit(2, "--to is an e-mail address")
     env = load_env(root, args.run)
