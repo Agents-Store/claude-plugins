@@ -1833,7 +1833,7 @@ class ScopeValidateFile(GuardCase):                                             
         (self.root / "outside.yml").write_text("version: 1\n")
         (self.root / ".deep-qa/note.txt").write_text("version: 1\n")
         (self.root / "link.yml").symlink_to(self.root / ".deep-qa/scope.yml")
-        for path in ("outside.yml", ".deep-qa/note.txt", "../x.yml", "/etc/hostname", ".deep-qa"):
+        for path in ("outside.yml", ".deep-qa/note.txt", "../x.yml", str(self.root.parent), ".deep-qa"):
             r = self.guard("scope", "validate", "--file", path)
             self.assertEqual(r.returncode, 2, path)
             self.assertIn("a scope file to validate is a .yml file inside the project's .deep-qa folder", r.stderr, path)
