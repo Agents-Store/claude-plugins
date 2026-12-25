@@ -734,7 +734,7 @@ def hosts_in_value(value: str) -> List[Tuple[str, Optional[int]]]:
     """Every `(host, port)` that a build-variable value without a scheme names; the list is empty when the value reads as no host. A value that starts with `//` names the host of its whole authority (the text
     up to the first `/` or `?`): a list in it (`,`, `;` or `&`) holds one host per piece, a host that is missing or malformed is `("", None)` (nothing can match it), a login (`@`) is a ValueError (the caller stops 2, as it does for a URL),
     and a second `//` after the authority is a ValueError too (a second host). Any other value is read piece by piece, split on `,`, `;`, `&` and `@`: each piece that reads as a host (`_one_host`) is listed, so
-    `127.0.0.1:8080@evil.example.test` and `evil.example.test,x` name `evil.example.test` too. An email address (`jane@example.test`: a local part that is no IPv4 address and no `localhost`, one `@`) is no host.
+    `192.0.2.7:8080@evil.example.test` and `evil.example.test,x` name `evil.example.test` too. An email address (`jane@example.test`: a local part that is no IPv4 address and no `localhost`, one `@`) is no host.
     A version (`1.2.3`), a time (`12:30`), a word (`staging`) and a path (`/api/v1`) are no host. Ports are None when a piece names none."""
     if value.startswith("//"):
         rest = value[2:]
