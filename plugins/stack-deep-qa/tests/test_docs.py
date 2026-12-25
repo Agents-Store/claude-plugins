@@ -2153,5 +2153,46 @@ class P5DynDocs(unittest.TestCase):                                            #
                       (PLUGIN / "skills/security-qa/scripts/zap_cmd.py").read_text(encoding="utf-8"))
 
 
+class GuardLaneDocs(unittest.TestCase):                                           # plan 6 pilots, guard lane rows 1 to 7
+    GUARD_DOC = PLUGIN / "skills/qa-guard"
+
+    def text(self, rel):
+        return " ".join((self.GUARD_DOC / rel).read_text(encoding="utf-8").split())
+
+    def once(self, rel, needle):
+        found = self.text(rel).count(needle)
+        self.assertEqual(found, 1, "%s: %r is present %d times" % (rel, needle, found))
+
+    def test_the_limits_of_the_class_are_said_once_where_the_agent_and_the_contract_read_them(self):         # row 7 (a), (b)
+        self.once("SKILL.md", "The class you declare is a claim about the command. The guard reads the command line and the URLs on it; it does not read the files a program loads or the requests a page or a spec sends.")
+        self.once("SKILL.md", "a Hurl file with a `POST` is `mutate`; `api_cmd.py` reads its own Hurl files and does this for you")
+        self.once("SKILL.md", "It does not limit where a tool writes files. Give `-o`, `--output`, `-w` and the like a path inside the run folder.")
+        self.once("references/guard-contract.md", "The class you declare is a claim about the command: the guard reads the command line and the URLs on it")
+        self.once("references/guard-contract.md", "it does not limit where a tool writes a file")
+
+    def test_the_remote_exec_reading_is_named_as_accepted_and_safe(self):                                    # row 7 (c)
+        self.once("references/guard-contract.md", "An accepted reading: the readers take the words of a `remote.py exec` line as the runner's command")
+        self.once("references/guard-contract.md", "the image's own entrypoint would refuse the option")
+
+    def test_the_docker_25_sentence_sits_beside_the_one_network_flag_each_sentence(self):                      # row 7 (d)
+        text = self.text("references/scope-format.md")
+        self.assertEqual(text.count("Docker Engine 25 or later"), 1)
+        self.assertLess(text.index("one `--network` flag each"), text.index("Docker Engine 25 or later"))
+        self.assertLess(text.index("Docker Engine 25 or later") - text.index("one `--network` flag each"), 120)
+
+    def test_the_surface_overlap_validate_file_and_origin_rules_are_documented(self):                          # rows 1 to 6
+        self.once("references/scope-format.md", "`--surface android|ios` picks the `app` target of that platform")
+        self.once("references/scope-format.md", "`--surface` is declared by the caller, like the class")
+        self.once("references/guard-contract.md", "**`--surface android|ios` picks the app target of that platform.**")
+        self.once("references/guard-contract.md", "Residual risk: `--surface` is declared by the caller, like the class")
+        self.once("references/guard-contract.md", "`scope validate [--file PATH]`")
+        self.once("references/scope-format.md", "An Android draft for a project with no web, API or MCP surface also writes `device-loopback`")
+        self.once("references/scope-format.md", "The draft writes this target (id `canary`")
+        self.once("references/guard-contract.md", "The other exception is a CORS check's header")
+        security = " ".join((PLUGIN / "skills/security-qa/SKILL.md").read_text(encoding="utf-8").split())
+        self.assertEqual(security.count("### CORS check"), 1)
+        self.assertIn("Access-Control-Allow-Origin", security)
+
+
 if __name__ == "__main__":
     unittest.main()

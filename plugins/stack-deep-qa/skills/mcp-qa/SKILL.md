@@ -184,7 +184,7 @@ Settled on a seeded pair of FastMCP 4.2.9 servers (2026-12-16, [bridge](referenc
 **UNVERIFIED, pending a live check, never to be reported as passed:**
 
 - `--role` against a live http server (the forwarder was exercised with real sockets and the Inspector's argv was read, not an Inspector run: whether the pinned Inspector sends a request through a forwarder that closes each connection, and streams a long answer through it, is not yet seen), and every `http` target: the probes `auth-boundary`, `dns-rebinding` and `ssrf` (the Inspector's `Host` header and `WWW-Authenticate` handling, and whether the canary, which joins the run's internal networks under the alias `deep-qa-canary`, sees an http service's own request). An http target
-  needs the plugin's publisher to open a port, which the owner's rule for that run forbids; the `ssrf` class also needs a local `host` target for `deep-qa-canary` in the scope;
+  needs the plugin's publisher to open a port, which the owner's rule for that run forbids; the `ssrf` class also needs a local `host` target for `deep-qa-canary` in the scope (`scope draft` writes it for an http MCP target);
 - a TypeScript server behind the bridge (conformance and the generated TypeScript tests), the Python proxy in place of `mcp-proxy`, and the exact failure text of a musl image;
 - the generated Python tests under real pytest-asyncio (the generated file ran against fastmcp 4.2.9 with a stand-in for pytest);
 - a server whose tools are all destructive (the generated tests would hold no call), and the `-32022` error code on a server that speaks one era only.

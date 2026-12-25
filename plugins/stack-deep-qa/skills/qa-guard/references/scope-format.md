@@ -177,9 +177,9 @@ the program is the `service` image or the `binary` (mounted read-only into a pla
   inside that service) and `binary` does not apply, because the plugin reaches the service by its Compose name.
 - A target with none of these keys is still valid, and the guard still judges it by name; nothing can then start it.
 - network (`cli` targets): `network: sandbox` lets a CLI whose real work is talking to the project's server reach it. The runner joins the internal networks recorded in `runs/<run>/env.json` by `sandbox.py up` (the scan
-  network first, then the project's own), one `--network` flag each, and the CLI reaches the services by their Compose names. It never joins the publish network, a network with a gateway or a route out (each is inspected
+  network first, then the project's own), one `--network` flag each (several networks on one `docker run` need Docker Engine 25 or later: `docker version`), and the CLI reaches the services by their Compose names. It never joins the publish network, a network with a gateway or a route out (each is inspected
   first), another run's network, the default bridge or the host network; the run's sandbox must be up, or the wrappers stop with exit 2 and the reason. A `binary` script still needs an image with its interpreter, so use a
-  `service` whose image has it (a pinned Node runner image is deferred). Several networks on one `docker run` need Docker Engine 25 or later (`docker version`).
+  `service` whose image has it (a pinned Node runner image is deferred).
 
 No command string reaches a shell or an interpreter. For a shell, `python` (any version), `node`, `nodejs`, `ruby`, `perl`, `php`, `bun`, `deno`, `tsx`,
 `ts-node`, `lua`, `awk`, `gawk`, `tclsh`, `Rscript` and `osascript` (read through `env`, `sudo`, `nice` and the other wrappers the guard knows), `run` is
@@ -243,6 +243,9 @@ bare name that `env: local` accepts:
     env: local
     classes: [observe, active-scan]
 ```
+
+The draft writes this target (id `canary`, with the draft's usual `rate`) once, whenever it writes an `mcp` target with `transport: http`; a draft for a stdio or manifest-only MCP server does not get it, because the canary listener of a stdio target shares the target's own network namespace
+and is never reached by the alias.
 
 A draft lists local targets only, at level `L0`, never `exploit` and never `production`. The human
 adds staging and production targets, ownership tokens and role references. When detection finds an MCP server or a CLI, the draft

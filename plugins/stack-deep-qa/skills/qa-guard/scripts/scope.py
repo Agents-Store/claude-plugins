@@ -602,6 +602,9 @@ def draft_text(surfaces: dict) -> str:
                 # an endpoint served by a route of a web app: reached over http; the service and its port are the human's to fill in
                 add(surface, surface, name, ["observe", "mutate", "active-scan"], transport="http", service=_targets.SENTINEL,
                     port=_targets.SENTINEL, path=mcp_path)
+                if "canary" not in used:
+                    # the `ssrf` probe of mcp-qa sends the server URLs on the listener alias `deep-qa-canary`; without a target for it every one of those calls is refused
+                    add("canary", "host", _targets.CANARY_HOST, ["observe", "active-scan"])
                 continue
             add(surface, surface, name, ["observe", "mutate", "active-scan"] if surface == "mcp" else ["observe", "mutate"],
                 run=[_targets.SENTINEL], service=_targets.SENTINEL)

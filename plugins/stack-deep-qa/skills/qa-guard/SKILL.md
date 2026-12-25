@@ -139,6 +139,10 @@ How the program starts is part of the scope target, not of the guard's judgement
 
 ## What the guard cannot see
 
+The class you declare is a claim about the command. The guard reads the command line and the URLs on it; it does not read the files a program loads or the requests a page or a spec sends. Declare the class by the
+strongest request the spec or the page can send (a Hurl file with a `POST` is `mutate`; `api_cmd.py` reads its own Hurl files and does this for you), and run a browser session at the class of the flows it will drive.
+It does not limit where a tool writes files. Give `-o`, `--output`, `-w` and the like a path inside the run folder.
+
 `run` reads the URLs on the command line (`http://`, `https://`, `ws://` or `wss://` anywhere in an
 argument, and a `//host` at the start of an argument or after `=`) and the IP addresses that are a
 whole argument or follow an `=`. It does not read host names that stand alone, network ranges, target

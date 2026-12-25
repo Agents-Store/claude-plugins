@@ -706,6 +706,28 @@ class LaunchSpec(unittest.TestCase):                                            
         self.assertIn("malformed match", s.errors[0])
         self.assertEqual(targets.validate_match, validate_match)                   # it lives in targets (ruling PF-34)
 
+    def test_draft_for_an_http_mcp_target_also_covers_the_ssrf_canary_once(self):             # guard lane row 6
+        route = {"surface": "mcp", "path": ".", "ids": {"mcp": "acme-mcp", "mcp_path": "/api/mcp"}}
+        text = draft_text({"project": "acme-shop", "surfaces": [route, {"surface": "mcp", "path": "other", "ids": {"mcp": "second-mcp", "mcp_path": "/api/second"}}]})
+        s = parse_scope(text.replace("service: CHANGE-ME", "service: acme").replace("port: CHANGE-ME", "port: 3000"), {})
+        self.assertEqual(s.errors, ())
+        canaries = [t for t in s.targets if t.id == "canary"]
+        self.assertEqual(len(canaries), 1)
+        (canary,) = canaries
+        self.assertEqual((canary.kind, canary.match, canary.env, canary.classes), ("host", "deep-qa-canary", "local", ("observe", "active-scan")))
+        self.assertEqual((canary.rate.rps, canary.rate.burst), (5.0, 10))                       # the draft's usual explicit rate
+        self.assertIn("    rate: {rps: 5, burst: 10}\n", text.split("id: canary")[1])
+        d = dec(s, "http://deep-qa-canary:6281/abc/canary-name", "observe")
+        self.assertEqual((d.verdict, d.target_id), ("allow", "canary"))
+        self.assertEqual(dec(s, "http://deep-qa-canary:6281/x", "active-scan").verdict, "allow")
+        self.assertEqual(dec(s, "http://deep-qa-canary:6281/x", "mutate").verdict, "deny")
+
+    def test_draft_for_an_mcp_surface_without_a_route_has_no_canary_target(self):
+        for entry in ({"surface": "mcp", "path": ".", "ids": {"mcp": "acme-mcp"}}, {"surface": "mcp", "path": ".", "framework": "mcp-ts"},
+                      {"surface": "web", "path": "."}, {"surface": "cli", "path": ".", "ids": {"cli": "acme"}}):
+            text = draft_text({"surfaces": [entry]})
+            self.assertNotIn("canary", text, entry)
+
     def test_draft_writes_an_mcp_target_with_placeholders_when_a_server_is_found(self):
         text = draft_text({"project": "acme-shop", "surfaces": [
             {"surface": "mcp", "framework": "mcp-ts", "path": ".", "ids": {"mcp": "acme-mcp"}},
