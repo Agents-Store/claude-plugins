@@ -20,7 +20,9 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
+import tempfile
 import unicodedata
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -42,8 +44,9 @@ SEVERITIES = ("critical", "high", "medium", "low", "info")
 CONFIDENCES = ("high", "medium", "low")
 STATUSES = ("new", "known", "muted")
 # Oracles that need no execution evidence: the static scanners, and (plan 5) the lint of an MCP server's descriptions and baseline (`rug-pull`: its evidence is
-# the baseline diff file), the CLI flag and permission reads, and the Telegram rule reads of a project's own code.
-STATIC_ORACLES = {"sast", "sca", "secrets", "iac", "description-lint", "flag-drift", "excessive-permissions", "rug-pull", "tg-rule-webhook-secret",
+# the baseline diff file), the CLI flag and permission reads, and the Telegram rule reads of a project's own code. `code-review` is a weakness a reviewer read in
+# the code with no scanner candidate behind it: it needs no evidence file but names the file it read (`location.file`).
+STATIC_ORACLES = {"code-review", "sast", "sca", "secrets", "iac", "description-lint", "flag-drift", "excessive-permissions", "rug-pull", "tg-rule-webhook-secret",
                   "tg-rule-initdata", "tg-rule-auth-date", "tg-rule-parse-mode", "tg-rule-callback-owner", "tg-rule-callback-length", "tg-rule-token"}
 # Oracles of plan 5 that are dynamic (a probe or a run produced them: they need evidence like any dynamic oracle); listed so that the names are one place.
 DYNAMIC_ORACLES = ("tg-seam-failure", "initdata-in-url", "miniapp-foreign-origin-links")
@@ -282,6 +285,10 @@ def normalize(raw: Mapping) -> dict:
         folder = "evidence/security/ or evidence/dast/" if text["surface"] == "security" else "evidence/%s/" % text["surface"]
         problems.append("no exploit, no report: a security finding from the oracle %s needs evidence, a file of the run's %s named in `evidence` "
                         "(only the static oracles of findings.STATIC_ORACLES, read from the code or a listing, need none)" % (text["oracle"], folder))
+    if text["kind"] == "security" and text["oracle"] == "code-review":
+        where = raw.get("location") if isinstance(raw.get("location"), dict) else {}
+        if "file" not in where:
+            problems.append("a code-review finding names the file it read: location.file is required")
     if problems:
         raise FindingError(problems)
 
@@ -427,16 +434,20 @@ def _stored(data: bytes, fingerprint: str) -> Optional[dict]:
     return None
 
 
-def _guard_added(root: Path, run_id: str, finding: Mapping) -> None:
-    detail = {"id": finding["id"], "kind": finding["kind"], "severity": finding["severity"]}
-    argv = guard_argv("--root", str(root), "ledger", "append", "--run", run_id, "--event", "finding.added",
-                      "--surface", finding["surface"], "--detail", json.dumps(detail))
+def _guard_append(root: Path, run_id: str, event: str, surface: str, detail: Mapping) -> None:
+    argv = guard_argv("--root", str(root), "ledger", "append", "--run", run_id, "--event", event,
+                      "--surface", surface, "--detail", json.dumps(detail))
     try:
         result = subprocess.run(argv, capture_output=True, text=True, timeout=GUARD_TIMEOUT_S)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError("guard did not run: %s" % type(exc).__name__) from None
     if result.returncode != 0:
-        raise RuntimeError("guard refused finding.added (exit %d): %s" % (result.returncode, result.stderr.strip()))
+        raise RuntimeError("guard refused %s (exit %d): %s" % (event, result.returncode, result.stderr.strip()))
+
+
+def _guard_added(root: Path, run_id: str, finding: Mapping) -> None:
+    _guard_append(root, run_id, "finding.added", finding["surface"],
+                  {"id": finding["id"], "kind": finding["kind"], "severity": finding["severity"]})
 
 
 def add(run_dir: Path, raw: Mapping) -> Tuple[dict, bool]:
@@ -462,6 +473,239 @@ def add(run_dir: Path, raw: Mapping) -> Tuple[dict, bool]:
             os.fsync(f.fileno())
         _guard_added(root, run_id, finding)
     return finding, True
+
+
+class Refused(ValueError):
+    """A request that is wrong as asked (an unknown id, a bad option, a file that may not be cited): the command answers exit 2 and writes nothing."""
+
+
+FINDING_ID_RE = re.compile(r"DQ-[0-9a-f]{8}", re.ASCII)
+MAX_REASON = 500
+EVIDENCE_COPY_BYTES = 1024 * 1024
+EVIDENCE_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,100}")
+EVIDENCE_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def evidence_is_file(run_dir: Path, rel: str) -> bool:
+    """Whether the evidence path `rel` (relative to the run folder) names a plain file: every folder on the way and the file itself are looked at with `lstat`, and a link anywhere
+    (or a folder, or a missing name) is not a file."""
+    here = Path(run_dir)
+    parts = rel.split("/")
+    for index, part in enumerate(parts):
+        here = here / part
+        try:
+            mode = os.lstat(str(here)).st_mode
+        except (OSError, ValueError):
+            return False
+        if stat.S_ISLNK(mode):
+            return False
+        if index < len(parts) - 1 and not stat.S_ISDIR(mode):
+            return False
+        if index == len(parts) - 1:
+            return stat.S_ISREG(mode)
+    return False
+
+
+def missing_evidence(run_dir: Path, found: Sequence[Mapping]) -> List[str]:
+    """`"DQ-x: evidence/a.log"` for every evidence path of `found` that does not name a plain file under the run folder."""
+    return ["%s: %s" % (f["id"], rel) for f in found for rel in f.get("evidence", []) if not evidence_is_file(run_dir, rel)]
+
+
+def _write_replacing(path: Path, data: bytes) -> None:
+    """`data` written to a temporary file next to `path` and renamed over it (mode kept)."""
+    mode = stat.S_IMODE(os.stat(str(path)).st_mode) if os.path.exists(str(path)) else 0o600
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), mode)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, str(path))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _check_reason(reason: object) -> str:
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > MAX_REASON or _has_control(reason):
+        raise Refused("--reason is required: one line of 1 to %d characters, no control characters" % MAX_REASON)
+    return reason.strip()
+
+
+def _update_step(reason: str, said: Sequence[str]) -> str:
+    return "Updated: %s (%s)." % (reason, "; ".join(said)) if said else "Updated: %s." % reason
+
+
+def update(run_dir: Path, finding_id: str, *, reason: str, status: Optional[str] = None, severity: Optional[str] = None,
+           kind: Optional[str] = None, evidence: Sequence[str] = (), steps: Sequence[str] = (),
+           reproductions: Optional[Tuple[int, int]] = None, duplicate_of: Optional[str] = None) -> List[Tuple[dict, List[str]]]:
+    """Change a stored finding in place; returns `(finding, changes)` for every finding that was rewritten (the named one, and the target of `duplicate_of`).
+
+    `status`, `severity`, `kind`, `evidence` (paths added to the finding's list), `steps` (added before the closing one), `reproductions` (`(passed, attempts)`, replacing the pair) are
+    the changes; at least one is needed, or `duplicate_of`. The last step is always `Updated: <reason> (<what changed>).`. With `duplicate_of` the named finding is muted with the step
+    `Duplicate of <target>.` and the target gets `Also found as <id> (<surface>, <oracle>).`; `evidence` then goes to the target. The finding goes through `normalize` again (identity is
+    kept, `dedup_key` is recomputed); the stored line is replaced under the lock by a temporary file and `os.replace`, every other line stays as it is, a line that does not parse too.
+    Refused (`Refused`, nothing written): an unknown id, a missing change, a bad value, an evidence path that is not a plain file under the run's `evidence/`, a `duplicate_of` that is unknown, is the
+    finding itself, is muted, or comes with `status`. FindingError (nothing written) when the changed finding is no longer valid. RuntimeError after the write when the guard fails."""
+    root, run_id = _layout(run_dir)
+    run_dir = Path(run_dir)
+    reason = _check_reason(reason)
+    for label, value in (("--id", finding_id), ("--duplicate-of", duplicate_of)):
+        if value is not None and FINDING_ID_RE.fullmatch(value) is None:
+            raise Refused("%s must look like DQ-0a1b2c3d" % label)
+    for label, value, allowed in (("--status", status, STATUSES), ("--severity", severity, SEVERITIES), ("--kind", kind, KINDS)):
+        if value is not None and value not in allowed:
+            raise Refused("%s must be one of %s" % (label, ", ".join(allowed)))
+    if reproductions is not None and not (_is_int(reproductions[0]) and _is_int(reproductions[1])
+                                          and reproductions[1] >= 1 and 0 <= reproductions[0] <= reproductions[1]):
+        raise Refused("--reproductions and --attempts need attempts >= 1 and 0 <= reproductions <= attempts")
+    if not (status or severity or kind or evidence or steps or reproductions or duplicate_of):
+        raise Refused("nothing to change: give --status, --severity, --kind, --evidence, --step, --reproductions with --attempts, or --duplicate-of")
+    if duplicate_of is not None:
+        if status is not None:
+            raise Refused("--duplicate-of mutes the finding itself: do not give --status as well")
+        if duplicate_of == finding_id:
+            raise Refused("--duplicate-of names the finding itself")
+        status = "muted"
+    for rel in evidence:
+        if not isinstance(rel, str) or EVIDENCE_RE.fullmatch(rel) is None or ".." in rel.split("/") or len(rel) > 255:
+            raise Refused("--evidence %r must be a path inside the run's evidence/ folder" % str(rel)[:80])
+    steps = list(steps)
+    for text in steps:
+        if not isinstance(text, str) or not text.strip() or _has_control(text):
+            raise Refused("--step must be one line of text")
+
+    path = _findings_path(run_dir)
+    with locked(path):
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            data = b""
+        lines = _lines(data)
+        held: Dict[str, int] = {}
+        stored: Dict[int, dict] = {}
+        with secrets_scrub.active(root):
+            for index, raw in enumerate(lines):
+                try:
+                    found = _parse_line(raw)
+                except ValueError:
+                    continue
+                stored[index] = found
+                held.setdefault(found["id"], index)
+        for wanted in (finding_id, duplicate_of):
+            if wanted is not None and wanted not in held:
+                raise Refused("no finding %s" % wanted)
+        for rel in evidence:
+            if not evidence_is_file(run_dir, rel):
+                raise Refused("--evidence %s is not a plain file under the run (no link, a file that exists)" % rel)
+        subject = stored[held[finding_id]]
+        target = stored[held[duplicate_of]] if duplicate_of is not None else None
+        if target is not None and target["status"] == "muted":
+            raise Refused("%s is muted itself: name the finding that stays" % duplicate_of)
+
+        edits: List[Tuple[int, dict, List[str]]] = []
+        with secrets_scrub.active(root):
+            subject_raw, said, changed = {k: v for k, v in subject.items() if k != "dedup_key"}, [], []              # the dedup key depends on the kind: normalize computes it again
+            if status is not None:
+                subject_raw["status"] = status
+                said.append("status %s" % status)
+                changed.append("status")
+            for name, value in (("severity", severity), ("kind", kind)):
+                if value is not None:
+                    said.append("%s %s, was %s" % (name, value, subject[name]))
+                    subject_raw[name] = value
+                    changed.append(name)
+            new_steps = list(subject.get("steps", []))
+            if duplicate_of is not None:
+                new_steps.append("Duplicate of %s." % duplicate_of)
+            if evidence and target is None:
+                subject_raw["evidence"] = list(subject.get("evidence", [])) + [e for e in evidence if e not in subject.get("evidence", [])]
+                said.append("evidence +%d" % len(evidence))
+                changed.append("evidence")
+            if reproductions is not None:
+                was = subject["reproductions"]
+                subject_raw["reproductions"] = {"passed": reproductions[0], "attempts": reproductions[1]}
+                said.append("reproductions %d of %d, was %d of %d" % (reproductions[0], reproductions[1], was["passed"], was["attempts"]))
+                changed.append("reproductions")
+            if steps:
+                changed.append("steps")
+            subject_raw["steps"] = new_steps + steps + [_update_step(reason, said)]
+            edits.append((held[finding_id], normalize(subject_raw), changed))
+            if target is not None:
+                target_raw, changed = {k: v for k, v in target.items() if k != "dedup_key"}, ["steps"]
+                target_raw["steps"] = list(target.get("steps", [])) + ["Also found as %s (%s, %s)." % (subject["id"], subject["surface"], subject["oracle"])]
+                if evidence:
+                    target_raw["evidence"] = list(target.get("evidence", [])) + [e for e in evidence if e not in target.get("evidence", [])]
+                    changed.append("evidence")
+                edits.append((held[duplicate_of], normalize(target_raw), changed))
+
+        for index, found, _ in edits:
+            lines[index] = json.dumps(found, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        _write_replacing(path, b"\n".join(lines) + b"\n")
+        for _, found, changed in edits:
+            _guard_append(root, run_id, "note", found["surface"], {"event": "finding.updated", "id": found["id"], "changes": changed})
+    return [(found, changed) for _, found, changed in edits]
+
+
+def copy_evidence(run_dir: Path, source: str, surface: str, name: Optional[str] = None) -> Dict[str, Any]:
+    """Copy a text file of the run (a Hurl log, a test log, a scanner's output) into `evidence/<surface>/<name>` so that a finding can cite it; returns `{"evidence": path, "bytes": N,
+    "masked": bool}`.
+
+    `source` is relative to the run folder: a plain file with no link on the way, at most 1 MiB, valid UTF-8 text. The text is cleaned and masked as the importers mask a string
+    (`importkit.mask_string`) and written atomically; `name` defaults to the source's base name with every other character than letters, digits and `._-` turned into `-`. `Refused` for
+    anything else, and for an existing file with other content (the same content again is no change)."""
+    import importkit                                                        # imported here: importkit itself imports this module
+    import termtext
+    root, _ = _layout(run_dir)
+    run_dir = Path(run_dir)
+    if surface not in paths.SURFACES:
+        raise Refused("--surface must be one of %s" % ", ".join(paths.SURFACES))
+    parts = source.split("/") if isinstance(source, str) else [""]
+    if (not source or source.startswith("/") or "\\" in source or DRIVE_RE.match(source) or _has_control(source)
+            or any(part in ("", ".", "..") for part in parts)):
+        raise Refused("--from must be a path relative to the run folder, with / separators and no .. segment")
+    if name is None:
+        name = EVIDENCE_UNSAFE_RE.sub("-", parts[-1])[:100]
+    if EVIDENCE_NAME_RE.fullmatch(name) is None or name in (".", ".."):
+        raise Refused("--name must be 1 to 100 characters of letters, digits and . _ -, and not . or ..")
+    try:
+        raw = importkit.read_plain(run_dir.joinpath(*parts), EVIDENCE_COPY_BYTES, base=run_dir)
+    except importkit.Skip as exc:
+        raise Refused("--from %s is not read: %s (a plain file of at most %d bytes, no link on the way)" % (source, exc, EVIDENCE_COPY_BYTES)) from None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refused("--from %s is not text (it is not valid UTF-8)" % source) from None
+    if "\x00" in text:
+        raise Refused("--from %s is not text (it holds NUL bytes)" % source)
+    with secrets_scrub.active(root):
+        shown = importkit.mask_string(text)
+    rel = "evidence/%s/%s" % (surface, name)
+    folder = run_dir / "evidence" / surface
+    for here in (run_dir / "evidence", folder):
+        try:
+            if not stat.S_ISDIR(os.lstat(str(here)).st_mode):
+                raise Refused("%s is a link or a file: evidence is not written through it" % here.relative_to(run_dir).as_posix())
+        except FileNotFoundError:
+            break
+        except OSError as exc:
+            raise Refused("cannot check %s: %s" % (here.relative_to(run_dir).as_posix(), exc.strerror or type(exc).__name__)) from None
+    data = shown.encode("utf-8")
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / name
+    with locked(target):
+        if os.path.lexists(str(target)):
+            if not evidence_is_file(run_dir, rel):
+                raise Refused("%s exists and is not a plain file" % rel)
+            if target.read_bytes() != data:
+                raise Refused("%s exists with other content: choose another --name" % rel)
+        else:
+            _write_replacing(target, data)
+    return {"evidence": rel, "bytes": len(data), "masked": shown != termtext.clean(text).text}      # "masked": a secret was hidden (cleaning a control character is not that)
 
 
 def find_candidate(run_dir: Path, wanted: str) -> dict:
@@ -563,7 +807,8 @@ def _candidate_finding(args: argparse.Namespace, run: Path) -> Mapping:
     """The finding for `--candidate`: the candidate through `from_candidate`, with the caller's verdict."""
     missing = [name for name in VERDICT_OPTIONS if getattr(args, name) is None]
     if missing:
-        raise Exit(2, "--candidate needs --%s" % ", --".join(name.replace("_", "-") for name in missing))
+        raise Exit(2, "--candidate needs --%s (all four of --reproductions, --attempts, --confidence, --oracle-level are required with --candidate; "
+                   "the candidate's own oracle_level is in its file)" % ", --".join(name.replace("_", "-") for name in missing))
     try:
         candidate = find_candidate(run, args.candidate)
     except ValueError as exc:
@@ -594,21 +839,71 @@ def cmd_add(args: argparse.Namespace) -> int:
                 raise Exit(2, "--%s goes with --candidate only" % stray[0].replace("_", "-"))
             raw = _read_object(args)
         finding, created = add(run, raw)
+    if not created:
+        sys.stderr.write("findings: %s is already stored; findings.py update attaches evidence, steps or a new rating\n" % finding["id"])
     emit({"id": finding["id"], "created": created})
     return 0
 
 
 def cmd_validate(args: argparse.Namespace) -> int:
     _, run = resolve_run(args)
-    emit({"findings": len(load(run))})
+    found = load(run)
+    emit({"findings": len(found), "missing_evidence": missing_evidence(run, found)})
     return 0
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    root, run = resolve_run(args)
+    if (args.reproductions is None) != (args.attempts is None):
+        raise Exit(2, "--reproductions and --attempts go together")
+    pair = None if args.reproductions is None else (args.reproductions, args.attempts)
+    try:
+        with secrets_scrub.active(root):
+            changed = update(run, args.id, reason=args.reason, status=args.status, severity=args.severity, kind=args.kind,
+                             evidence=args.evidence, steps=args.step, reproductions=pair, duplicate_of=args.duplicate_of)
+    except Refused as exc:
+        raise Exit(2, str(exc)) from None
+    first = changed[0]
+    out: Dict[str, Any] = {"id": first[0]["id"], "updated": True, "changes": first[1]}
+    if args.duplicate_of is not None:
+        out["duplicate_of"] = args.duplicate_of
+    emit(out)
+    return 0
+
+
+def cmd_evidence(args: argparse.Namespace) -> int:
+    root, run = resolve_run(args)
+    try:
+        with secrets_scrub.active(root):
+            emit(copy_evidence(run, args.source, args.surface, args.name))
+    except Refused as exc:
+        raise Exit(2, str(exc)) from None
+    return 0
+
+
+def _one_line(text: object, limit: int = 100) -> str:
+    shown = "".join(" " if unicodedata.category(c) in ("Cc", "Cs", "Zl", "Zp", "Cf") else c for c in str(text))
+    return shown if len(shown) <= limit else shown[:limit - 3] + "..."
+
+
+def compact_line(f: Mapping) -> str:
+    """One tab-separated line for `list --compact`: id, surface, kind, severity, status, oracle, route, title."""
+    return "\t".join([f["id"]] + [_one_line(f[key], 60) for key in ("surface", "kind", "severity", "status", "oracle", "route")] + [_one_line(f["title"])])
 
 
 def cmd_list(args: argparse.Namespace) -> int:
     if args.status is not None and args.status not in STATUSES:
         raise Exit(2, "status must be one of %s" % ", ".join(STATUSES))
+    for flag, value, allowed in (("surface", args.surface, paths.SURFACES), ("severity", args.severity, SEVERITIES), ("kind", args.kind, KINDS)):
+        if value is not None and value not in allowed:
+            raise Exit(2, "%s must be one of %s" % (flag, ", ".join(allowed)))
     _, run = resolve_run(args)
-    emit([f for f in load(run) if args.status is None or f["status"] == args.status])
+    wanted = [f for f in load(run) if all(value is None or f[key] == value for key, value in (
+        ("status", args.status), ("surface", args.surface), ("severity", args.severity), ("kind", args.kind)))]
+    if args.compact:
+        sys.stdout.write("".join(compact_line(f) + "\n" for f in wanted))
+    else:
+        emit(wanted)
     return 0
 
 
@@ -623,23 +918,46 @@ def build_parser() -> argparse.ArgumentParser:
     source.add_argument("--file", help="a file holding the finding as one JSON object")
     source.add_argument("--candidate", metavar="ID",
                         help="an API-, SEC-, DAST-, WEB-, MOB-, MCP-, CLI- or TG- candidate of the run's candidates/*.json, stored as a finding")
-    p.add_argument("--reproductions", type=int, metavar="N", help="with --candidate: replays that reproduced it")
-    p.add_argument("--attempts", type=int, metavar="M", help="with --candidate: replays that ran")
-    p.add_argument("--confidence", metavar="LEVEL", help="with --candidate: %s" % ", ".join(CONFIDENCES))
-    p.add_argument("--oracle-level", metavar="N", help="with --candidate: 1, 2 or 3")
+    p.add_argument("--reproductions", type=int, metavar="N", help="with --candidate: replays that reproduced it; required with --candidate")
+    p.add_argument("--attempts", type=int, metavar="M", help="with --candidate: replays that ran; required with --candidate")
+    p.add_argument("--confidence", metavar="LEVEL", help="with --candidate: %s; required with --candidate" % ", ".join(CONFIDENCES))
+    p.add_argument("--oracle-level", metavar="N", help="with --candidate: 1, 2 or 3 (the candidate's own oracle_level, as read from its file); required with --candidate")
     p.add_argument("--severity", metavar="LEVEL", help="with --candidate, optional: the verifier's own rating, one of %s; replaces the candidate's and is recorded as a step "
                    "(\"Rated by the verifier\")" % ", ".join(SEVERITIES))
     p.add_argument("--kind", metavar="KIND", help="with --candidate, optional: %s; replaces the candidate's, recorded the same way" % ", ".join(KINDS))
     p.add_argument("--reproduced-by", metavar="ORACLE", help="with --candidate, optional: the oracle that reproduced it when it is not the "
                    "candidate's own (dalfox-xss for a ZAP candidate); stored as a step of the finding")
     p.set_defaults(func=cmd_add)
-    p = sub.add_parser("validate", help="check every stored finding; exit 5 names the first bad line")
+    p = sub.add_parser("validate", help="check every stored finding; exit 5 names the first bad line; prints missing_evidence")
     p.add_argument("--run", required=True)
     p.set_defaults(func=cmd_validate)
-    p = sub.add_parser("list", help="print the stored findings as a JSON array")
+    p = sub.add_parser("list", help="print the stored findings as a JSON array (or one line each with --compact)")
     p.add_argument("--run", required=True)
     p.add_argument("--status", help="only findings with this status: %s" % ", ".join(STATUSES))
+    p.add_argument("--surface", help="only findings of this surface: %s" % ", ".join(paths.SURFACES))
+    p.add_argument("--severity", help="only findings of this severity: %s" % ", ".join(SEVERITIES))
+    p.add_argument("--kind", help="only findings of this kind: %s" % ", ".join(KINDS))
+    p.add_argument("--compact", action="store_true", help="one tab-separated line per finding (id, surface, kind, severity, status, oracle, route, title) instead of JSON")
     p.set_defaults(func=cmd_list)
+    p = sub.add_parser("update", help="withdraw, mute, re-rate or correct a stored finding, attach evidence or steps, or mark it a duplicate; the id and the fingerprint stay")
+    p.add_argument("--run", required=True)
+    p.add_argument("--id", required=True, metavar="DQ-xxxxxxxx", help="the stored finding")
+    p.add_argument("--reason", required=True, help="why, 1 to %d characters; stored as the last step (\"Updated: <reason> (...)\")" % MAX_REASON)
+    p.add_argument("--status", metavar="STATUS", help="%s" % ", ".join(STATUSES))
+    p.add_argument("--severity", metavar="LEVEL", help="%s" % ", ".join(SEVERITIES))
+    p.add_argument("--kind", metavar="KIND", help="%s" % ", ".join(KINDS))
+    p.add_argument("--evidence", action="append", default=[], metavar="PATH", help="a plain file under the run's evidence/ folder to add to the finding (repeatable; `evidence` copies a log there)")
+    p.add_argument("--step", action="append", default=[], metavar="TEXT", help="a step to add (repeatable)")
+    p.add_argument("--reproductions", type=int, metavar="N", help="replays that reproduced it; with --attempts, replaces the pair")
+    p.add_argument("--attempts", type=int, metavar="M", help="replays that ran; with --reproductions")
+    p.add_argument("--duplicate-of", metavar="DQ-yyyyyyyy", help="mute --id as a duplicate of this finding, which stays and gets a step naming --id; --evidence goes to it")
+    p.set_defaults(func=cmd_update)
+    p = sub.add_parser("evidence", help="copy a text file of the run (a log) masked into evidence/<surface>/ so that a finding can cite it; prints its path")
+    p.add_argument("--run", required=True)
+    p.add_argument("--from", dest="source", required=True, metavar="RELATIVE_PATH", help="a plain text file of at most 1 MiB, relative to the run folder")
+    p.add_argument("--surface", required=True, help="one of %s" % ", ".join(paths.SURFACES))
+    p.add_argument("--name", help="the file name (letters, digits and . _ -; default: the source's base name)")
+    p.set_defaults(func=cmd_evidence)
     return parser
 
 
