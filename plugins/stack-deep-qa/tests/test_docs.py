@@ -1912,5 +1912,32 @@ class PilotGapDocs(unittest.TestCase):                                         #
         self.assertNotIn("A value that is not an absolute URL is not checked", text)
 
 
+class LeaseLaneDocs(unittest.TestCase):
+    """Pilot-gap fixes of the lease lane that are documented in `references/leases.md` (R1, R9, R10, A1, A2): the text holds what the code does."""
+
+    def leases(self):
+        return " ".join((PLUGIN / "skills/deep-qa/references/leases.md").read_text(encoding="utf-8").split())
+
+    def create_section(self):
+        flat = self.leases()
+        return flat[flat.index("## What `create` does"):flat.index("An order that got no clear answer")]
+
+    def test_create_is_documented_with_its_waits_and_a_warning_against_a_short_timeout(self):
+        section = self.create_section()
+        for words in ("60 minutes", "15 minutes", "about 20 minutes", "no short timeout", "READY_TIMEOUT_S", "SSH_TIMEOUT_S", "13 to 20 minutes", "deleted and its price is spent for nothing",
+                      "Run `create` in the background and never under a short timeout.", "the machine just ordered is deleted"):
+            self.assertIn(words, section)
+        self.assertEqual((lease.READY_TIMEOUT_S, lease.SSH_TIMEOUT_S), (60 * 60, 15 * 60))
+
+    def test_the_mac_tool_list_and_the_offers_fields_are_documented(self):
+        flat = self.leases()
+        self.assertIn("`node` (the pinned darwin-arm64 Node, first)", flat)
+        self.assertEqual(lease.MAC_TOOLS[0], "node")
+        ios = " ".join((PLUGIN / "skills/mobile-qa/references/ios-mac.md").read_text(encoding="utf-8").split())
+        self.assertIn("`node` (the pinned darwin-arm64 Node, first", ios)
+        for words in ("`meeting_size_total`", "`meeting_size_more`", "`--limit N`", "no CPU feature flags", "`cpu`"):
+            self.assertIn(words, flat)
+
+
 if __name__ == "__main__":
     unittest.main()

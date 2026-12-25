@@ -2102,6 +2102,8 @@ def cmd_create(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
             raise Settled(4, "the machine came back without this plugin's tag and run id and without the ordered name (tags %s); it %s"
                           % (plain_text(answer.get("tags") if answer else None, 80),
                              "was deleted" if deleted else "could NOT be deleted (its deadline stays armed): check the Scaleway console"))
+        warn_line("waiting for the machine's install: usually 13 to 20 minutes, at most %d (then up to %d for ssh); stopping this command deletes the new machine: run it as a background job, not under a short timeout"
+                  % (READY_TIMEOUT_S // 60, SSH_TIMEOUT_S // 60))
         wait_ready(client, record, at)
         server = _api(lambda: client.get(_server_path(KIND_METAL, record["zone"], record["server_id"])))
         record["ip"] = _ipv4(server)
@@ -3105,7 +3107,7 @@ def cmd_prepare(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
 # ---------------------------------------------------------------- prepare a Mac
 
 MAC_SCRIPT = "deep-qa/assets/lease/prepare-macos.sh"
-MAC_TOOLS = ("temurin-jdk", "maestro", "pnpm-10", "pnpm-11", "yarn")
+MAC_TOOLS = ("node", "temurin-jdk", "maestro", "pnpm-10", "pnpm-11", "yarn")        # the pinned Node first: the npm-kind managers below are installed with its `npm`, which a non-interactive login on the Mac image does not have
 MAC_TOOLS_TIMEOUT_S = 3600.0
 MAC_SCRIPT_TIMEOUT_S = 3600.0
 
@@ -3189,8 +3191,11 @@ def _prepare_mac(root: Path, rec: dict, args: argparse.Namespace, environ: Mappi
     _mac_remote(root, rec, environ, script, MAC_SCRIPT_TIMEOUT_S, "the Mac's setup script", input=None if sudo_password is None else sudo_password + "\n",
                 mask=[sudo_password] if sudo_password else [])
     for tool in tools:
-        _mac_remote(root, rec, environ, "cd %s/deep-qa/scripts && python3 -B provision.py install --tool %s --yes" % (REMOTE_DIR, shlex.quote(tool)),
-                    MAC_TOOLS_TIMEOUT_S, "installing %s" % tool)
+        command = "cd %s/deep-qa/scripts && python3 -B provision.py install --tool %s --yes" % (REMOTE_DIR, shlex.quote(tool))
+        if (lock["tools"].get(tool) or {}).get("source") == "npm":                                  # `provision.py` runs a bare `npm`: put the pinned Node's folder first on PATH
+            command = ("cd %s/deep-qa/scripts && P=$(python3 -B provision.py which --tool node --bin node) && PATH=\"${P%%/*}:$PATH\" "
+                       "python3 -B provision.py install --tool %s --yes") % (REMOTE_DIR, shlex.quote(tool))
+        _mac_remote(root, rec, environ, command, MAC_TOOLS_TIMEOUT_S, "installing %s" % tool)
     return tools
 
 
@@ -3438,8 +3443,9 @@ def _effective(root: Path, environ: Mapping[str, str], rec: Mapping[str, Any]) -
     return merged, True
 
 
-UNVOUCHED = ("machine %s carries this plugin's tag and no open lease record and no key file of this project names it: check the Scaleway console "
-             "(`lease.py delete --server ID --zone ZONE --yes` deletes it)")
+UNVOUCHED = ("machine %s carries this plugin's tag and no open lease record and no key file of this project names it. It may belong to another project or session of this plugin "
+             "on the same account: look at its run name and age in the Scaleway console and leave it alone unless it is yours; "
+             "only for a machine that is yours, `lease.py delete --server ID --zone ZONE --yes` deletes it")
 PAST_DEADLINE_GRACE_S = 900
 PAST_DEADLINE = "lease %s is past its deadline with no proof it was deleted: check the Scaleway console"
 
@@ -3624,11 +3630,26 @@ def cmd_status(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     return 0
 
 
+OFFERS_SHOWN = 5                                    # rows of "meeting_size" by default; `--limit` raises it
+OFFERS_LIMIT_RANGE = (1, 50)
+
+
+def _cpu_models(raw: Mapping[str, Any]) -> Optional[str]:
+    """The CPU model names the provider reports for an offer (`cpus[].name`), distinct, in order, joined by `; `; None when it names none. The offer data carries no CPU feature flags
+    (no AVX2, BMI or FMA list), so a tool that needs them is checked on the machine itself, from the model named here."""
+    names: List[str] = []
+    for cpu in raw.get("cpus") or []:
+        name = cpu.get("name") if isinstance(cpu, Mapping) else None
+        if isinstance(name, str) and name.strip() and name.strip() not in names:
+            names.append(name.strip())
+    return plain_text("; ".join(names), 120) if names else None
+
+
 def _offer_row(offer: Offer, raw: Mapping[str, Any], cap: Optional[float]) -> Dict[str, Any]:
     disks = [str(d.get("type", "")) for d in raw.get("disks") or [] if isinstance(d, dict)]
     return {"name": offer.name, "zone": offer.zone, "stock": raw.get("stock"), "eur_per_hour": offer.price_per_hour, "fee": offer.fee,
             "cores": _sum(raw.get("cpus"), "core_count"), "threads": _sum(raw.get("cpus"), "thread_count"),
-            "memory_gb": (_sum(raw.get("memories"), "capacity") or 0) // 10 ** 9, "disk": disks[0] if disks else None,
+            "memory_gb": (_sum(raw.get("memories"), "capacity") or 0) // 10 ** 9, "disk": disks[0] if disks else None, "cpu": _cpu_models(raw),
             "over_cap": cap is not None and offer.price_per_hour > cap + 1e-9}
 
 
@@ -3639,6 +3660,9 @@ def cmd_offers(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     zones = (args.zone,) if args.zone else ZONES
     if args.zone is not None and args.zone not in ZONES:
         raise Stop(2, "--zone is one of %s" % ", ".join(ZONES))
+    shown_rows = OFFERS_SHOWN if args.limit is None else args.limit
+    if not OFFERS_LIMIT_RANGE[0] <= shown_rows <= OFFERS_LIMIT_RANGE[1]:
+        raise Stop(2, "--limit is a number from %d to %d" % OFFERS_LIMIT_RANGE)
     offers, problems = list_offers(client, zones)
     chosen: Optional[Offer] = None
     try:
@@ -3656,7 +3680,10 @@ def cmd_offers(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     if sizing_options_given(args):                                     # without a sizing option the answer is what it always was
         meeting = sized_offers(offers, minimums)
         answer["floor"] = {"cores": minimums.cpus, "threads": minimums.threads, "memory_gb": minimums.memory_gb, "disks": list(minimums.disks)}
-        answer["meeting_size"] = [_offer_row(offer, raw, cap) for offer, raw in meeting[:5]]
+        answer["meeting_size"] = [_offer_row(offer, raw, cap) for offer, raw in meeting[:shown_rows]]
+        answer["meeting_size_total"] = len(meeting)
+        if len(meeting) > shown_rows:
+            answer["meeting_size_more"] = "%d more fit; narrow with --zone or --min-cores, or raise --limit" % (len(meeting) - shown_rows)
         if cap is not None:
             answer["cap_eur_per_hour"] = cap
         if chosen is None:
@@ -3753,6 +3780,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("offers", cmd_offers, "list the hourly offers and the one create would pick (read only)")
     p.add_argument("--zone", help="one of %s" % ", ".join(ZONES))
     p.add_argument("--purpose", choices=PURPOSES, default=None, help="the machine for this purpose (default android): docker-host needs 4 cores and 16 GB, not 6 and 32")
+    p.add_argument("--limit", type=int, default=None, metavar="N", help="with a sizing option: show N rows that meet the size, %d to %d (default %d)" % (*OFFERS_LIMIT_RANGE, OFFERS_SHOWN))
     sizing_arguments(p)
     p = add("create", cmd_create, "order a machine; exit 3 until --yes (the price and the SDK terms are shown first)")
     p.add_argument("--run", required=True)

@@ -3830,6 +3830,27 @@ class VouchedFacts(Base):
         self.assertIn("Scaleway console", err)
         self.assertNotIn("f0f0f0", err)                                                              # an id, never a name
 
+    def test_create_says_at_the_start_of_the_install_wait_how_long_it_is_and_that_stopping_deletes_the_machine(self):
+        code, out, err = self.create()
+        line = [l for l in err.splitlines() if "13 to 20 minutes" in l]
+        self.assertEqual(len(line), 1, err)                                                           # one line, on standard error
+        for words in ("install", "at most 60", "deletes the new machine"):
+            self.assertIn(words, line[0])
+        self.assertNotIn("13 to 20 minutes", out)                                                     # the JSON answer on standard output is not touched
+        self.assertIn("deep-qa/lease-created@1", out)
+
+    def test_the_unvouched_warning_says_it_may_be_another_projects_machine_before_it_names_the_delete(self):
+        self.fake.add_metal("server-forgotten", tags=["deep-qa", "run:%s" % RUN], name="deepqa-%s-f0f0f0" % RUN)
+        code, out, err = self.lease("sweep")
+        self.assertEqual(code, 4, err)                                                               # the exit code and the field are as they were
+        self.assertEqual(json.loads(out)["unvouched"], ["server-forgotten"])
+        line = [l for l in err.splitlines() if "server-forgotten" in l][0]
+        for words in ("another project", "leave it alone", "lease.py delete --server ID --zone ZONE --yes"):
+            self.assertIn(words, line)
+        self.assertLess(line.index("another project"), line.index("leave it alone"))                # the caution first,
+        self.assertLess(line.index("leave it alone"), line.index("lease.py delete --server"))        # the remedy only after it
+        self.assertIn("run name and age", line)
+
     def test_a_machine_an_open_record_or_a_key_file_names_is_vouched_for(self):
         self.create()
         code, out, err = self.lease("sweep")
@@ -4077,10 +4098,18 @@ class AppleSilicon(AppleBase):
         code, out, err = self.lease("prepare", "--run", self.run_id, "--lease", "lease-1a2b3c4d", "--surface", "ios")
         self.assertEqual(code, 0, err)
         installs = [argv[-1] for argv in self.runner.calls if argv[0] == "ssh" and "provision.py install --tool" in argv[-1]]
-        tools = [re.search(r"--tool (\S+)", c).group(1) for c in installs]
-        self.assertEqual(tools, ["temurin-jdk", "maestro", "pnpm-10", "pnpm-11", "yarn"])                      # the managers an app's lockfile names, installed from the committed npm lockfiles
+        tools = [re.search(r"install --tool (\S+)", c).group(1) for c in installs]
+        self.assertEqual(tools, ["node", "temurin-jdk", "maestro", "pnpm-10", "pnpm-11", "yarn"])              # the pinned Node first, then the managers an app's lockfile names, installed from the committed npm lockfiles
         self.assertTrue(all(c.rstrip().endswith("--yes") for c in installs))
         self.assertEqual(json.loads(out)["tools"], tools)
+        for command, tool in zip(installs, tools):                                                          # an npm-kind tool is installed with the pinned `npm` first on PATH: the Mac image has none on a non-interactive login
+            if tool in ("pnpm-10", "pnpm-11", "yarn"):
+                self.assertIn("provision.py which --tool node --bin node", command, tool)
+                self.assertIn('PATH="${P%/*}:$PATH"', command, tool)
+                self.assertTrue(command.index("provision.py which") < command.index("provision.py install"), tool)
+            else:
+                self.assertNotIn("provision.py which", command, tool)
+                self.assertNotIn("PATH=", command, tool)
 
     def test_ssh_retries_are_slow_and_bounded(self):
         self.runner.fail(lambda argv: argv[0] == "ssh", [255])
@@ -5271,6 +5300,56 @@ class WithAndroid(SizedBase):
         report = json.loads(out)
         self.assertNotIn("android", report)
         self.assertNotIn("next", report)
+
+
+class OffersShown(SizedBase):
+    """`offers` with a sizing option shows five rows that meet the size by default; it says how many more fit and takes `--limit` (R9); each row names the CPU model (A2)."""
+
+    def many(self, count):
+        base = next(o for o in fixture("offers-sized.json")["fr-par-2"]["offers"] if o["name"] == "SZ-6C32G-SSD")
+        offers = []
+        for i in range(count):
+            offers.append({**base, "id": "offer-demo-%d" % i, "name": "SZ-DEMO-%d" % i, "price_per_hour": {"currency_code": "EUR", "units": 0, "nanos": (150 + i) * 1000000}})
+        self.fake.offers = {"fr-par-2": {"offers": offers, "total_count": count}}
+
+    def test_seven_fitting_offers_show_five_rows_and_say_how_many_more_fit(self):
+        self.many(7)
+        code, shown, err = self.picked("--purpose", "docker-host", "--min-cores", "6")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(shown["meeting_size"]), 5)
+        self.assertEqual(shown["meeting_size_total"], 7)
+        self.assertEqual(shown["meeting_size_more"], "2 more fit; narrow with --zone or --min-cores, or raise --limit")
+
+    def test_limit_shows_more_rows_and_the_note_goes_when_every_row_is_shown(self):
+        self.many(7)
+        code, shown, err = self.picked("--purpose", "docker-host", "--min-cores", "6", "--limit", "7")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(shown["meeting_size"]), 7)
+        self.assertEqual(shown["meeting_size_total"], 7)
+        self.assertNotIn("meeting_size_more", shown)
+        code, shown, err = self.picked("--purpose", "docker-host", "--min-cores", "6", "--limit", "3")
+        self.assertEqual((len(shown["meeting_size"]), shown["meeting_size_more"]), (3, "4 more fit; narrow with --zone or --min-cores, or raise --limit"))
+
+    def test_three_fitting_offers_carry_the_total_and_no_sentence(self):
+        self.many(3)
+        code, shown, err = self.picked("--purpose", "docker-host", "--min-cores", "6")
+        self.assertEqual(code, 0, err)
+        self.assertEqual((len(shown["meeting_size"]), shown["meeting_size_total"]), (3, 3))
+        self.assertNotIn("meeting_size_more", shown)
+
+    def test_limit_is_one_to_fifty_and_alone_adds_no_key(self):
+        for bad in ("0", "51", "-1"):
+            self.assertEqual(self.lease("offers", "--zone", "fr-par-2", "--min-cores", "6", "--limit", bad)[0], 2, bad)
+        code, shown, err = self.picked("--limit", "9")
+        self.assertEqual(set(shown), {"chosen", "offers", "errors"}, err)                              # `--limit` is not a sizing option: the plain answer is what it was
+
+    def test_a_row_names_the_cpu_model_the_provider_reports(self):
+        self.many(1)
+        raw = self.fake.offers["fr-par-2"]["offers"][0]
+        raw["cpus"] = [{**raw["cpus"][0], "name": "Demo x86 CPU E5-0000"}]
+        code, shown, err = self.picked("--purpose", "docker-host", "--min-cores", "6")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(shown["meeting_size"][0]["cpu"], "Demo x86 CPU E5-0000")
 
 
 class Cap(SizedBase):

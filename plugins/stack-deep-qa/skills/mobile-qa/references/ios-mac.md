@@ -124,7 +124,7 @@ python3 skills/mobile-qa/scripts/maestro_cmd.py test --run "$RUN" --flow flows/l
 ```
 
 - On a simulator Maestro runs on the Mac against the simulator's UDID: `maestro --device <udid> test --format junit --output ... --test-output-dir ... --debug-output ... FLOW`, the pinned
-  darwin-arm64 build under `~/.cache/deep-qa/tools` with the pinned JDK 17 (`provision.py install --tool temurin-jdk` and `--tool maestro` on the Mac; the lock pins both for `darwin-arm64` by URL and sha256).
+  darwin-arm64 build under `~/.cache/deep-qa/tools` with the pinned JDK 17 (`provision.py install --tool temurin-jdk` and `--tool maestro` on the Mac; the lock pins both for `darwin-arm64` by URL and sha256). `lease.py prepare --surface ios` installs the Mac's tools in this order: `node` (the pinned darwin-arm64 Node, first: the package managers are installed with its `npm`, which a non-interactive login on the Mac image does not have), `temurin-jdk`, `maestro`, `pnpm-10`, `pnpm-11`, `yarn`.
 - The flows are read and checked here first, exactly as for Android (the same closed list of commands, no script, no `*WithAI`, `appId` is the scope's app); the checked private copy is shipped to
   `deepqa-maestro-<run>-<n>` on the Mac (mode 0700). A custom-scheme `openLink` is refused on iOS: no Info.plist is imported into the app model, so no deep link can be judged.
 - A role's values reach Maestro only through `env.sh` in that folder (written from standard input under `umask 077`, sourced by the run, never on a command line); the folder is removed whatever
