@@ -43,6 +43,26 @@ def pw_report(*statuses, errors=(), stats=True):
     return json.dumps(document)
 
 
+LEASE = "lease-1"
+
+
+def tree_state(folder):
+    """Every entry below `folder` with its kind, its SHA-256 (a link: its target) and its modification time: what a read-only use must leave as it found it."""
+    state = {}
+    for base, dirs, names in os.walk(str(folder)):
+        for name in sorted(dirs + names):
+            path = os.path.join(base, name)
+            info = os.lstat(path)
+            if stat.S_ISLNK(info.st_mode):
+                digest = os.readlink(path)
+            elif stat.S_ISREG(info.st_mode):
+                digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+            else:
+                digest = None
+            state[os.path.relpath(path, str(folder))] = (stat.S_IFMT(info.st_mode), digest, info.st_mtime_ns)
+    return state
+
+
 class Codify(unittest.TestCase):
     def setUp(self):
         self.root = make_project(self, {"package.json": "{}\n", ".deep-qa/.gitignore": "*\n!.gitignore\n!scope.yml\n",
@@ -630,6 +650,115 @@ class Codify(unittest.TestCase):
         self.assertEqual(self.specs_in_plan(), ["tests/e2e/deep-qa/specs/checkout.spec.ts"])
         self.assertIn("clone", self.not_passed())
 
+    # ---- C6: a run pulled back from a leased machine
+
+    def pull(self, suffix="", keep_local=False, lease=LEASE):
+        """The run as `remote.py pull` leaves it, below `.deep-qa/remote/<lease>/runs/`; the project's own copy is removed unless `keep_local`."""
+        target = self.root / ".deep-qa/remote" / lease / "runs" / (RUN + suffix)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(str(self.run_dir), str(target))
+        if not keep_local:
+            shutil.rmtree(str(self.run_dir))
+        return target
+
+    def test_plan_with_dir_reads_the_pulled_copy_and_needs_no_local_run(self):
+        pulled = self.pull(".2")
+        self.assertEqual(self.main("plan", "--run", RUN), 2)                                       # the project holds no run of its own
+        self.assertEqual(self.main("plan", "--run", RUN, "--dir", str(pulled)), 0, self.err)
+        plan = json.loads(self.out)
+        self.assertEqual(sorted(f["dst"] for f in plan["files"]), ["tests/e2e/deep-qa/deep-qa-fixture.ts", "tests/e2e/deep-qa/policy.ts", "tests/e2e/deep-qa/specs/checkout.spec.ts",
+                                                                 "tests/hurl/deep-qa/orders.hurl"])
+        self.assertEqual(plan["branch"], "deep-qa/" + RUN)
+        self.assertEqual(plan["worktree"], str(self.root / ".deep-qa/codify" / RUN))           # the local project's worktree, not a folder of the copy
+
+    def test_write_with_dir_commits_on_the_local_branch_leaves_the_copy_alone_and_writes_a_record(self):
+        pulled = self.pull(".2")
+        before = tree_state(pulled)
+        self.assertEqual(self.main("write", "--run", RUN, "--dir", str(pulled), "--yes"), 0, self.err)
+        self.assertEqual(tree_state(pulled), before)                                              # every file, as it was pulled
+        self.assertEqual(self.committed(), ["tests/e2e/deep-qa/deep-qa-fixture.ts", "tests/e2e/deep-qa/policy.ts", "tests/e2e/deep-qa/specs/checkout.spec.ts", "tests/hurl/deep-qa/orders.hurl"])
+        self.assertFalse(any("test.generated" in c for c in self.calls))                           # the pulled ledger stays as pulled: nothing is appended anywhere
+        record = self.root / ".deep-qa/codify" / (RUN + ".json")
+        document = json.loads(record.read_text())
+        self.assertEqual(document["run"], RUN)
+        self.assertEqual(document["branch"], "deep-qa/" + RUN)
+        self.assertEqual(document["pulled_from"], ".deep-qa/remote/%s/runs/%s.2" % (LEASE, RUN))
+        self.assertEqual(sorted(f["dst"] for f in document["files"]), self.committed())
+        for item in document["files"]:                                                              # the digest of what was committed
+            blob = subprocess.run(["git", "-C", str(self.root), "show", "deep-qa/%s:%s" % (RUN, item["dst"])], capture_output=True, check=True).stdout
+            self.assertEqual(item["sha256"], hashlib.sha256(blob).hexdigest(), item["dst"])
+        printed = json.loads(self.out)
+        self.assertEqual(printed["record"], ".deep-qa/codify/%s.json" % RUN)
+        self.assertIn("ledger", printed)
+        self.assertIn("not appended", printed["ledger"])
+
+    def test_the_run_folder_of_the_project_is_a_dir_too_and_logs_as_always(self):
+        self.assertEqual(self.main("write", "--run", RUN, "--dir", str(self.run_dir), "--yes"), 0, self.err)
+        self.assertTrue(any("test.generated" in c for c in self.calls))
+        self.assertFalse((self.root / ".deep-qa/codify" / (RUN + ".json")).exists())
+
+    def test_dir_is_checked_as_pilot_checks_it(self):
+        pulled = self.pull(".2", keep_local=True)
+        elsewhere = self.root.parent / (self.root.name + "-elsewhere")
+        shutil.copytree(str(self.run_dir), str(elsewhere))
+        self.addCleanup(lambda: shutil.rmtree(str(elsewhere), ignore_errors=True))
+        inside = self.root / ".deep-qa/not-a-run"
+        shutil.copytree(str(self.run_dir), str(inside))
+        for refused in (elsewhere, inside, pulled.parent, self.root / ".deep-qa/runs/nope"):
+            for command in (("plan",), ("write", "--yes")):
+                self.assertEqual(self.main(*command, "--run", RUN, "--dir", str(refused)), 2, (command, str(refused)))
+        self.assertFalse(self.branch_exists())
+        self.assertEqual(self.main("plan", "--run", RUN, "--dir", str(elsewhere)), 2)
+        self.assertIn("--dir must be a run folder of this project or a pulled copy below .deep-qa/remote", self.err)
+
+    def test_a_copy_marked_incomplete_is_refused(self):
+        pulled = self.pull(".2")
+        (pulled / "incomplete.json").write_text("{}\n")
+        for command in (("plan",), ("write", "--yes")):
+            self.assertEqual(self.main(*command, "--run", RUN, "--dir", str(pulled)), 2, command)
+            self.assertIn("incomplete.json", self.err)
+        self.assertFalse(self.branch_exists())
+        self.assertFalse((self.root / ".deep-qa/codify").exists())
+
+    def test_dir_must_be_a_copy_of_the_run_that_is_named(self):
+        pulled = self.pull(".2")
+        self.assertEqual(self.main("plan", "--run", "20261204-101500-ffff", "--dir", str(pulled)), 2)
+        self.assertIn("--run", self.err)
+
+    def test_a_secret_in_a_pulled_file_is_refused_by_the_projects_secret_check(self):
+        pulled = self.pull()
+        policy = pulled / "web/project/policy.ts"
+        policy.write_text(policy.read_text() + "const headers = { Authorization: 'Bearer example-not-a-token' };\n")
+        self.assertEqual(self.main("write", "--run", RUN, "--dir", str(pulled), "--yes"), 4)
+        self.assertFalse(self.branch_exists())
+        self.assertFalse((self.root / ".deep-qa/codify" / (RUN + ".json")).exists())
+
+    def test_an_existing_record_is_refused_before_git_is_touched(self):
+        pulled = self.pull()
+        record = self.root / ".deep-qa/codify" / (RUN + ".json")
+        record.parent.mkdir(parents=True)
+        record.write_text("{}\n")
+        self.assertEqual(self.main("write", "--run", RUN, "--dir", str(pulled), "--yes"), 4)
+        self.assertFalse(self.branch_exists())
+        self.assertEqual(record.read_text(), "{}\n")
+
+    def test_a_failed_record_is_exit_1_and_leaves_the_branch(self):
+        pulled = self.pull()
+        with mock.patch.object(codify, "write_json_atomic", side_effect=OSError("disk")):
+            self.assertEqual(self.main("write", "--run", RUN, "--dir", str(pulled), "--yes"), 1)
+        self.assertTrue(self.branch_exists())
+        self.assertIn("record", self.err)
+
+    def test_dir_is_an_option_of_plan_and_write_and_is_not_abbreviated(self):
+        parser = codify.build_parser()
+        self.assertEqual(parser.parse_args(["plan", "--run", RUN, "--dir", "x"]).dir, "x")
+        self.assertEqual(parser.parse_args(["write", "--run", RUN, "--dir", "x", "--yes"]).dir, "x")
+        self.assertIsNone(parser.parse_args(["plan", "--run", RUN]).dir)
+        for flag in ("--di", "--d"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+                parser.parse_args(["plan", "--run", RUN, flag, "x"])
+            self.assertEqual(raised.exception.code, 2, flag)
+
     def test_nothing_to_codify_is_refused(self):
         self.report(1, {"/in/orders.hurl": False})
         (self.run_dir / "flows.json").unlink()
@@ -965,11 +1094,27 @@ class McpCodify(unittest.TestCase):
         plan = codify.plan(self.root, RUN)
         self.assertEqual((plan["files"], plan["mcp"]), ([], {"unsupported": [], "notes": []}))
 
+    def test_a_pulled_run_gets_its_generated_mcp_file_without_one_byte_written_into_the_copy(self):          # C6
+        self.project(self.PYTHON)
+        pulled = self.root / ".deep-qa/remote/lease-1/runs" / (RUN + ".2")
+        pulled.parent.mkdir(parents=True)
+        shutil.copytree(str(self.run_dir), str(pulled))
+        shutil.rmtree(str(self.run_dir))
+        before = tree_state(pulled)
+        self.assertEqual(self.main("write", "--run", RUN, "--dir", str(pulled), "--yes"), 0, self.err)
+        self.assertEqual(tree_state(pulled), before)
+        self.assertFalse((pulled / "mcp/codify").exists())
+        self.assertEqual(sorted(git(self.root, "show", "--name-only", "--format=", "deep-qa/" + RUN).split()), ["tests/deep_qa/test_mcp_demo_server.py"])
+        text = git(self.root, "show", "deep-qa/%s:tests/deep_qa/test_mcp_demo_server.py" % RUN)
+        compile(text, "generated", "exec")
+        self.assertFalse(any("test.generated" in c for c in self.calls))
+        self.assertIn("tests/deep_qa/test_mcp_demo_server.py", [f["dst"] for f in json.loads((self.root / ".deep-qa/codify" / (RUN + ".json")).read_text())["files"]])
+
     def test_an_existing_test_file_is_never_overwritten_and_a_changed_generated_file_is_refused(self):
         self.project(self.PYTHON)
         plan = codify.plan(self.root, RUN)
         (self.run_dir / "mcp/codify/test_mcp_demo_server.py").write_text("changed after the plan\n")
-        with mock.patch.object(codify, "plan", return_value=plan):
+        with mock.patch.object(codify, "_plan", return_value=(plan, {}, self.run_dir, False)):          # the plan that was taken before the file changed
             self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
         self.assertIn("changed after it was checked", self.err)
         self.assertFalse(git(self.root, "branch", "--list", "deep-qa/" + RUN).strip())
@@ -1718,6 +1863,23 @@ class BatsCodify(unittest.TestCase):
     def committed(self):
         return sorted(git(self.root, "show", "--name-only", "--format=", "deep-qa/" + RUN).split())
 
+    def test_a_pulled_run_gets_its_passed_bats_file_without_one_byte_written_into_the_copy(self):          # C6
+        self.records(run_record(1, ["config", "get", "name"], 0, 0, "shop-1\n"))
+        codify.plan(self.root, RUN)                                                                                              # what the lease's own plan staged
+        name = next(iter(self.staged()))
+        text = self.staged()[name].read_text()
+        self.result(1, {name: (self.sha(name), True)})
+        shutil.rmtree(str(self.run_dir / "cli/bats/candidates"))                                                                 # a copy that was pulled before anything was staged
+        pulled = self.root / ".deep-qa/remote/lease-1/runs" / (RUN + ".2")
+        pulled.parent.mkdir(parents=True)
+        shutil.copytree(str(self.run_dir), str(pulled))
+        shutil.rmtree(str(self.run_dir))
+        before = tree_state(pulled)
+        self.assertEqual(self.main("write", "--run", RUN, "--dir", str(pulled), "--yes"), 0, self.err)
+        self.assertEqual(tree_state(pulled), before)
+        self.assertFalse((pulled / "cli/bats/candidates").exists())
+        self.assertEqual(git(self.root, "show", "deep-qa/%s:tests/bats/deep-qa/%s" % (RUN, name)), text)
+
     def test_a_file_edited_after_its_run_or_a_newest_result_that_cannot_be_read_is_not_copied(self):
         self.records(run_record(1, ["status"], 0, 0, "ok\n"))
         codify.plan(self.root, RUN)
@@ -2074,6 +2236,18 @@ class TelegramCodify(unittest.TestCase):
             code = codify.main(["--root", str(self.root), *args])
         self.out, self.err = out.getvalue(), err.getvalue()
         return code
+
+    def test_a_pulled_run_gets_its_passed_seam_file_without_one_byte_written_into_the_copy(self):          # C6
+        (ts,) = self.result(1, "grammy", ("handler-smoke",))
+        pulled = self.root / ".deep-qa/remote/lease-1/runs" / RUN
+        pulled.parent.mkdir(parents=True)
+        shutil.copytree(str(self.run_dir), str(pulled))
+        shutil.rmtree(str(self.run_dir))
+        before = tree_state(pulled)
+        self.assertEqual(self.main("write", "--run", RUN, "--dir", str(pulled), "--yes"), 0, self.err)
+        self.assertEqual(tree_state(pulled), before)
+        self.assertFalse((pulled / "telegram/codify").exists())
+        self.assertEqual(git(self.root, "show", "deep-qa/%s:tests/deep-qa/%s" % (RUN, ts)), self.tg.generate("grammy", "handler-smoke")[ts])
 
     def test_a_passed_file_goes_into_the_projects_own_test_folder_with_the_dev_dependency_printed_and_nothing_vendored(self):
         (ts,) = self.result(1, "grammy", ("handler-smoke",))
