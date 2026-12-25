@@ -2837,6 +2837,15 @@ class Rebuild(LaneBase):
         self.assertEqual(self.run_cmd(fake, "reset", "--run", RUN)[0], 0)
         self.assertIn("--build", self.up_argv(fake))
 
+    def test_an_in_process_caller_that_builds_its_own_arguments_still_resets(self):
+        import argparse
+        fake = FakeDocker()
+        self.assertEqual(self.up(fake)[0], 0)                                                   # role_matrix.reset_sandbox calls cmd_reset with a bare Namespace
+        fake.calls.clear()
+        with mock.patch.object(sandbox, "RUNNER", fake), mock.patch.object(compose_read, "RUNNER", with_yq(fake)), mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(sandbox.cmd_reset(argparse.Namespace(root_path=self.root, run=RUN)), 0)
+        self.assertIn("--build", self.up_argv(fake))
+
     def test_env_json_without_no_build_still_loads(self):
         fake = FakeDocker()
         self.assertEqual(self.up(fake)[0], 0)

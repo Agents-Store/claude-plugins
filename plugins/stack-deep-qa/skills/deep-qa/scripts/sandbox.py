@@ -1752,11 +1752,11 @@ def cmd_up(args: argparse.Namespace) -> int:
     _need_forwarder_image(root)
     _need_image(root, "yq")
     _check_gateway_isolation(root, args.run)
-    ports, forwarder, networks = _bring_up(root, args.run, files, pins=pins, build=not args.no_build)
+    ports, forwarder, networks = _bring_up(root, args.run, files, pins=pins, build=not getattr(args, "no_build", False))
     _write_env(root, args.run, {
         "schema": ENV_SCHEMA, "project": project_name(args.run), "compose_files": files, "services": ports,
         "forwarder": forwarder, "publisher": publisher_name(args.run) if ports else None, "network": _scan_network(args.run), "networks": networks,
-        "seeds": [], "started_at": _now(), "stopped_at": None, **({"env_file": env_file} if env_file else {}), **({"pins": pins} if pins else {}), **({"no_build": True} if args.no_build else {})})        # the path only, never a value
+        "seeds": [], "started_at": _now(), "stopped_at": None, **({"env_file": env_file} if env_file else {}), **({"pins": pins} if pins else {}), **({"no_build": True} if getattr(args, "no_build", False) else {})})        # the path only, never a value
     _note(root, args.run, {"sandbox": "up", "project": project_name(args.run), "services": len(ports)})
     _say("sandbox up: %s" % project_name(args.run))
     return 0
@@ -1849,8 +1849,8 @@ def cmd_reset(args: argparse.Namespace) -> int:
     if code != 0:
         raise Exit(4, "docker compose down failed (exit %d): %s" % (code, _brief(err)))
     try:
-        ports, forwarder, networks = _bring_up(root, args.run, env["compose_files"], pins=env.get("pins") or None,       # the same pinned ports again
-                                               build=not (args.no_build or env.get("no_build") is True))                  # and the run's own choice about building (`reset --no-build` skips it for this reset only)
+        ports, forwarder, networks = _bring_up(root, args.run, env["compose_files"], pins=env.get("pins") or None,        # the same pinned ports again
+                                               build=not (getattr(args, "no_build", False) or env.get("no_build") is True))       # the run's own choice; `reset --no-build` skips it for this reset only (getattr: `role_matrix.reset_sandbox` passes a Namespace of its own)
     except Exit:
         env["stopped_at"] = _now()          # _bring_up already removed what it started
         _write_env(root, args.run, env)
