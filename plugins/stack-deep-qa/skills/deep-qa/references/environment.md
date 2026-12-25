@@ -12,9 +12,11 @@ they are and changes only how they are named, published and networked.
 python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" up --run "$RUN" --compose compose.yml
 python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" ports --run "$RUN" --json
 python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" seed --run "$RUN" --service web -- ./seed.sh --demo
-python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" seed --run "$RUN" --service web --file .deep-qa/env/seed.sh
+python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" seed --run "$RUN" --service web --file .deep-qa/env/seed.sh --verify 'test -f /ready'
 python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" reset --run "$RUN"
 python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" mail --run "$RUN" --to jane@example.test
+python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" logs --run "$RUN" --service web --tail 50
+python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" restart --run "$RUN" --service web
 python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" status --json
 python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
 ```
@@ -31,6 +33,14 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
   (a login callback, a CORS or cookie rule, a base URL baked into a build). The pin must name a TCP port the sandbox publishes (a `ports` target, or an `expose` entry, see below), a mapping and a host port each once, else exit 2 before anything
   starts. The publisher still binds `127.0.0.1` only (`-p 127.0.0.1:HOSTPORT:SLOT`); the port is checked after the publisher starts, and one that is already in use on this machine is exit 4 naming the port, with what `up` started taken down again. `env.json` records the
   pins (`pins`, only when used) and `ports --json` shows them; `reset` publishes the same ports again (a publisher it keeps holds them; one it has to replace is started with the pins).
+- A start builds the services that have a `build:` section, through the layer cache: `up` and `reset` end the Compose `up` call with `--build`, so a changed Dockerfile, inline file or pushed source never runs from an old image, and an unchanged
+  build is cheap. `up --no-build` keeps an existing image instead (`env.json` records `"no_build": true`, absent means false, and `reset` repeats the run's choice); `reset --no-build` skips the build for that reset only.
+- When the Compose `up` fails (an unhealthy dependency, a failed one-shot step, a build error) the project is taken down as before, but first the sandbox reads, by project label, up to three services that exited non-zero, are unhealthy or keep restarting:
+  the last 40 lines of their container log and the last health-check output. The text, with credentials hidden (values of `--env-file` by value, the usual shapes, a token of a live-credential shape), is saved in `runs/<run>/sandbox/failed-up.log` (mode 0600, replaced each time),
+  and its last 20 lines are printed on stderr under `sandbox: failed services:`. A failed build also prints up to six of its error lines after the one-line message. A read that fails is ignored: the error and exit 4 are the same as without it.
+- After a good `up`, a service that exited 0 and printed nothing is warned about on stderr, once per service (`service S exited 0 and printed nothing`): with no route out a migration or seed job can exit 0 having done nothing, and `up` would still report success with an empty database. Check what it should have made, with `seed --verify`.
+- A run whose plan is bound to a leased Docker host (`remote.py push` binds it) is refused by `up`, `reset`, `down`, `seed`, `mail`, `logs` and `restart` with exit 2 naming the lease: this machine's engine holds none of its containers, so a `down` here would find nothing and
+  report a clean state. Run the command on the machine, through `remote.py exec` (the run made there has its own id and no binding, so it passes). `ports` and `status` do not refuse.
 - Exit codes are the plugin-wide ones: 2 usage, 4 refused or unavailable, 5 a bad state file or lock.
 - The state is `.deep-qa/runs/<run>/env.json` (`deep-qa/env@1`): the project name, the Compose files, the published
   ports of every service, the forwarder, the seeds, and `started_at` / `stopped_at`.
@@ -59,7 +69,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
      never `docker.sock`;
    - no `cap_add`, `devices`, `device_cgroup_rules`, `userns_mode`, `uts`, no `cgroup` other than `private`, no
      `security_opt` other than `no-new-privileges` true (no `label=`, `seccomp=`, `apparmor=`, `systempaths=` entry), no
-     `privileged: true`;
+     `privileged: true`; the reason for `cap_add`, `devices` and `privileged` ends with what a user can do: give `--compose` a Compose file of one's own without it, in `.deep-qa/env/`, or test that service outside the sandbox;
    - `pid` and `ipc` are not `host` and do not start with `container:`;
    - `network_mode` is empty or `service:<a service of this project>`; `volumes_from` names only a service of this project;
    - a top-level network is not `external`, is not named or driven `host`, `bridge`, `none`, `macvlan` or `ipvlan`;
@@ -262,6 +272,15 @@ since it ran", and the fix is to run `seed` again after `down`. A script reaches
 
 **After the seed: look at what a user sees.** `up` and a health route show that containers run, not that the app is usable. Before the surfaces start, read with a guarded `curl -sS -o` or a Hurl file at `observe`: the sign-in route (a sign-in switched off or hidden in the sandbox is an environment fix in the Compose environment, or a note "sign-in is off in the sandbox", never a finding), and one page or list that the seed must have filled (a count above zero). Write what was read in the plan task's note; an empty list after a seed that reported success means the seed did not do its work.
 
+`seed --verify CMD` is the proof that a seed had an effect. CMD (one string) runs after the seed as `docker compose exec -T SERVICE sh -c CMD` in the same service, and its exit 0 is the proof: a table count, a named row, a file the seed makes
+(`--verify 'test "$(psql -tAc "select count(*) from users")" -gt 0'`). A command that holds a credential is refused (exit 2). A failing check is exit 4, `the seed ran but its --verify check failed (exit N): <last line>`, and the seed is not recorded. The check is recorded with the seed
+(`"verify"`, absent in older records) and `reset` runs it after each replay. A seed should always verify what it made: a one-shot service can exit 0 doing nothing with the route cut, and an app with an empty database still answers its health route.
+
+`seed` prints `seeded SERVICE` on success and nothing of the seed's own output. A failed seed (exit 4) prints, after its one-line message, `sandbox: seed output (last N lines):` and the last 15 lines of its output (stdout and stderr together) on stderr, each prefixed `  | `;
+`seed --show [N]` (default 15, at most 100) prints that tail on stdout after `seeded SERVICE`. Every such line is masked: the values of `--env-file` by value, credential shapes, control characters escaped, a line cut at 300 characters.
+
+`reset` prints one line per replayed seed on stdout (`replayed seed 1/2 in web (exit 0, 12 output lines, verified)`) and, when a replay exits 0 with no output and no `--verify`, warns on stderr that nothing shows it had an effect. A replay or check that fails is exit 4, with the same output tail.
+
 `reset` returns the environment to its first state without changing a single URL:
 
 1. remove the forwarder, take the publisher off the networks of the project (it keeps its container, so Docker keeps its
@@ -284,6 +303,21 @@ Both patterns use documented features only; this plugin's tests do not run them 
 reads the newest message to the address through `qa_guard.py run --class observe`, so the read is checked, rate
 limited and logged like any other action, and prints the subject, the links and the digit codes to stdout. Nothing
 is stored. The links may carry one-time tokens: use them, do not copy them into a finding.
+
+`mail --list` also prints `messages: N` (the search answer's total count: `total`, else `messages_count`, else the number returned) and one `message: <created> | <subject>` line per message, newest first, at most 20, after the usual output: it shows how many mails a flow sent (a flood of reset mails).
+
+`mail --save-link PATH` hands a flow the run's own link: it writes the first link of the newest mail to a NEW file `PATH` (a relative path is the run folder's, `runs/<run>/`; a path outside the run folder, in a folder that does not exist, or naming an existing file is exit 2), mode 0600, one line holding the URL
+and a newline. It does so only when the link's host is one the run's own sandbox owns: a service name of the run, or a loopback address (`127.0.0.1`, `localhost`) with a published port of the run (a `--pin` makes it stable); a link to any other host, or a mail without a link, is exit 4 and nothing is written.
+It prints `saved link: PATH` and the other lines as before, with the link's token hidden: the token is in the file only.
+
+## Logs and restart
+
+`logs --run R --service S [--tail N]` prints the last N lines (1 to 500, default 50) of a service's container log: `docker compose -p qa-<run> logs --no-color --no-log-prefix --tail N S`, which also works for an exited one-shot container (a migration, a seed job). Each line is masked
+(values of `--env-file` by value, credential shapes, control characters escaped) and cut at 500 characters, and the whole output is at most 64 KiB (the end is what is kept). It needs the run's sandbox (exit 2 without `env.json`), changes nothing, and exits 4 when Compose fails.
+Use it for a 500 on sign-in, a silent migration or a mail link an app writes to its own log, instead of raw container-log reads through `exec`.
+
+`restart --run R --service S` restarts one service (`docker compose restart --timeout 30 S`) and exits 4, `service S is not running after the restart`, unless it runs again; it prints `restarted S`. It records nothing, replays no seed and keeps the published ports. Use it to clear an in-memory rate limiter or
+lockout that scanners and role runs used up between sessions.
 
 ## Status and clean-up
 

@@ -1991,6 +1991,22 @@ class MobileLaneDocs(unittest.TestCase):                                        
         text = " ".join((PLUGIN / "skills/mobile-qa/scripts/build_app.py").read_text(encoding="utf-8").split())
         self.assertIn("[--signing none|adhoc]", text)
 
+class SandboxLaneDocs(unittest.TestCase):
+    """Fix lane sandbox (plan 6): the environment reference and the module docstring say what the new flags and subcommands do."""
+    ENV = (PLUGIN / "skills/deep-qa/references/environment.md").read_text(encoding="utf-8")
+
+    def test_the_environment_reference_documents_every_new_option_and_command(self):
+        for needle in ("`up --no-build`", "`reset --no-build`", "\"no_build\": true", "`seed --verify CMD`", "`seed --show [N]`", "no output and no `--verify`", "sandbox: failed services:", "failed-up.log",
+                       "exited 0 and printed nothing", "## Logs and restart", "`logs --run R --service S [--tail N]`", "`restart --run R --service S`", "`mail --list`", "`mail --save-link PATH`",
+                       "bound to a leased Docker host", "give `--compose` a Compose file of one's own"):
+            self.assertIn(needle, self.ENV)
+
+    def test_the_module_docstring_names_them_too(self):
+        import sandbox
+        doc = sandbox.__doc__ or ""
+        for needle in ("--no-build", "seed --verify CMD", "failed-up.log", "logs --run R --service S", "restart --run R --service S", "mail --list", "mail --save-link PATH", "state.bind_engine"):
+            self.assertIn(needle, doc)
+
 
 if __name__ == "__main__":
     unittest.main()
