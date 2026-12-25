@@ -13,7 +13,13 @@
 - CATS: every `Test<N>.json` (`result` `error` is a candidate, `warn` an observation, anything else is ignored).
 - Hurl: `report.json`, one candidate per failed assert, signature `<file>:<line>`, where `<file>` is the project path the
   run's `invocation.json` records for the input (its name when a folder has none): two flow files of the same name in different
-  folders do not share an id.
+  folders do not share an id. The title names the request (`hurl-assert: GET /orders/{id} (orders.hurl:7)`) and the candidate carries one evidence file
+  (`evidence/api/hurl/`): the request's method, path and query (no host, no header), the response status, its header names and a masked excerpt of the stored
+  body, and the assert's message. `hurl_counts` reads how far a run got (files, requests, asserts, failed asserts) and `record_hurl_failure` leaves a failed result
+  where Hurl wrote none (a parse error).
+- An undocumented method (TRACE, OPTIONS) that a router answers 5xx on many paths is one candidate: signature `http-5xx|<METHOD> *|<class>`, the first path as its
+  route, `grouped_paths` and a closing `; same answer for N other paths`; `low` when every answer was 501, `high` otherwise.
+- Every `candidates` result carries `folding`: failures read, candidates kept, how many were folded into another and the key that merges them.
 - Role matrix (`matrix_candidates`): what `role_matrix.py run` found, one candidate per denied cell that an actor was served.
 
 Each candidate has the finding fields of `findings.CANDIDATE_FIELDS` plus `id` (`API-` and 8 hex digits of the signature's
@@ -134,6 +140,8 @@ BODY_ORACLES = ("http-5xx", "ignored-auth", "bola")
 BODY_METHODS = ("POST", "PUT", "PATCH")
 CHECK_NAMES = {oracle: check for check, oracle in CHECK_ORACLES.items()}
 FAILED = ("failure", "failed")
+FOLD_KEYS = {"schemathesis": "oracle, route and status class (an undocumented method: oracle, method and status class)",
+             "cats": "fuzzer, route and status class", "hurl": "project file and the line of the assert"}      # what a candidate is keyed by, per tool
 SEVERITY_RANK = {name: n for n, name in enumerate(findings.SEVERITIES)}
 TOOLS = ("schemathesis", "cats", "hurl")
 MATRIX_TOOL = "role-matrix"
@@ -370,6 +378,15 @@ class _Builder:
         self.proof: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
         self.over = 0
         self.invalid = 0
+        self.seen = 0                                                           # failures offered to `add` or `fold`: the count before candidates merge them
+
+    def fold(self) -> None:
+        """One more failure that a candidate already stands for (a path of a grouped method): counted, never a candidate of its own."""
+        self.seen += 1
+
+    def folding(self, key: str) -> Dict[str, Any]:
+        """What the candidate file says about the merge: failures read, candidates kept, how many failures were folded into another and by which key."""
+        return {"failures": self.seen, "candidates": len(self.found), "folded": max(self.seen - len(self.found) - self.over, 0), "key": key}
 
     def add(self, *, oracle: str, route: str, signature: str, kind: str, severity: str, title: str, expected: str,
             actual: str, cwe: Optional[str] = None, rule_id: Optional[str] = None, uri: Optional[str] = None,
@@ -377,6 +394,7 @@ class _Builder:
             seed: Optional[int] = None, source: Optional[str] = None, proof: Optional[Dict[str, Any]] = None,
             invocation: Optional[Dict[str, Any]] = None, extra: Optional[Dict[str, Any]] = None) -> None:
         key = (oracle, route, signature)
+        self.seen += 1
         if key in self.found:
             return
         if len(self.found) >= MAX_CANDIDATES:
@@ -419,7 +437,7 @@ class _Builder:
     def build(self) -> List[Dict[str, Any]]:
         built: List[Dict[str, Any]] = []
         for key, fields in self.found.items():
-            if fields["kind"] == "security" or self.drafted:      # a drafted run labels every candidate, a bug too, in its evidence
+            if fields["kind"] == "security" or self.drafted or fields["oracle"] == "hurl-assert":      # a drafted run labels every candidate, a bug too, in its evidence; a failed Hurl assert may be a bypass, which needs a file under evidence/
                 fields["evidence"] = [self.write_evidence(key, self.proof.get(key) or {})]
             try:
                 findings.normalize(findings.from_candidate(fields, confidence="low", oracle_level=1, reproductions=1))
@@ -593,6 +611,7 @@ class _Schemathesis:
         self.unmapped: Dict[str, int] = {}
         self.declared: Optional[Dict[str, frozenset]] = None     # route -> the status keys the run's OpenAPI document lists
         self.declared_hits: set = set()                           # (route, status) of the 5xx answers the document declares
+        self.groups: Dict[Tuple[str, str], Dict[str, Any]] = {}   # (method, status class) of an undocumented method -> its candidate's key, the paths and the statuses seen
 
     def read(self, path: Path) -> None:
         handle = _open_regular(path)
@@ -727,12 +746,45 @@ class _Schemathesis:
         # the case is the owner's own, and a replay as the owner would always get its 2xx and always "reproduce"
         identity = _str(case.get("auth_identity")) if _str(failure.get("case_id")) else ""
         actor = {"actor": identity} if oracle == "bola" and _ROLE.fullmatch(identity) else None
+        signature, severity, group = "%s|%s|%s" % (oracle, route, _status_class(status)), SEVERITY[oracle], None
+        if operation is not None:
+            # a method the spec does not document (TRACE, OPTIONS) that the router answers the same way on every path is one cause, not
+            # one candidate per path: keyed by the method and the status class, the first path names the route
+            group = (method, _status_class(status))
+            path = route.split(" ", 1)[1]
+            known = self.groups.get(group)
+            if known is not None:
+                self.builder.fold()
+                if len(known["paths"]) < MAX_CANDIDATES:
+                    known["paths"].add(path)
+                known["statuses"].add(status)
+                return
+            signature = "%s|%s *|%s" % (oracle, method, _status_class(status))
+            severity = _grouped_severity({status})
         self.builder.add(
-            oracle=oracle, route=route, signature="%s|%s|%s" % (oracle, route, _status_class(status)), kind=kind,
-            severity=SEVERITY[oracle], title="%s: %s" % (oracle, route)[:TITLE_CHARS], rule_id=check["name"],
+            oracle=oracle, route=route, signature=signature, kind=kind,
+            severity=severity, title="%s: %s" % (oracle, route)[:TITLE_CHARS], rule_id=check["name"],
             expected=EXPECTED[oracle], actual=_clip("%s from %s%s" % (where, route, ": " + message if message else "")),
             cwe=SECURITY_CWE.get(oracle), uri=uri, method=method, seed=self.seed, proof=proof,
             extra={**(actor or {}), **({"operation": operation} if operation else {})} or None)
+        if group is not None and (oracle, route, signature) in self.builder.found:
+            self.groups[group] = {"key": (oracle, route, signature), "paths": {route.split(" ", 1)[1]}, "statuses": {status}}
+
+    def finish(self) -> None:
+        """After the last line: name the paths each grouped candidate stands for (`grouped_paths`, and a closing `; same answer for N other paths`), and
+        rate it `low` when every answer was 501, the standard answer for a method the server does not know, and `high` as soon as one was not."""
+        for group in self.groups.values():
+            fields = self.builder.found[group["key"]]
+            others = len(group["paths"]) - 1
+            fields["grouped_paths"] = len(group["paths"])
+            fields["severity"] = _grouped_severity(group["statuses"])
+            if others > 0:
+                tail = "; same answer for %d other path%s" % (others, "" if others == 1 else "s")
+                fields["actual"] = _clip(fields["actual"], TEXT_CHARS - len(tail)) + tail
+
+
+def _grouped_severity(statuses: "set[Optional[int]]") -> str:
+    return "low" if statuses == {501} else SEVERITY["http-5xx"]
 
 
 # ---------------------------------------------------------------- CATS
@@ -848,10 +900,30 @@ def _read_hurl(builder: _Builder, folder: Path, run_root: Path) -> Tuple[int, in
                 message = _clip(assertion.get("message") or "an assert failed")
                 builder.add(
                     oracle="hurl-assert", route=route or "UNKNOWN /", signature=signature, kind="bug",
-                    severity=SEVERITY["hurl-assert"], title="hurl-assert: %s" % signature,
+                    severity=SEVERITY["hurl-assert"], title="hurl-assert: %s (%s)" % (route or "UNKNOWN /", signature),
                     expected="every assert of the entry holds", actual=message, uri=_good_uri(url),
-                    method=method if method in HTTP_METHODS else None, file=name, line=line, source=source)
+                    method=method if method in HTTP_METHODS else None, file=name, line=line, source=source,
+                    proof=_hurl_proof(folder, method, url, _dict(call.get("response")), line, assertion.get("message")))
     return 1, skipped
+
+
+def _hurl_proof(folder: Path, method: str, url: object, response: Dict[str, Any], line: int, message: object) -> Dict[str, Any]:
+    """The evidence of a failed assert: the request's method, path and query (never the host or a header), the response's status, header names and a masked
+    excerpt of the stored body, and the assert's own message. A credential in the query is its `{{token}}` reference; every text passes the masker."""
+    proof: Dict[str, Any] = {}
+    if method in HTTP_METHODS and isinstance(url, str) and len(url) <= 2000:
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            parts = None
+        if parts is not None:
+            target = _query_references((parts.path or "/") + ("?" + parts.query if parts.query else ""))
+            proof["request"] = {"method": method, "path": _clip(target, 400)}
+    if response:
+        proof["response"] = {"status_code": _status(response.get("status")), "header_names": _header_names(response.get("headers")),
+                             "content": _stored_body(folder, response.get("body"))}
+    proof["assert"] = {"line": line, "message": _clip(message or "an assert failed", EVIDENCE_TEXT)}
+    return proof
 
 
 def _project_paths(invocation: Dict[str, Any]) -> Dict[str, str]:
@@ -923,6 +995,53 @@ def _last_response(folder: Path) -> Optional[Dict[str, Any]]:
             if _status(response.get("status")) is not None:
                 return response
     return None
+
+
+def _hurl_report(folder: Path) -> Optional[List[Any]]:
+    """The parsed `report.json` of a Hurl run folder (a list), or None when there is none, it is no regular file, is too big or deep, or is no list."""
+    path = Path(folder) / "report.json"
+    if not _regular(path):
+        return None
+    try:
+        document = read_bounded_json(path, LIMITS["hurl_bytes"], LIMITS["depth"])
+    except (ValueError, OSError, RecursionError):
+        return None
+    return document if isinstance(document, list) else None
+
+
+def hurl_counts(folder: Path) -> Dict[str, Optional[int]]:
+    """How far a Hurl run got, from its `report.json`: `files` (results), `requests` (entries, one per request line), `asserts` and `asserts_failed`, with the same bounds as
+    the candidate reader. All four are None when the folder holds no readable report (a parse error leaves none), so a run that stopped early is never read as a run of zero."""
+    document = _hurl_report(folder)
+    if document is None:
+        return {"files": None, "requests": None, "asserts": None, "asserts_failed": None}
+    files = requests = asserts = failed = 0
+    for result in document[:LIMITS["hurl_files"]]:
+        if not isinstance(result, dict):
+            continue
+        files += 1
+        for entry in _list(result.get("entries"))[:LIMITS["hurl_entries"]]:
+            requests += 1
+            for assertion in _list(_dict(entry).get("asserts"))[:LIMITS["hurl_entries"]]:
+                asserts += 1
+                failed += 1 if _dict(assertion).get("success") is False else 0
+    return {"files": files, "requests": requests, "asserts": asserts, "asserts_failed": failed}
+
+
+def record_hurl_failure(folder: Path, names: Sequence[str], message: str) -> bool:
+    """Leave a record of a Hurl run that ended before it wrote a report (a parse error, exit 2): a `report.json` in Hurl's own shape with one failed result per input
+    file in `names` (`status` `error`, the scrubbed `message`, no entries), so the run has a result file that names what failed and the readers (`hurl_counts`, the candidate
+    reader, `codify`) see a file that did not pass. An existing report is never replaced. True when the record was written."""
+    path = Path(folder) / "report.json"
+    try:
+        if os.path.lexists(str(path)):
+            return False
+        results = [{"filename": "/in/" + name, "success": False, "status": "error", "message": _clip(message, EVIDENCE_TEXT),
+                    "entries": [], "time": 0, "cookies": []} for name in list(names)[:LIMITS["hurl_files"]]]
+        write_json_atomic(path, results)
+    except OSError:
+        return False
+    return True
 
 
 def hurl_response(folder: Path) -> Dict[str, Any]:
@@ -1147,6 +1266,7 @@ def _candidates(tool: str, real: Path, run_dir: Path) -> dict:
         names, skipped = _files(real, _NDJSON_FILE)
         for path in names:
             reader.read(path)
+        reader.finish()
         skipped += reader.skipped
         opened = reader.files
         answers = reader.answers.to_json()
@@ -1159,7 +1279,8 @@ def _candidates(tool: str, real: Path, run_dir: Path) -> dict:
     built = builder.build()
     if builder.drafted:
         extra = {"spec": SPEC_KIND_DRAFTED, **extra}
-    return {"candidates": built, "skipped": skipped + builder.invalid, "files": opened, "over_limit": builder.over, **extra}
+    return {"candidates": built, "skipped": skipped + builder.invalid, "files": opened, "over_limit": builder.over,
+            "folding": builder.folding(FOLD_KEYS[tool]), **extra}
 
 
 def answer_tally(folder: Path) -> Optional[Dict[str, Any]]:
@@ -1584,7 +1705,7 @@ def cmd_candidates(args: argparse.Namespace) -> int:
     summary = {"out": None if unread else str(out), "candidates": len(result["candidates"]), "skipped": result["skipped"], "files": result["files"],
                "over_limit": result["over_limit"]}
     summary.update({key: settled[key] for key in ("already_listed", "kept_from_earlier", "replaced") if key in settled})
-    summary.update({key: result[key] for key in ("spec", "answers", "coverage", "unmapped_checks", "declared_5xx", "openapi_document") if key in result})
+    summary.update({key: result[key] for key in ("spec", "answers", "coverage", "unmapped_checks", "declared_5xx", "openapi_document", "folding") if key in result})
     sys.stdout.write(json.dumps(summary) + "\n")
     for note in importkit.settle_notes(settled, out):
         sys.stderr.write(note + "\n")

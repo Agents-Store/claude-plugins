@@ -72,6 +72,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
+import app_model  # noqa: E402
 import common  # noqa: E402
 from common import GUARD_CODES, guarded, loads_bounded, paths, pace_for, role_token, write_json_atomic  # noqa: E402
 from masking import mask_text, mask_text_keep_refs, plain_text  # noqa: E402,F401
@@ -687,17 +688,19 @@ def cmd_schemathesis(args: argparse.Namespace, root: Path, environ: Mapping[str,
         _need_image(root, SCHEMATHESIS_TOOL, lock, environ)
         kind = {"spec_kind": SPEC_KIND_DRAFTED} if drafted else {}
         _write_invocation(folder, SCHEMATHESIS_TOOL, **aim.names, **where, role=args.role, peers=peers, **kind)
-        _record_document(spec if args.spec is not None else None, folder)
+        _record_document(spec if args.spec is not None else None, folder, args.run)
     return _dispatch(_Run(root, args, SCHEMATHESIS_TOOL, folder, _guard_env(environ), SCAN_TIMEOUT, _schemathesis_summary(args, drafted)),
                      mounts, private, build, aim.route, lock)
 
 
-def _record_document(spec: Optional[Path], folder: Path) -> None:
-    """Keep a JSON spec the run ran against as `openapi.json` in its tool folder, so that `api_results.py candidates` can tell a 5xx the
+def _record_document(spec: Optional[Path], folder: Path, run: Optional[str] = None) -> None:
+    """Keep the spec the run ran against as `openapi.json` in its tool folder, so that `api_results.py candidates` can tell a 5xx the
     document declares from a failure. A copy that is already there is replaced, never kept: it is a document that some other run used,
-    and `declared_5xx` would read it as this run's. A YAML spec is not converted, one the target serves (`--spec-path`, `spec` None)
-    is not fetched and a JSON one over `MAX_SPEC_BYTES` is not copied: the folder then holds no `openapi.json`, and the reader says
-    `openapi_document: not recorded` and declares nothing. The spec is read with the same byte cap as the reader."""
+    and `declared_5xx` would read it as this run's. A JSON spec is copied as it is. A YAML spec (`.yaml`, `.yml`) is read through the plugin's one
+    hardened yq reader (`app_model.yaml_to_json`, with the run label) and written as JSON; when yq or its image is missing or the document cannot be
+    read, nothing is written and standard error says so once. A spec the target serves (`--spec-path`, `spec` None) is not fetched and a document
+    over `MAX_SPEC_BYTES` is not copied: the folder then holds no `openapi.json`, and the reader says `openapi_document: not recorded` and declares
+    nothing. The spec is read with the same byte cap as the reader."""
     target = folder / "openapi.json"
     try:
         os.unlink(str(target))                        # a file or a link (the link, not what it points at)
@@ -705,15 +708,32 @@ def _record_document(spec: Optional[Path], folder: Path) -> None:
         pass
     except OSError:
         return                                        # a folder or a file that cannot be removed: the reader says `unreadable`
-    if spec is None or spec.suffix.lower() != ".json":
+    if spec is None:
         return
-    with open(str(spec), "rb") as source:
-        data = source.read(MAX_SPEC_BYTES + 1)
-    if len(data) > MAX_SPEC_BYTES:
+    suffix = spec.suffix.lower()
+    if suffix in (".yaml", ".yml"):
+        data = _yaml_as_json(spec, run)
+    elif suffix == ".json":
+        with open(str(spec), "rb") as source:
+            data = source.read(MAX_SPEC_BYTES + 1)
+    else:
+        return
+    if data is None or len(data) > MAX_SPEC_BYTES:
         return
     fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
     with os.fdopen(fd, "wb") as handle:
         handle.write(data)
+
+
+def _yaml_as_json(spec: Path, run: Optional[str]) -> Optional[bytes]:
+    """The YAML spec at `spec` as JSON bytes, or None (with one warning on standard error) when it cannot be read: yq or its image is not installed,
+    the document is refused by the reader, or what it parsed to cannot be written as JSON."""
+    try:
+        return json.dumps(app_model.yaml_to_json(spec, run), allow_nan=False).encode("utf-8")
+    except (app_model.Exit, provision.NotInstalled, provision.IntegrityError, ValueError, RecursionError, TypeError, OSError) as exc:
+        reason = getattr(exc, "message", None) or str(exc) or type(exc).__name__
+        _warn("the YAML spec could not be read (%s): declared 5xx answers are not excused for this run" % plain_text(mask_text(str(reason)), 160))
+        return None
 
 
 def _schemathesis_summary(args: argparse.Namespace, drafted: bool = False):

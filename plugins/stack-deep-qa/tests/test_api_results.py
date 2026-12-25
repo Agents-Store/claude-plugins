@@ -3,6 +3,8 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import tempfile
+from unittest import mock
 
 from helpers import *  # noqa: F401,F403
 import api_cmd
@@ -266,6 +268,150 @@ class RealShapes(Base):
         self.assertEqual(api_results._invocation(d), {})
 
 
+def method_events(method, paths, status, operation_method="GET"):
+    """The NDJSON of a Schemathesis run that tested `operation_method` on every path and had `method` answered `status` on each: one failed
+    `not_a_server_error` check per path, in the real shape (a recorder with the case, the check and the interaction)."""
+    lines = [json.dumps({"Initialize": {"seed": 42}})]
+    for number, path in enumerate(paths):
+        case = "u%02d" % number
+        label = "%s %s" % (operation_method, path)
+        lines.append(json.dumps({"ScenarioFinished": {"phase": "fuzzing", "label": label, "status": "failure", "is_final": True, "recorder": {
+            "label": label, "cases": {case: {"value": {"method": method, "path": path, "id": case}}},
+            "checks": {case: [{"name": "not_a_server_error", "status": "failure", "failure_info": {"failure": {
+                "type": "ServerError", "operation": label, "case_id": case, "message": ""}}}]},
+            "interactions": {case: {"request": {"method": method, "uri": "http://shop.example.test" + path, "headers": {}},
+                                    "response": {"status_code": status, "headers": {}, "content": {"$base64": "e30="}}}}}}}))
+    return "\n".join(lines) + "\n"
+
+
+class GroupedMethods(Base):
+    """R5: one framework-level cause is one candidate, not one per path."""
+
+    def read(self, text, tool="schemathesis"):
+        d = self.folder({"events.ndjson": text}, tool=tool)
+        return api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+
+    def test_one_undocumented_method_on_many_paths_is_one_candidate(self):
+        out = self.read(method_events("TRACE", ["/a", "/b", "/c"], 501))
+        self.assertEqual(len(out["candidates"]), 1)
+        trace = out["candidates"][0]
+        self.assertEqual((trace["route"], trace["severity"]), ("TRACE /a", "low"))
+        self.assertEqual(trace["signature"], "http-5xx|TRACE *|5xx")
+        self.assertEqual(trace["grouped_paths"], 3)
+        self.assertTrue(trace["actual"].endswith("; same answer for 2 other paths"), trace["actual"])
+        self.assertEqual(trace["operation"], "GET /a")
+        findings.normalize(findings.from_candidate(trace, confidence="low", oracle_level=1, reproductions=1))
+
+    def test_an_undocumented_method_answered_500_stays_high(self):
+        out = self.read(method_events("TRACE", ["/a", "/b"], 500))
+        self.assertEqual([(c["severity"], c["grouped_paths"]) for c in out["candidates"]], [("high", 2)])
+        mixed = method_events("TRACE", ["/a"], 501) + method_events("TRACE", ["/b"], 500).split("\n", 1)[1]
+        self.assertEqual(self.read(mixed, tool="schemathesis-mixed")["candidates"][0]["severity"], "high")      # one 500 among the 501s
+
+    def test_two_methods_are_two_candidates(self):
+        out = self.read(method_events("TRACE", ["/a", "/b"], 501) + method_events("OPTIONS", ["/a", "/b"], 500).split("\n", 1)[1])
+        self.assertEqual(sorted((c["signature"], c["route"]) for c in out["candidates"]),
+                         [("http-5xx|OPTIONS *|5xx", "OPTIONS /a"), ("http-5xx|TRACE *|5xx", "TRACE /a")])
+
+    def test_a_single_path_has_no_other_paths_to_name(self):
+        trace = self.read(method_events("TRACE", ["/a"], 501))["candidates"][0]
+        self.assertEqual(trace["grouped_paths"], 1)
+        self.assertNotIn("other path", trace["actual"])
+
+    def test_a_documented_method_is_still_one_candidate_per_path(self):
+        out = self.read(method_events("GET", ["/a", "/b", "/c"], 500))
+        self.assertEqual(sorted(c["route"] for c in out["candidates"]), ["GET /a", "GET /b", "GET /c"])
+        for candidate in out["candidates"]:
+            self.assertEqual(candidate["signature"], "http-5xx|%s|5xx" % candidate["route"])
+            self.assertNotIn("grouped_paths", candidate)
+            self.assertNotIn("operation", candidate)
+
+    def test_the_grouped_candidate_replays_with_the_first_path(self):
+        trace = self.read(method_events("TRACE", ["/a", "/b", "/c"], 501))["candidates"][0]
+        text = Path(api_results.replay(trace, run_dir=self.run_dir)["hurl"]).read_text()
+        self.assertTrue(text.startswith("TRACE {{base_url}}/a\n"), text)
+        self.assertEqual(api_cmd.check_hurl(text), "mutate")
+
+    def test_the_count_of_paths_is_bounded(self):
+        paths = ["/p%d" % n for n in range(api_results.MAX_CANDIDATES + 40)]
+        trace = self.read(method_events("TRACE", paths, 501))["candidates"][0]
+        self.assertEqual(trace["grouped_paths"], api_results.MAX_CANDIDATES)
+
+
+class Folding(Base):
+    """A7: a run that read many failures and kept few candidates says how many were folded and by which key."""
+
+    def summary(self, tool, folder):
+        err, out = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+            rc = api_results.main(["--root", str(self.root), "candidates", "--run", RUN, "--tool", tool, "--dir", str(folder)])
+        self.assertEqual(rc, 0, err.getvalue())
+        return json.loads(out.getvalue()), json.loads((self.run_dir / ("candidates/api-%s.json" % tool)).read_text())
+
+    def test_the_candidate_file_and_the_summary_state_how_many_failures_were_folded(self):
+        events = method_events("GET", ["/p%d" % (n % 15) for n in range(120)], 500)         # 120 failing requests on 15 routes
+        d = self.folder({"events.ndjson": events}, tool="schemathesis")
+        printed, written = self.summary("schemathesis", d)
+        for folding in (printed["folding"], written["folding"]):
+            self.assertEqual((folding["failures"], folding["candidates"], folding["folded"]), (120, 15, 105))
+            self.assertIn("route", folding["key"])
+            self.assertIn("status class", folding["key"])
+        self.assertEqual(printed["candidates"], 15)
+
+    def test_the_paths_of_a_grouped_method_count_as_folded(self):
+        d = self.folder({"events.ndjson": method_events("TRACE", ["/a", "/b", "/c", "/d"], 501)}, tool="schemathesis")
+        printed, _written = self.summary("schemathesis", d)
+        self.assertEqual((printed["folding"]["failures"], printed["folding"]["candidates"], printed["folding"]["folded"]), (4, 1, 3))
+
+    def test_a_run_that_folded_nothing_says_so(self):
+        d = self.folder({"events.ndjson": method_events("GET", ["/a", "/b"], 500)}, tool="schemathesis")
+        printed, _written = self.summary("schemathesis", d)
+        self.assertEqual((printed["folding"]["failures"], printed["folding"]["folded"]), (2, 0))
+
+    def test_hurl_and_cats_state_their_keys_too(self):
+        d = self.run_dir / "api/hurl/1"
+        d.mkdir(parents=True)
+        (d / "report.json").write_text((FIX / "hurl/report.json").read_text())
+        printed, _written = self.summary("hurl", d)
+        self.assertEqual((printed["folding"]["failures"], printed["folding"]["candidates"]), (1, 1))
+        self.assertIn("line", printed["folding"]["key"])
+        c = self.folder({"Test12.json": (FIX / "cats/Test12.json").read_text(), "Test13.json": (FIX / "cats/Test13.json").read_text()}, tool="cats")
+        printed, _written = self.summary("cats", c)
+        self.assertEqual((printed["folding"]["failures"], printed["folding"]["candidates"]), (1, 1))
+
+
+class HurlCounts(Base):
+    """R2 and A6: what a Hurl run folder says about how far the run got."""
+
+    def test_counts_of_files_requests_and_asserts(self):
+        d = self.folder({"report.json": (FIX / "hurl/report.json").read_text()}, tool="hurl")
+        self.assertEqual(api_results.hurl_counts(d), {"files": 1, "requests": 2, "asserts": 3, "asserts_failed": 1})
+
+    def test_no_report_is_null_everywhere(self):
+        d = self.folder({"run.log": "error: Parsing error\n"}, tool="hurl")
+        self.assertEqual(api_results.hurl_counts(d), {"files": None, "requests": None, "asserts": None, "asserts_failed": None})
+        for bad in ("not json", "{}", "[1, 2]"):
+            d = self.folder({"report.json": bad}, tool="hurl-" + str(len(bad)))
+            self.assertEqual(api_results.hurl_counts(d)["requests"], None if bad != "[1, 2]" else 0, bad)
+
+    def test_a_link_in_the_place_of_the_report_is_not_read(self):
+        d = self.folder({"elsewhere.json": (FIX / "hurl/report.json").read_text()}, tool="hurl")
+        (d / "report.json").symlink_to(d / "elsewhere.json")
+        self.assertIsNone(api_results.hurl_counts(d)["files"])
+
+    def test_a_parse_failure_is_recorded_as_a_result_the_readers_understand(self):
+        d = self.folder({"run.log": "x"}, tool="hurl")
+        api_results.record_hurl_failure(d, ["flow.hurl"], "error: Parsing error --> /in/flow.hurl:3:1")
+        document = json.loads((d / "report.json").read_text())
+        self.assertEqual([(r["filename"], r["success"], r["status"]) for r in document], [("/in/flow.hurl", False, "error")])
+        self.assertIn("flow.hurl:3", document[0]["message"])
+        self.assertEqual(api_results.hurl_counts(d), {"files": 1, "requests": 0, "asserts": 0, "asserts_failed": 0})
+        self.assertEqual(api_results.candidates("hurl", d, run_dir=self.run_dir)["candidates"], [])        # an error is no assert: no candidate
+        self.assertIsNone(api_results.hurl_response(d)["status"])
+        api_results.record_hurl_failure(d, ["other.hurl"], "again")                                         # an existing report is never replaced
+        self.assertEqual(json.loads((d / "report.json").read_text())[0]["filename"], "/in/flow.hurl")
+
+
 class HostileInputs(Base):
     def test_a_folder_outside_the_runs_api_is_refused(self):
         outside = self.root / "elsewhere"
@@ -429,6 +575,70 @@ class CatsAndHurl(Base):
         self.assertEqual(c["route"], "GET /orders/{id}")
         findings.normalize(findings.from_candidate(c, confidence="low", oracle_level=1, reproductions=1))
 
+
+    def hurl_folder(self, body=None, report=None):
+        """A Hurl folder of the fixture report; `body` is what the app answered on the failing request (stored where the report says)."""
+        d = self.run_dir / "api/hurl/1"
+        (d / "in").mkdir(parents=True)
+        (d / "report.json").write_text(report if report is not None else (FIX / "hurl/report.json").read_text())
+        (d / "in/orders.hurl").write_text("GET {{base_url}}/orders/8\nHTTP *\n")
+        if body is not None:
+            (d / "report/store").mkdir(parents=True)
+            (d / "report/store/0002_response.json").write_text(body)
+        return d
+
+    def test_a_failed_assert_candidate_carries_masked_evidence(self):
+        d = self.hurl_folder(body='{"id": 8, "total": 12.5}')
+        c = api_results.candidates("hurl", d, run_dir=self.run_dir)["candidates"][0]
+        self.assertEqual(c["kind"], "bug")                                       # the kind is the importer's; `findings.py add --kind security` replaces it
+        self.assertEqual(len(c["evidence"]), 1)
+        self.assertEqual(c["evidence"][0].split("/")[:3], ["evidence", "api", "hurl"])
+        path = self.run_dir / c["evidence"][0]
+        self.assertTrue(path.is_file())
+        text = path.read_text()
+        document = json.loads(text)
+        self.assertEqual((document["request"]["method"], document["request"]["path"]), ("GET", "/orders/8"))
+        self.assertEqual(document["response"]["status_code"], 200)
+        self.assertEqual(document["response"]["header_names"], ["Content-Type"])
+        self.assertIn("12.5", document["response"]["content"])                   # the stored body excerpt
+        self.assertIn("Assert failure", document["assert"]["message"])
+        self.assertEqual(document["assert"]["line"], 7)
+        self.assertNotIn("Authorization", text)                                  # not even the header's name, as the fixture's request carries it; no value
+        self.assertNotIn("Bearer", text)
+        self.assertNotIn("shop.example.test", text)                              # no host
+        findings.normalize(findings.from_candidate(c, confidence="low", oracle_level=1, reproductions=1))
+
+    def test_the_title_names_the_request(self):
+        c = api_results.candidates("hurl", self.hurl_folder(), run_dir=self.run_dir)["candidates"][0]
+        self.assertEqual(c["title"], "hurl-assert: GET /orders/{id} (orders.hurl:7)")
+        bare = json.loads((FIX / "hurl/report.json").read_text())
+        bare[0]["entries"][1]["calls"] = []
+        d = self.run_dir / "api/hurl/2"
+        d.mkdir(parents=True)
+        (d / "report.json").write_text(json.dumps(bare))
+        c = api_results.candidates("hurl", d, run_dir=self.run_dir)["candidates"][0]
+        self.assertEqual((c["route"], c["title"]), ("UNKNOWN /", "hurl-assert: UNKNOWN / (orders.hurl:7)"))
+        self.assertTrue((self.run_dir / c["evidence"][0]).is_file())            # an entry with no request still has its assert message as evidence
+
+    def test_the_id_is_the_same_as_before(self):
+        c = api_results.candidates("hurl", self.hurl_folder(), run_dir=self.run_dir)["candidates"][0]
+        self.assertEqual((c["id"], c["signature"]), ("API-16b6724b", "orders.hurl:7"))      # the title and the evidence do not enter the id
+        self.assertEqual(c["id"], "API-" + findings._sha16(c["signature"])[:8])
+
+    def test_evidence_over_a_secret_in_the_stored_body_is_masked(self):
+        d = self.hurl_folder(body='{"note": "password: hunter2-example token=abcdef123456", "api_key": "sekret-example-1"}')
+        c = api_results.candidates("hurl", d, run_dir=self.run_dir)["candidates"][0]
+        blob = (self.run_dir / c["evidence"][0]).read_text() + json.dumps(c)
+        for secret in ("hunter2-example", "abcdef123456", "sekret-example-1"):
+            self.assertNotIn(secret, blob)
+
+    def test_a_credential_in_the_query_is_a_reference_in_the_evidence(self):
+        report = json.loads((FIX / "hurl/report.json").read_text())
+        report[0]["entries"][1]["calls"][0]["request"]["url"] = "http://shop.example.test/orders/8?access_token=live-value-abc123&page=2"
+        c = api_results.candidates("hurl", self.hurl_folder(report=json.dumps(report)), run_dir=self.run_dir)["candidates"][0]
+        text = (self.run_dir / c["evidence"][0]).read_text()
+        self.assertNotIn("live-value-abc123", text)
+        self.assertIn("page=2", text)
 
     def test_hurl_candidate_ids_do_not_collide_across_folders(self):   # LEDGER:312
         def run_in(number, project_path):
@@ -923,7 +1133,7 @@ class AnswerTally(Base):
         self.assertIn("TRACE /notes/{id}", found)                                    # the operation is GET, the failing request TRACE
         trace = found["TRACE /notes/{id}"]
         self.assertEqual(trace["location"]["method"], "TRACE")
-        self.assertEqual(trace["signature"], "http-5xx|TRACE /notes/{id}|5xx")       # the method is part of the signature
+        self.assertEqual(trace["signature"], "http-5xx|TRACE *|5xx")                  # R5: keyed by the method, not by the path
         self.assertTrue(trace["actual"].startswith("HTTP 500 from TRACE /notes/{id}"), trace["actual"])
         self.assertEqual(trace["operation"], "GET /notes/{id}")                      # the operation the run was testing, kept apart
         self.assertNotIn("GET /notes/{id}", found)                                   # that route did not fail
@@ -968,6 +1178,19 @@ class AnswerTally(Base):
         self.assertIn("GET /notes/{id}/export", self.http_5xx(bare))
         printed = json.loads(self.run_cli_summary("events-rate-limited.ndjson", ("openapi.json", document)).stdout)
         self.assertEqual(printed["declared_5xx"], 1)
+
+    def test_a_501_declared_in_a_recorded_yaml_document_is_no_candidate(self):                  # R7: the document api_cmd records for an openapi.yaml
+        yaml_text = "openapi: 3.0.3\npaths:\n  /notes/{id}/export:\n    get:\n      responses:\n        200: {description: ok}\n        501: {description: export is disabled}\n"
+        with mock.patch.object(api_cmd.app_model, "yaml_to_json", return_value=json.loads(json.dumps(
+                {"openapi": "3.0.3", "paths": {"/notes/{id}/export": {"get": {"responses": {200: {"description": "ok"}, 501: {"description": "disabled"}}}}}}))):
+            recorded = Path(tempfile.mkdtemp(prefix="deep-qa-yaml-", dir=str(self.root)))
+            (self.root / "openapi.yaml").write_text(yaml_text)
+            api_cmd._record_document(self.root / "openapi.yaml", recorded, self.run_dir.name)
+        document = (recorded / "openapi.json").read_text()
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events-rate-limited.ndjson").read_text(), "openapi.json": document}, tool="schemathesis")
+        out = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        self.assertEqual((out["declared_5xx"], out["openapi_document"]), (1, "read"))
+        self.assertNotIn("GET /notes/{id}/export", self.http_5xx(out))
 
     def test_an_undeclared_500_is_still_a_high_candidate(self):
         document = (FIX / "schemathesis/openapi-notes.json").read_text()

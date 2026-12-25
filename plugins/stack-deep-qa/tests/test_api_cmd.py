@@ -334,11 +334,44 @@ class Api(ApiBase):
         self.dry(*self.st())
         self.assertEqual(sorted(p.name for p in self.run_dir.glob("api/schemathesis/*")), ["1"])    # a dry run creates no folder, copies nothing
 
-    def test_a_yaml_spec_or_one_served_by_the_target_is_not_recorded(self):
-        (self.root / "api.yaml").write_text("openapi: 3.0.3\ninfo: {title: t, version: '1'}\npaths: {}\n")
-        rc, out = self.main("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "api.yaml")
+    YAML_SPEC = "openapi: 3.0.3\ninfo: {title: t, version: '1'}\npaths:\n  /notes/{id}/export:\n    get:\n      responses:\n        200: {description: ok}\n        501: {description: disabled}\n"
+
+    def test_a_yaml_spec_is_recorded_as_json(self):                                    # R7
+        (self.root / "api.yaml").write_text(self.YAML_SPEC)
+        document = {"openapi": "3.0.3", "paths": {"/notes/{id}/export": {"get": {"responses": {200: {"description": "ok"}, 501: {"description": "disabled"}}}}}}
+        with mock.patch.object(api_cmd.app_model, "yaml_to_json", return_value=document) as read:
+            rc, out = self.main("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "api.yaml")
         self.assertEqual(rc, 0, out)
-        self.assertFalse((Path(json.loads(out)["out"]) / "openapi.json").exists())      # the reader says "not recorded": no guess
+        self.assertEqual((read.call_args.args[0].name, read.call_args.args[1]), ("api.yaml", RUN))        # the plugin's one hardened yq reader, with the run label
+        recorded = json.loads((Path(json.loads(out)["out"]) / "openapi.json").read_text())
+        self.assertIn("501", recorded["paths"]["/notes/{id}/export"]["get"]["responses"])                   # JSON keys are text
+        self.assertEqual(sys.stderr.getvalue(), "")
+        self.dry("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "api.yaml")       # a dry run reads nothing
+        self.assertEqual(read.call_count, 1)
+
+    def test_an_unreadable_yaml_spec_records_nothing_and_warns(self):                    # R7
+        (self.root / "api.yaml").write_text(self.YAML_SPEC)
+        for failure in (app_model.Exit(5, "the YAML document is not valid"), provision.NotInstalled("yq is not installed: run provision.py install --tool yq")):
+            with self.subTest(type(failure).__name__):
+                sys.stderr.seek(0)
+                sys.stderr.truncate()
+                with mock.patch.object(api_cmd.app_model, "yaml_to_json", side_effect=failure):
+                    rc, out = self.main("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "api.yaml")
+                self.assertEqual(rc, 0, out)                                                           # the run goes on
+                self.assertFalse((Path(json.loads(out)["out"]) / "openapi.json").exists())
+                warning = sys.stderr.getvalue()
+                self.assertEqual(warning.count("the YAML spec could not be read"), 1, warning)
+                self.assertIn("declared 5xx answers are not excused for this run", warning)
+
+    def test_a_yaml_document_that_is_not_json_text_records_nothing(self):                # a parsed value that json cannot write
+        (self.root / "api.yaml").write_text(self.YAML_SPEC)
+        with mock.patch.object(api_cmd.app_model, "yaml_to_json", return_value={"a": float("nan")}):
+            rc, out = self.main("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "api.yaml")
+        self.assertEqual(rc, 0, out)
+        self.assertFalse((Path(json.loads(out)["out"]) / "openapi.json").exists())
+        self.assertIn("the YAML spec could not be read", sys.stderr.getvalue())
+
+    def test_a_spec_served_by_the_target_is_not_recorded(self):
         rc, out = self.main("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec-path", "/openapi.json")
         self.assertEqual(rc, 0, out)
         self.assertFalse((Path(json.loads(out)["out"]) / "openapi.json").exists())
