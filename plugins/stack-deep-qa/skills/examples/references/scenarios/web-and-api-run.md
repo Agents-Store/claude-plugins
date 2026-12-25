@@ -184,11 +184,14 @@ $ python3 "${CLAUDE_SKILL_DIR}/scripts/codify.py" plan --run "$RUN"
     {"src": "web/project/specs/browse-catalog.spec.ts", "dst": "e2e/deep-qa/specs/browse-catalog.spec.ts"},
     {"src": "web/project/deep-qa-fixture.ts", "dst": "e2e/deep-qa/deep-qa-fixture.ts"},
     {"src": "web/project/policy.ts", "dst": "e2e/deep-qa/policy.ts"},
-    {"src": "api/flows/orders-list.hurl", "dst": "tests/hurl/deep-qa/orders-list.hurl"}
+    {"src": "api/hurl/1/in/orders-list.hurl", "dst": "tests/hurl/deep-qa/orders-list.hurl"}
   ],
   ...
 }
 ```
+
+A Hurl file is taken from the copy that the passing `api_cmd.py hurl` run kept under `api/hurl/<n>/in/` (never from `api/flows/`), and is
+refused when that copy is missing, a link or too big; a spec is copied only against the digest note of the run that passed it.
 
 The agent asks once: "Create the local branch `deep-qa/20261204-100000-abcd` with these 2 regression tests (and
 the fixture they share)? Nothing is pushed." The human says "Yes, create it." Only then the agent passes `--yes`;

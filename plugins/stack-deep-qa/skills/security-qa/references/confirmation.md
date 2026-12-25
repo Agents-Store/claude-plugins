@@ -6,7 +6,7 @@ of the request and response that showed the issue. `dast_cmd.py replay` is one a
 calls it twice (at most three times) and passes the counts to `findings.py add`.
 
 There is no sqlmap (owner, 2026-12-09). A SQL injection is confirmed like every other candidate: by the scanner that found it,
-run again on the single URL with the single rule. Strix waits for the pilots.
+run again on the single URL with the single rule. Strix is not part of 1.0.0 (an owner's decision), so no confirmation goes through it.
 
 ## Run it
 

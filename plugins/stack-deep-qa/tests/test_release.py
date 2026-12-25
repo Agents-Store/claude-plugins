@@ -923,6 +923,30 @@ class PlanSixRelease(unittest.TestCase):                                        
         self.assertNotRegex(text, r"\bP[1-5]\b")
         self.assertNotRegex(text, r"(?i)https?://|\b\d{1,3}(\.\d{1,3}){3}\b")                              # no host, no address
 
+    def test_the_reference_sentences_that_the_final_fix_wave_made_stale_say_what_the_code_does(self):
+        skills = PLUGIN / "skills"
+
+        def flat(path):
+            return " ".join((skills / path).read_text(encoding="utf-8").split())
+        scenario = flat("examples/references/scenarios/web-and-api-run.md")                                  # codify takes a Hurl file only from the run's kept copy
+        self.assertIn('"src": "api/hurl/1/in/orders-list.hurl"', scenario)
+        self.assertNotIn("api/flows/orders-list.hurl", scenario)
+        self.assertIn("refused when that copy is missing, a link or too big", scenario)
+        self.assertIn("carries positive `tokens`", flat("deep-qa/references/pilots.md"))                       # the run state counts a positive number only
+        self.assertNotIn("any ledger entry carries `tokens`", flat("deep-qa/references/pilots.md"))
+        findings = flat("deep-qa/references/findings-format.md")
+        for needle in ("`nothing to change`", "`evidence-copy.lock`", "above 256 KiB takes noticeable time", "on standard error before it starts"):
+            self.assertIn(needle, findings, needle)
+        conformance = flat("mcp-qa/references/conformance.md")
+        for needle in ("one per scenario whose own `wire-schema-harness-error` check failed", "`mcp_results.scored_checks`", "the lifecycle check was refused with 401"):
+            self.assertIn(needle, conformance, needle)
+        self.assertNotIn("(the suite's own wire check failed)", conformance)
+        confirmation = flat("security-qa/references/confirmation.md")
+        self.assertIn("Strix is not part of 1.0.0", confirmation)
+        self.assertNotIn("Strix waits for the pilots", confirmation)
+        for path in ("examples/references/scenarios/web-and-api-run.md", "deep-qa/references/findings-format.md", "mcp-qa/references/conformance.md", "security-qa/references/confirmation.md"):
+            self.assertNotRegex((skills / path).read_text(encoding="utf-8"), r"\bP[1-5]\b", path)           # no pilot label in a reference
+
     def test_the_readme_pending_list_is_the_follow_ups_that_stay_open_one_line_each(self):
         status = README.split("## Status")[1].split("## The surfaces")[0]
         block = status.split("**Pending, and never reported as passed:**")[1].split("\n\n", 2)
