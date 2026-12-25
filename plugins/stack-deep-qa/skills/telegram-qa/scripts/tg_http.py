@@ -108,7 +108,9 @@ _PATH_RE = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@%/{}-]{0,299}", re.ASCII)
 _QUERY_TEXT_RE = re.compile(r"[\x21-\x7e]{0,200}", re.ASCII)
 _FIELD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}", re.ASCII)
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}")
-_REFUSED_HEADERS = frozenset(("host", "content-length", "content-type", "transfer-encoding", "connection", "expect", "upgrade", "proxy-authorization", "te", "trailer"))
+RESERVED_HEADER_NAMES = ("Connection", "Content-Length", "Content-Type", "Expect", "Host", "Proxy-Authorization", "TE", "Trailer", "Transfer-Encoding", "Upgrade")      # the plugin sets or refuses these itself
+_REFUSED_HEADERS = frozenset(name.lower() for name in RESERVED_HEADER_NAMES)
+RESERVED_HEADERS_TEXT = "the plugin sets these header names itself, so a spec never names one: %s (the body's Content-Type follows from `json` or `form`)" % ", ".join(RESERVED_HEADER_NAMES)
 _IN_URL = frozenset(("query", "path", "url", "fragment", "uri"))
 _URL_FIELD_RE = re.compile(r"init[-_]?data|tg[-_]?web[-_]?app[-_]?data|^hash$|^signature$", re.IGNORECASE)
 _BODY_IN = ("json", "form")
@@ -260,7 +262,7 @@ def _request(value: Any) -> Dict[str, Any]:
         raise SpecError("request.init_data.in is header, json or form")
     name = _string(place["name"], "request.init_data.name", _HEADER_NAME_RE if where == "header" else _FIELD_RE, 64)
     if where == "header" and name.lower() in _REFUSED_HEADERS:
-        raise SpecError("request.init_data.name is a header that would break the request framing")
+        raise SpecError("request.init_data.name is a header that would break the request framing: %s" % RESERVED_HEADERS_TEXT)
     if where in _BODY_IN and method in _BODILESS:
         raise SpecError("a GET request has no body to carry initData: use a header")
     prefix = _string(place.get("prefix", ""), "request.init_data.prefix", _HEADER_VALUE_RE, 32) if where == "header" else ""
@@ -274,7 +276,8 @@ def _request(value: Any) -> Dict[str, Any]:
     headers = _texts(r.get("headers", {}), "request.headers", _HEADER_VALUE_RE, _HEADER_NAME_RE)
     for key in headers:
         if key.lower() in _REFUSED_HEADERS or (where == "header" and key.lower() == name.lower()):
-            raise SpecError("request.headers: %s is set by the plugin" % plain_text(key, 40))
+            raise SpecError("request.headers: %s is set by the plugin: %s" % (plain_text(key, 40), RESERVED_HEADERS_TEXT) if key.lower() in _REFUSED_HEADERS
+                            else "request.headers: %s is the header that carries initData, which the plugin sets itself: name it once, in init_data" % plain_text(key, 40))
     body_json = _json_value(r["json"], "request.json") if "json" in r else None
     if body_json is not None and not isinstance(body_json, dict):
         raise SpecError("request.json is an object")
@@ -889,7 +892,7 @@ def _load(args: argparse.Namespace, root: Path, scope: Any = None) -> Tuple[Path
     try:
         spec = read_spec(path, run_dir, scope_variable_names(scope))
     except SpecError as exc:
-        raise Stop(2, "the spec is refused: %s" % plain_text(str(exc), 200))
+        raise Stop(2, "the spec is refused: %s" % plain_text(str(exc), 600))
     _need_for(args.case, spec)
     return path, spec
 
@@ -908,6 +911,40 @@ def timeout_bounds(case: str, delay: float, settle: float = 0.0) -> Tuple[float,
     return case_seconds(case, delay, settle, MIN_REQUEST_SECONDS) + extra, case_seconds(case, delay, settle, REQUEST_DEADLINE) + extra
 
 
+HUMAN_ADDS_CLASS = "only the human adds a class to scope.yml (never add it yourself, and no example or template carries `%s`)" % CLASS
+
+
+def refusal_text(err: str, code: int) -> str:
+    """Why the guard did not run the child, for a person: `the guard refused it (REASON)` from the JSON line the guard wrote to stderr (its last line that has a `reason`), the scope target the refusal names and, for
+    `class-not-allowed`, the class the target lacks and who adds it (`HUMAN_ADDS_CLASS`: layer 2 needs `active-scan` on the bot target and on the URL target, and only the human puts it in scope.yml); `argv-out-of-scope` names the refusal of the URL target; `class-too-low` names
+    the class the command needs. Without a reading line: `the guard refused it` when the code is 125, `it did not run (exit N)` otherwise. Never the text of the line, only the fixed words and the plain reason."""
+    if code != 125:
+        return "it timed out" if code == 124 else "it did not run (exit %s)" % code
+    for line in reversed((err or "").strip().splitlines()):
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            continue
+        if not (isinstance(doc, dict) and isinstance(doc.get("reason"), str)):
+            continue
+        reason = plain_text(doc["reason"], 60)
+        target = doc.get("target_id")
+        text = "the guard refused it (%s)" % reason
+        if reason == "class-not-allowed":
+            text += ": the scope target%s does not allow the class `%s`; %s" % (" `%s`" % plain_text(target, 60) if isinstance(target, str) else "", CLASS, HUMAN_ADDS_CLASS)
+        elif reason == "argv-out-of-scope" and isinstance(doc.get("argument_reason"), str):                      # a word of the command (the URL) is a target of its own: `argument_reason` is that target's refusal
+            inner = plain_text(doc["argument_reason"], 60)
+            text += ": the URL of the command is refused (%s)" % inner
+            if inner == "class-not-allowed":
+                text += ": the URL target of the scope does not allow the class `%s`; %s" % (CLASS, HUMAN_ADDS_CLASS)
+        elif reason == "class-too-low" and isinstance(doc.get("required_class"), str):
+            text += ": the command needs the class `%s`" % plain_text(doc["required_class"], 30)
+        elif isinstance(target, str):
+            text += " on the scope target `%s`" % plain_text(target, 60)
+        return text
+    return "the guard refused it"
+
+
 def _judge_targets(root: Path, run_id: str, flow: Optional[str], bot: str, url: str) -> None:
     """Stop 4 unless the guard's own judge (`qa_guard.Judge`, read-only: the scope file, the run's scope confirmation, the ownership proofs and the approvals folder) allows `active-scan` on the bot target
     AND on the URL: `exec` sends active traffic and is no guard command by itself, so it asks the same question the guard asks before it starts it. A scope that lacks the class, one the human has not confirmed for
@@ -917,7 +954,8 @@ def _judge_targets(root: Path, run_id: str, flow: Optional[str], bot: str, url: 
     for target, what in (("bot:" + bot, "the bot target"), (url, "the URL target")):
         verdict = judge.decide(target, CLASS)
         if verdict.verdict != "allow":
-            raise Stop(4, "the guard's judge does not allow `%s` on %s (%s): `exec` sends active traffic and refuses to run without that" % (CLASS, what, plain_text(verdict.reason, 60)))
+            raise Stop(4, "the guard's judge does not allow `%s` on %s (%s): `exec` sends active traffic and refuses to run without that%s"
+                       % (CLASS, what, plain_text(verdict.reason, 60), "; " + HUMAN_ADDS_CLASS if verdict.reason == "class-not-allowed" else ""))
 
 
 def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
@@ -984,12 +1022,12 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     seconds = round(time.monotonic() - began, 1)
     fresh = _last_result(run_dir) > before
     if code != 0 or not fresh:
-        reason = "the guard refused it" if code == 125 else ("it timed out" if code == 124 else "it did not run (exit %s)" % code)
+        reason = refusal_text(err, code)
         doc = {"schema": SCHEMA, "target": "bot:" + bot, "url": base, "case": args.case, "n": 0, "status": "refused" if code in (125, 3, 4) else "incomplete", "complete": False,
                "why": "%s: no finding and not clean (%s)" % (reason, plain_text(termtext.visible(err or "").strip()[-200:], 200)), "control": None, "baseline": None, "variants": [], "findings": [], "notes": []}
         store(run_dir, doc, root)
         cmdkit.ledger_note(root, args.run, {"scanner": SCANNER, "status": "failed", "exit": code if code in GUARD_CODES else 4, "results": 0, "seconds": seconds, "error": plain_text(reason, 120)}, surface=SURFACE)
-        warn("%s did not run: %s" % (args.case, reason))
+        warn("%s did not run: %s" % (args.case, plain_text(reason, 400)))
         return code if code in (3, 4, 124, 125, 126, 127) else 4
     result = importkit.read_json(run_dir / SURFACE / HTTP_FOLDER / str(_last_result(run_dir)) / "result.json", base=run_dir)
     complete = isinstance(result, dict) and result.get("complete") is True
