@@ -238,6 +238,17 @@ def _words(argv: Sequence[Any]) -> List[str]:
     return [_clip(w, 120) for w in argv if isinstance(w, str)][:64]
 
 
+def _run_setup(run: dict) -> Dict[str, Any]:
+    """The `env` (a name-to-value object of strings) and the `workdir` (a string) of a run record, only the keys the run carried: they are part of how it is reproduced."""
+    given: Dict[str, Any] = {}
+    env = {_clip(k, 64): _clip(v, 256) for k, v in list(_dict(run.get("env")).items())[:8] if isinstance(k, str) and isinstance(v, str)}
+    if env:
+        given["env"] = env
+    if isinstance(run.get("workdir"), str) and run["workdir"]:
+        given["workdir"] = _clip(run["workdir"], 256)
+    return given
+
+
 def _tagged(sig: str, route: str, argv: Sequence[Any]) -> str:
     """The signature of a candidate whose route is the root: the first words of the argv are added to it. A crash by a signal, a hostile output and a trace carry no command of their own, so two commands
     that the tree does not know would have the same `CLI-` id and the second would be dropped; their words keep them apart."""
@@ -426,10 +437,13 @@ class _Collector:
                               oracle=oracle, route=route, seen_once=True, run=number)
                 continue
             line = shlex.join(_words(argv)) if argv else "(no arguments)"
+            given = _run_setup(run)                                              # the env and the workdir the run was given: without them the steps do not reproduce it
+            flags = "".join(" --env %s" % shlex.quote("%s=%s" % pair) for pair in sorted(given.get("env", {}).items()))
+            flags += " --workdir %s" % shlex.quote(given["workdir"]) if "workdir" in given else ""
             self.add(oracle, route, sig, title="%s: %s" % (oracle, suspect["title"]), expected=_clip(suspect["expected"], 200), actual=_clip(suspect["actual"], 200),
-                     steps=["run the CLI in a fresh container: %s" % line, "do it again: the same result (%d of %d runs)" % (passed, attempts)],
-                     source={"runs": sorted({n for n, _s, _r in hits}), "group": group, "exit": _int(run.get("exit")), "signal": _int(run.get("signal")), "input": _str(run.get("input")),
-                             "counts": _dict(run.get("counts")), "argv": _words(argv)},
+                     steps=["run the CLI in a fresh container%s: %s" % ((" (cli_cmd.py run%s)" % flags) if flags else "", line), "do it again: the same result (%d of %d runs)" % (passed, attempts)],
+                     source=dict({"runs": sorted({n for n, _s, _r in hits}), "group": group, "exit": _int(run.get("exit")), "signal": _int(run.get("signal")), "input": _str(run.get("input")),
+                                  "counts": _dict(run.get("counts")), "argv": _words(argv)}, **given),
                      excerpt=suspect["excerpt"], passed=passed, attempts=attempts)
 
     # ---- the fuzz runs

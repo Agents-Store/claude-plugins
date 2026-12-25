@@ -66,7 +66,7 @@ Read bounded and typed (schema `deep-qa/tg-http-cases@1`, at most 64 KiB, unknow
 - **Reserved header names.** The plugin sets these itself, so `request.headers` and `init_data.name` never name one (exit 2, and the refusal lists them): `Connection`, `Content-Length`, `Content-Type`, `Expect`, `Host`,
   `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding` and `Upgrade`. The body's `Content-Type` follows from `json` (`application/json`) or `form` (`application/x-www-form-urlencoded`); the header that carries
   initData is named once, in `init_data`, and not again in `headers`.
-- **Layer 2 needs `active-scan`** on the bot target and on the URL target. Only the human adds that class to `scope.yml`; the examples and drafts carry none. A refused run prints the guard's reason, the scope target and
+- **Layer 2 needs `active-scan`** on the bot target and on the URL target. Only the human adds that class to `scope.yml`: a drafted bot target carries `observe` and `mutate` only, and the scope examples show the class after the human added it. A refused run prints the guard's reason, the scope target and
   the class it lacks.
 - `{user_id}` is replaced by the test user's id (the control) or the other user's id (the substitution probe) in the path, query values, JSON strings, form values and `success.contains`.
 - `success` is judged on the status list (default 200 to 204), the text that must appear and the text that must not. Make it strict enough that a request with no initData fails it.

@@ -2133,17 +2133,29 @@ class TelegramCliLaneDocs(unittest.TestCase):                                  #
 
     def test_layer_two_needs_active_scan_added_by_the_human_and_the_reserved_headers_are_named(self):    # A2, A3
         skill = flat(self.TG / "SKILL.md")
-        for needle in ("Layer 2 needs `active-scan` on the bot target and on the URL target", "only the human adds it", "`class-not-allowed`", "never add the class yourself"):
+        for needle in ("Layer 2 needs `active-scan` on the bot target and on the URL target", "only the human adds `active-scan`", "`class-not-allowed`", "never add the class yourself"):
             self.assertIn(needle, skill)
         cases = flat(self.TG / "references/security-cases.md")
-        for needle in ("Reserved header names", "Transfer-Encoding", "Content-Type", "Proxy-Authorization", "Only the human adds that class to `scope.yml`; the examples and drafts carry none"):
+        for needle in ("Reserved header names", "Transfer-Encoding", "Content-Type", "Proxy-Authorization", "Only the human adds that class to `scope.yml`: a drafted bot target carries `observe` and `mutate` only"):
             self.assertIn(needle, cases)
         for name in tg_http.RESERVED_HEADER_NAMES:
             self.assertIn("`%s`" % name, cases)                                                            # the document and the code cannot drift
-        scope_format = flat(PLUGIN / "skills/qa-guard/references/scope-format.md")
-        self.assertNotRegex(scope_format, r"kind: bot[^\n]{0,200}active-scan")                              # no example gives a bot target a higher class
-        for path in PLUGIN.glob("skills/telegram-qa/**/*.md"):
-            self.assertNotRegex(path.read_text(encoding="utf-8"), r"kind: bot[^\n]*classes: \[[^\]]*active-scan", path)
+        # what the documents promise is checked on the fenced YAML (multi-line) and on the draft writer's own output
+        import scope
+        import scope_yaml
+        skill_raw = (self.TG / "SKILL.md").read_text(encoding="utf-8")
+        shown = [scope_yaml.loads(block) for block in re.findall(r"```yaml\n(.*?)```", skill_raw, re.S) if "kind: bot" in block]
+        self.assertEqual(len(shown), 1, "the skill shows one scope with a bot target")
+        by_kind = {t["kind"]: t["classes"] for t in shown[0]["targets"]}
+        self.assertIn("active-scan", by_kind["bot"])                                                       # the example is the scope after the human added the class
+        self.assertIn("active-scan", by_kind["url"])
+        drafted = scope_yaml.loads(scope.draft_text({"project": "acme-shop", "surfaces": [{"surface": "telegram", "path": "bot"}]}))
+        bots = [t for t in drafted["targets"] if t["kind"] == "bot"]
+        self.assertEqual([t["classes"] for t in bots], [["observe", "mutate"]])                          # the draft never carries active-scan on a bot
+        self.assertFalse([t for t in drafted["targets"] if t["kind"] == "url"])                            # and has no URL target
+        for needle in ("shows them after the human added the class", "carries `observe` and `mutate` only and the draft has no URL target"):
+            self.assertIn(needle, skill)
+        self.assertNotIn("no template or draft carries", skill)
 
     def test_a_rejected_static_cli_candidate_can_be_recorded_and_the_documents_say_how(self):         # A4
         skill = flat(PLUGIN / "skills/cli-qa/SKILL.md")

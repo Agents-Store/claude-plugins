@@ -100,9 +100,10 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/tg_http.py" --root . judge --run "$RUN"
   fixture reads `TG_API_ROOT`). `attach` joins it to every internal network of the project and is run again after a sandbox reset.
 - **A bot that hard-codes the Bot API root cannot be pointed at the relay**, so record mode does not run for it: report "record mode: not run" and never a pass
   ([A bot that cannot be pointed at the relay](references/telegram-network.md#a-bot-that-cannot-be-pointed-at-the-relay)).
-- **Layer 2 needs `active-scan` on the bot target and on the URL target** of `scope.yml`. The documented scope examples for a Telegram bot give `observe` and `mutate` only, on purpose, and no template or draft carries
-  `active-scan`: **only the human adds it**, after the ownership checks the scope format describes. A run without it is refused (exit 125) and `tg_http.py run` prints the guard's reason (`class-not-allowed`), the scope
-  target and the class it lacks; report that as "layer 2: not run, `active-scan` is not in the scope", never as a pass, and never add the class yourself.
+- **Layer 2 needs `active-scan` on the bot target and on the URL target** of `scope.yml`. The scope above shows them after the human added the class. A bot target the plugin drafts (`qa_guard.py scope draft`)
+  carries `observe` and `mutate` only and the draft has no URL target, so **only the human adds `active-scan`** (and the URL target), after the ownership checks the scope format describes. A run without it is refused
+  (exit 125) and `tg_http.py run` prints the guard's reason (`class-not-allowed`), the scope target and the class it lacks; report that as "layer 2: not run, `active-scan` is not in the scope", never as a pass,
+  and never add the class yourself.
 - Every case needs its **control**, a request that must succeed first; a failed control is `incomplete`, never a finding. `initdata-forgery` (seven variants), `initdata-replay` (25 hours and 30 days old),
   `user-substitution` (with a `--spec` file that says where the app takes `initData` and what success looks like) and `webhook-secret` are the cases; `initData` in a URL is refused.
 - The webhook case judges side effects only, from the relay's **closed** log: `run` ends `pending_log`, then take the relay down, then `judge`. A log that is absent, capped or never closed is never read as clean.

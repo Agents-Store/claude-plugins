@@ -116,6 +116,35 @@ class Crash(Base):
             self.twice(exit=1, stderr=text, input="benign")
             self.assertEqual(self.oracles(), ["crash"], text[:20])
 
+    def source_of(self, candidate):
+        """The `source` of a candidate's evidence document (the candidate itself carries the steps, the evidence file the source)."""
+        return json.loads((self.run_dir / candidate["evidence"][0]).read_text(encoding="utf-8"))["source"]
+
+    def test_a_crash_found_with_env_and_workdir_keeps_them_in_the_steps_and_the_source(self):
+        env = {"API_BASE": "http://sandbox.example.test:8080", "MODE": "demo"}
+        self.twice(exit=139, env=env, workdir="/project/sub dir")
+        found = self.result()["candidates"]
+        self.assertEqual([c["oracle"] for c in found], ["crash"])
+        steps = found[0]["steps"][0]
+        for needle in ("--env API_BASE=http://sandbox.example.test:8080", "--env MODE=demo", "--workdir '/project/sub dir'", ": serve"):
+            self.assertIn(needle, steps)
+        source = self.source_of(found[0])
+        self.assertEqual(source["env"], env)
+        self.assertEqual(source["workdir"], "/project/sub dir")
+        self.assertEqual(source["argv"], ["serve"])
+        self.setUp()                                                                                                                 # a run given neither keeps the steps and the source it always had
+        self.twice(exit=139)
+        found = self.result()["candidates"]
+        self.assertEqual(found[0]["steps"][0], "run the CLI in a fresh container: serve")
+        source = self.source_of(found[0])
+        self.assertNotIn("env", source)
+        self.assertNotIn("workdir", source)
+        self.setUp()                                                                                                                 # only the workdir
+        self.twice(exit=139, workdir="/work")
+        found = self.result()["candidates"]
+        self.assertIn("--workdir /work", found[0]["steps"][0])
+        self.assertNotIn("--env", found[0]["steps"][0])
+
     def test_the_fixtures_are_records_of_the_shape_cli_cmd_writes(self):
         crash = fixture("run-crash.json")
         self.assertEqual([s["oracle"] for s in cli_results.suspects(crash)], ["crash"])
