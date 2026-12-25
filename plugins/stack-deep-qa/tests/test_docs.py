@@ -1746,10 +1746,12 @@ class FixRoundDocs(unittest.TestCase):                                         #
         done = subprocess.run([sys.executable, "-B", str(PLUGIN / "skills/deep-qa/scripts/provision.py"), "status", "--help"], capture_output=True, text=True, timeout=60)
         self.assertIn("which --tool T --bin NAME", " ".join(done.stdout.split()))                                               # 5: in `status --help`
 
-    def test_prepare_android_is_said_to_run_once_before_the_emulator_is_up(self):
+    def test_prepare_android_is_said_to_skip_the_preflight_when_the_emulator_is_up(self):
         text = (self.DEEP / "references/remote.md").read_text(encoding="utf-8")
-        self.assertIn("Run it before `device.py up`, once", text)
-        self.assertIn("5554 and 5555", text)                                   # what a second run runs into
+        self.assertIn("Run it before `device.py up`.", text)
+        self.assertIn("skips the preflight", text)                             # a second run no longer fails at the emulator's own ports
+        self.assertIn("`preflight: skipped`", text)
+        self.assertIn("5554 and 5555", text)                                   # what the preflight would have run into
         self.assertIn("`device.py down`", text)
 
 

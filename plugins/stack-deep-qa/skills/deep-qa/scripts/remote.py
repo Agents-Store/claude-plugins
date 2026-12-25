@@ -41,6 +41,8 @@ and writes it after the copy is whole, beside `project/` and never inside it, so
   remote plugin's path first (`DEEP_QA_PLUGIN` holds it too); the word `{SECRETS}` is replaced by the absolute path of the lease's `secrets.env` (a path, never a value: for `sandbox.py up --env-file {SECRETS}`,
   which reads the file itself), and the command is not run (exit 98) when that file is missing. All that the target and the remote machine print is untrusted: each line goes through `termtext.clean`, and one of 64 KiB or more is replaced by a marker line that says to fetch the file with `get`. The output is masked in the structured mode (`secrets_scrub.scrub(..., structured=True)`): a line that is JSON stays JSON, every string under a secret-sounding key is hidden, and a number in JSON syntax is kept.
   `--timeout S` (default 3600, `0` = none) runs the command under `timeout -k 30 S` on the machine; this side stops waiting S + 120 s after it; a cut command exits 124 and the last line on standard error says so. A reader that went away (`| head`) ends the command quietly with exit 141. The note about a role's variable that is not set is printed only with `--with-secrets`.
+  Every command carries an id in its environment (`DEEP_QA_EXEC_ID`, a fresh random hex word, inherited by everything it starts). It is what reaches the command on the machine from this side: when the limit fired (a process that left the command's group or session is not in `timeout`'s group), when this side stopped waiting, when the reader went away and when this process is interrupted or told to stop (SIGTERM, SIGHUP, Ctrl-C), one more ssh call ends every process of the login that holds the id (TERM, up to five seconds, then KILL). The call is best effort and never changes the exit code; a command that ends by itself costs none. Only a caller that is killed with SIGKILL leaves the command to run on until its own `--timeout`. When this side stopped waiting (the machine's `timeout` never fired), the last line says `this side stopped waiting after N s; ...` and, when the stop found nothing, that the command may still be running on the machine and ends at its own `--timeout` (0 means never) or at its next write; the ledger note carries `cut` and, when the stop ended processes, `ended: N`.
+  A word with a `*`, `?`, `<`, `>`, `|` or `;` in it gets one note on standard error (`exec runs no shell`; for a glob, a pipe or a redirect run `exec -- sh -c '...'`); a command that is itself a shell with `-c` gets none, and nothing else changes.
 - `pull` leaves the derived folders of the run out at the source (`DERIVED_FOLDERS`: the web project's `node_modules` is a link to the provisioned install, made by `pw_project.py init`),
   and the run's `secrets/` folder (`SECRET_FOLDERS`, matched by its path below the run folder: the role tokens `api_cmd.py login` made on the machine; a token dies with the lease and is never copied),
   unpacks with explicit member checks (absolute and `..` paths, names twice and the size caps are refused; a link, a device or another entry that is not a plain file or folder is skipped, never
@@ -59,7 +61,7 @@ and writes it after the copy is whole, beside `project/` and never inside it, so
 - `prepare-android` prepares a Docker host that was created with `--with-android`, from the plugin copy that `push` left on it. It refuses (exit 4, nothing run) a lease whose record lacks `android: true`, the shown licence plan or the lock's
   `licence_sha256` (the test of `lease.py prepare --surface android`), and a machine without the plugin ("push first"). Each step is one ssh command under `timeout`: `prepare-linux.sh` (30 min), then, in a NEW ssh session (the `kvm` group is seen only by a session that starts after the script), a check that
   `/dev/kvm` is readable and writable, that the CPU flags hold `vmx` or `svm` and that the home disk has `MIN_FREE_GB` (40) GB free; then `provision.py install --tool T --yes` for each pinned tool of the android surface, in the lock's order (60 min each; `--yes` only
-  there: the licence was agreed at create), then the surface's image tools that run on this machine (`lease.prepare_tools(..., docker_host=True)`: the MobSF image), then `device.py preflight --backend local-kvm` (the emulator's own checks, nothing is started). A machine with no virtualization stops before any download. A failed step names itself, shows what it said (the machine hidden), exits 4 and
+  there: the licence was agreed at create), then the surface's image tools that run on this machine (`lease.prepare_tools(..., docker_host=True)`: the MobSF image), then `device.py preflight --backend local-kvm` (the emulator's own checks, nothing is started) unless a run folder on the machine holds the record of a live `local-kvm` emulator (a second `prepare-android`): the preflight expects a machine with no emulator, so it is skipped with a line on standard error, and the summary and the note carry `preflight: skipped`. A machine with no virtualization stops before any download. A failed step names itself, shows what it said (the machine hidden), exits 4 and
   leaves the machine and its deadline alone: deleting it is the controller's choice. The summary (`deep-qa/remote-android-prepared@1`) and the ledger note hold the names of the tools, `kvm: rw` and `accel: ok`; no address, no login. The emulator itself is started later, with
   `exec -- python3 {PLUGIN}/skills/mobile-qa/scripts/device.py up --run RUN --backend local-kvm`; it is detached from the session that starts it.
 
@@ -85,6 +87,7 @@ import json
 import os
 import posixpath
 import re
+import secrets
 import shlex
 import shutil
 import stat
@@ -118,6 +121,8 @@ import termtext  # noqa: E402
 PLACEHOLDER = "{PLUGIN}"                       # inside an `exec` argument: the remote plugin's absolute path, put in before the word is quoted
 SECRETS_PLACEHOLDER = "{SECRETS}"              # inside an `exec` argument: the absolute path of the lease's `secrets.env`, for a command that reads the file itself (`sandbox.py up --env-file`)
 PLUGIN_VAR = "DEEP_QA_PLUGIN"
+EXEC_ID_VAR = "DEEP_QA_EXEC_ID"                # every `exec` command runs with its own id in its environment: what `_stop_exec` finds the command's processes by
+STOP_TIMEOUT_S = 40.0                          # the call that ends a command on the machine (a TERM, up to 5 s of waiting, a KILL)
 PROJECT = "project"
 PLUGIN = "plugin"
 SECRETS_FILE = "secrets.env"
@@ -780,14 +785,19 @@ def _word(text: str, plugin: str, secrets: str = "") -> str:
     return shlex.quote(text.replace(PLACEHOLDER, plugin).replace(SECRETS_PLACEHOLDER, secrets))
 
 
-def exec_command(lease_id: str, home: str, argv: Sequence[str], with_secrets: bool, timeout: int = 0) -> str:
+def exec_command(lease_id: str, home: str, argv: Sequence[str], with_secrets: bool, timeout: int = 0, exec_id: Optional[str] = None) -> str:
     """The one command line the remote shell gets for `exec`: the plugin's path put into the words that name it, then every word quoted, behind `exec --` so that no word of `argv` is read as an option of `exec`. Nothing of `argv` is ever left for the shell to read.
-    With a `timeout` (seconds) the command runs under `timeout -k KILL_AFTER_S timeout`; without `--with-secrets` the machine's scripts are told not to print the note about a role's variable that is not set (there is no value to hide: none was loaded)."""
+    With a `timeout` (seconds) the command runs under `timeout -k KILL_AFTER_S timeout`; without `--with-secrets` the machine's scripts are told not to print the note about a role's variable that is not set (there is no value to hide: none was loaded).
+    With an `exec_id` (hex) the command's environment holds `DEEP_QA_EXEC_ID=<id>`, which every process it starts inherits: `_stop_exec` ends them by it."""
     base = "%s/%s" % (home, _base(lease_id))
     plugin = "%s/%s" % (base, PLUGIN)
     parts = ["%s=%s; export %s" % (PLUGIN_VAR, shlex.quote(plugin), PLUGIN_VAR), "cd %s || exit 97" % shlex.quote("%s/%s" % (base, PROJECT))]
     if not with_secrets:
         parts.insert(1, "%s=0; export %s" % (secrets_scrub.UNSET_NOTE_ENV, secrets_scrub.UNSET_NOTE_ENV))
+    if exec_id is not None:
+        if re.fullmatch(r"[0-9a-f]{8,64}", exec_id, re.ASCII) is None:
+            raise ValueError("an exec id is hexadecimal")
+        parts.insert(1, "%s=%s; export %s" % (EXEC_ID_VAR, exec_id, EXEC_ID_VAR))
     secrets_path = "%s/%s" % (base, SECRETS_FILE)
     secrets = shlex.quote(secrets_path)
     if with_secrets:
@@ -865,6 +875,42 @@ def _timeout_arg(text: str) -> int:
     return value
 
 
+# The processes of one `exec` command on the machine: every process of the login whose environment holds the command's id (`DEEP_QA_EXEC_ID`, set by `exec_command`; a child inherits it, also one that left the
+# command's process group or session, which `timeout`'s group signal does not reach; one `grep -z` over the environments, so a busy machine is not forked over). TERM first, up to five seconds, then KILL. It prints `ended=N` (the processes it found) and always exits 0; the script
+# is passed as one word with the id after it, so nothing of this side is ever read as shell text. Its own processes do not hold the id in their environment.
+_STOP_SCRIPT = (
+    'id="$1"; pids=$(grep -lzx "' + EXEC_ID_VAR + '=$id" /proc/[0-9]*/environ 2>/dev/null | sed \'s|^/proc/||; s|/environ$||\'); n=0; for p in $pids; do n=$((n+1)); done; '
+    'if [ "$n" -gt 0 ]; then kill -TERM $pids 2>/dev/null; i=0; alive="$pids"; '
+    'while [ "$i" -lt 10 ]; do alive=""; for p in $pids; do kill -0 "$p" 2>/dev/null && ! grep -q "^State:.Z" "/proc/$p/status" 2>/dev/null && alive="$alive $p"; done; [ -z "$alive" ] && break; sleep 0.5; i=$((i+1)); done; '
+    '[ -n "$alive" ] && kill -KILL $alive 2>/dev/null; fi; echo "ended=$n"; exit 0')
+_ENDED_RE = re.compile(r"ended=([0-9]{1,6})")
+
+
+def _stop_exec(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], exec_id: str) -> Optional[int]:
+    """End the processes of the `exec` command with this id on the machine: how many it found, or None when the call itself failed (best effort: nothing is raised, so that the caller's own outcome is not hidden)."""
+    try:
+        code, out, _err = _ssh(root, rec, environ, "bash -c %s _ %s" % (shlex.quote(_STOP_SCRIPT), shlex.quote(exec_id)), timeout=STOP_TIMEOUT_S)
+    except (OSError, ValueError):
+        return None
+    found = _ENDED_RE.search(out.decode("utf-8", "replace")) if code == 0 else None
+    return int(found.group(1)) if found is not None else None
+
+
+_SHELL_SYNTAX = frozenset("*?<>|;")
+_CODE_FLAG_RE = re.compile(r"-[A-Za-z]*[ce]", re.ASCII)       # `-c` and `-e` (`sh -c`, `python3 -c`, `node -e`, `sed -e`): the word after it is a script or an expression, in which the syntax is meant
+
+
+def _shell_syntax_note(words: Sequence[str]) -> Optional[str]:
+    """The one note for a command with a word that holds `*`, `?`, `<`, `>`, `|` or `;`: `exec` runs no shell, so such a word reaches the program as it is. A word that follows `-c` or `-e` is a script or an expression (`sh -c '...'`, `python3 -c '...'`): the syntax in it is meant, and it gets no note."""
+    for index, word in enumerate(words):
+        if index and _CODE_FLAG_RE.fullmatch(words[index - 1]) is not None:
+            continue
+        if any(ch in word for ch in _SHELL_SYNTAX):
+            return ("[deep-qa: exec runs no shell: a `*`, `?`, `<`, `>`, `|` or `;` in a word reaches the program as it is; for a glob, a pipe or a redirect run a shell: exec -- sh -c '...' "
+                    "(write the literal run id inside the script: no `$VAR` of this side is set there)]")
+    return None
+
+
 def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     rec = _lease(root, args.lease)
     words = list(args.command)
@@ -874,7 +920,11 @@ def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         raise Stop(2, "exec needs a command after --")
     limit_s = int(args.timeout)
     home = _remote_home(root, rec, environ)
-    command = exec_command(args.lease, home, words, args.with_secrets, limit_s)
+    exec_id = secrets.token_hex(8)
+    command = exec_command(args.lease, home, words, args.with_secrets, limit_s, exec_id)
+    note = _shell_syntax_note(words)
+    if note is not None:
+        cmdkit.warn(note)
     started = time.monotonic()
     proc = SPAWN(_argv(root, rec, environ, command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_ssh_env(environ))
     lock = threading.Lock()
@@ -890,6 +940,7 @@ def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     pumps = [threading.Thread(target=_pump, args=(proc.stdout, sys.stdout, lock, root, "stdout", reader_gone), daemon=True),
              threading.Thread(target=_pump, args=(proc.stderr, sys.stderr, lock, root, "stderr", reader_gone), daemon=True)]
     abandoned = False
+    ended: Optional[int] = None
     try:
         for thread in pumps:
             thread.start()
@@ -899,11 +950,17 @@ def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
             abandoned = True
             proc.kill()
             code = proc.wait()
+        elapsed = time.monotonic() - started
+        code = code if code >= 0 else 128 - code
+        cut = bool(limit_s) and elapsed >= limit_s - 1 and (abandoned or code == CUT_CODE or code == 137)       # `timeout` exits 124 for a command it stopped, 137 when it had to kill it
+        if cut or broken.is_set():                              # before the output is waited for: a process of the command that left its group, or one that no `timeout` reached, still holds it open
+            ended = _stop_exec(root, rec, environ, exec_id)     # the limit fired or the reader went away: what `timeout` could not reach is ended by the command's id
         for thread in pumps:
-            thread.join(10.0 if (abandoned or broken.is_set()) else None)
-    except BaseException:
+            thread.join(10.0 if (abandoned or cut or broken.is_set()) else None)
+    except BaseException:                                       # an interrupt, a caller's timeout (SIGTERM is turned into SystemExit): the command on the machine must not outlive its caller
         proc.kill()
         proc.wait()
+        _stop_exec(root, rec, environ, exec_id)
         raise
     finally:
         for pipe in (proc.stdout, proc.stderr):
@@ -912,21 +969,28 @@ def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
                     pipe.close()
                 except OSError:
                     pass
-    elapsed = time.monotonic() - started
-    code = code if code >= 0 else 128 - code
-    cut = bool(limit_s) and elapsed >= limit_s - 1 and (abandoned or code == CUT_CODE or code == 137)       # `timeout` exits 124 for a command it stopped, 137 when it had to kill it
-    if broken.is_set():
+    if broken.is_set():                                         # the reader went away: the command goes with it, even a quiet one that would not write again (it was ended above)
         code = 141
         _silence(sys.stdout)
         _silence(sys.stderr)
     elif cut:
         code = CUT_CODE
         with lock:
-            sys.stderr.write("[deep-qa: the command was stopped after %d s]\n" % limit_s)
+            if abandoned:
+                if ended:
+                    sys.stderr.write("[deep-qa: this side stopped waiting after %d s; %d process(es) of the command were ended on the machine]\n" % (int(elapsed), ended))
+                else:
+                    sys.stderr.write("[deep-qa: this side stopped waiting after %d s; the command may still be running on the machine: it ends at its own --timeout (0 means never) or at its next write]\n" % int(elapsed))
+            else:
+                sys.stderr.write("[deep-qa: the command was stopped after %d s]\n" % limit_s)
+                if ended:
+                    sys.stderr.write("[deep-qa: %d process(es) that left the command's process group were ended too]\n" % ended)
             sys.stderr.flush()
     detail = {"remote": "exec", "lease": args.lease, "command": plain_text(os.path.basename(words[0].replace(PLACEHOLDER, "")), 60), "words": len(words), "secrets": bool(args.with_secrets), "exit": code}
     if cut and not broken.is_set():
         detail["cut"] = True
+        if ended:
+            detail["ended"] = ended
     _note(root, rec, detail)
     return code
 
@@ -1516,6 +1580,30 @@ def _android_failed(root: Path, rec: Mapping[str, Any], what: str, code: int, er
                    "or fix the cause and run prepare-android again" % (what, code, detail, rec["id"]))
 
 
+# The look at the emulator's own record, before the preflight: `device.py up` writes `device.json` into the run folder (`emulator_pid`, `backend`), and the preflight expects a machine with no emulator on it
+# (its ports are taken). One record of a `local-kvm` emulator whose process is alive is the proof: the script prints `emulator-up` and nothing else. A damaged record, a pid that is gone or a record of another backend is none.
+_EMULATOR_LOOK = (
+    "import glob, json, os, sys\n"
+    "for path in glob.glob(sys.argv[1]):\n"
+    "    try:\n"
+    "        with open(path, encoding='utf-8') as handle:\n"
+    "            record = json.load(handle)\n"
+    "        pid = int(record['emulator_pid'])\n"
+    "        if record.get('backend') == 'local-kvm' and pid > 1:\n"
+    "            os.kill(pid, 0)\n"
+    "            print('emulator-up')\n"
+    "            break\n"
+    "    except (OSError, ValueError, KeyError, TypeError):\n"
+    "        pass\n")
+EMULATOR_LOOK_TIMEOUT_S = 60
+
+
+def _emulator_is_up(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], project: str) -> bool:
+    """True when a run folder on the machine holds the record of a local emulator whose process is alive. A failing look is no proof (the preflight then runs and says what it finds)."""
+    code, out, _err = _ssh(root, rec, environ, _timed(EMULATOR_LOOK_TIMEOUT_S, ["python3", "-c", _EMULATOR_LOOK, "%s/.deep-qa/runs/*/device.json" % project]), timeout=EMULATOR_LOOK_TIMEOUT_S + GRACE_S)
+    return code == 0 and out.decode("utf-8", "replace").strip() == "emulator-up"
+
+
 def cmd_prepare_android(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     """Prepare the Android parts on a Docker host that was created with `--with-android`, from the plugin copy that `push` left there: the libraries script, a check of the virtualization in a new session, each pinned tool in
     lock order, the emulator preflight. Nothing is deleted when a step fails: the controller chooses."""
@@ -1550,9 +1638,13 @@ def cmd_prepare_android(args: argparse.Namespace, root: Path, environ: Mapping[s
         raise _android_failed(root, rec, "the machine check", code, err, _virtualization_reason(code))
     for tool in tools:
         run("installing %s" % tool, ["python3", "-B", scripts[PROVISION_SCRIPT], "install", "--tool", tool, "--yes"], INSTALL_TIMEOUT_S)
-    run("the preflight", ["python3", "-B", scripts[DEVICE_SCRIPT], "--root", project, "preflight", "--backend", "local-kvm"], PREFLIGHT_TIMEOUT_S)
     summary = {"schema": SCHEMA_ANDROID, "lease": args.lease, "tools": tools, "kvm": "rw", "accel": "ok"}
-    _note(root, rec, {"remote": "prepare-android", "lease": args.lease, "tools": tools, "kvm": "rw", "accel": "ok"})
+    if _emulator_is_up(root, rec, environ, project):            # a second prepare while the emulator runs: its ports and memory are in use by design, so the preflight would fail on the emulator itself
+        cmdkit.warn("the emulator on this machine is up (its record says so): the preflight was skipped, it expects a machine with no emulator on it")
+        summary["preflight"] = "skipped"
+    else:
+        run("the preflight", ["python3", "-B", scripts[DEVICE_SCRIPT], "--root", project, "preflight", "--backend", "local-kvm"], PREFLIGHT_TIMEOUT_S)
+    _note(root, rec, {"remote": "prepare-android", **{key: value for key, value in summary.items() if key != "schema"}})
     sys.stdout.write(secrets_scrub.scrub_document(summary, root) + "\n")
     return 0
 
