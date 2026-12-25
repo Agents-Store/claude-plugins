@@ -69,10 +69,12 @@ import mobile_results  # noqa: E402
 import pilot  # noqa: E402
 import provision  # noqa: E402
 import pw_project  # noqa: E402
+import sandbox  # noqa: E402
 import target_run  # noqa: E402
 import tui_cmd  # noqa: E402
 from app_model import Exit  # noqa: E402
-from common import guard_argv, paths, read_bounded_json, write_json_atomic  # noqa: E402
+import common  # noqa: E402
+from common import guard_argv, paths, read_bounded_json, read_logins, write_json_atomic  # noqa: E402
 from masking import SENSITIVE_NAME_RE, mask_text, mask_text_keep_refs, plain_text  # noqa: E402
 import secret_file  # noqa: E402
 import secrets_scrub  # noqa: E402
@@ -105,6 +107,9 @@ MAX_WEB_TESTS = 5000
 CONFIG_NAMES = ("playwright.config.ts", "playwright.config.js", "playwright.config.mjs", "playwright.config.cjs")
 PINNED = ("@playwright/test", "@axe-core/playwright")
 COMMIT_MESSAGE = "test(deep-qa): regression tests from run %s"
+COMPANION_STAGED = "codify"             # runs/<run>/codify/: the files `plan` generates for the branch itself (the Playwright config, RUNNING.md), staged like the MCP files so that `write` reads and checks them like any other source
+CONFIG_NAME = "playwright.deep-qa.config.ts"
+RUNNING_DST = "deep-qa/RUNNING.md"
 
 RUNNER = provision.RUNNER          # patchable, as in sandbox.py: runner(argv, *, env, cwd, timeout) -> (code, out, err)
 FLOW_READ = None                   # a test's reader of a Maestro flow file (its YAML documents); None is the pinned yq, as `maestro_cmd` reads it
@@ -571,6 +576,392 @@ def _mcp_files(root: Path, run_dir: Path, run_id: str, add, held: Optional[Dict[
             target.write_bytes(data)
         add("%s/%s" % (MCP_GENERATED, name), dst, sha256=hashlib.sha256(data).hexdigest())
     return built.unsupported, built.notes, built.dev_dependencies
+
+
+# ---------------------------------------------------------------- the files the branch carries for running itself
+
+def _playwright_config(config_dst: str, run_id: str) -> str:
+    """The Playwright config that stands beside the copied specs: the specs folder next to it, one worker, no retry, the `list` and `json` reporters (the report under `test-results/deep-qa/` of the project, so run it from the
+    project root), and `baseURL` from `DEEP_QA_BASE_URL` when it is set. A config of the project's own is never touched: this is another file."""
+    return "\n".join([
+        "// Playwright config written by stack-deep-qa (codify) from run %s: it runs the specs copied beside it, one at a time, with no retry." % run_id,
+        "// Run it from the project root: npx playwright test -c %s" % config_dst,
+        "// Set DEEP_QA_BASE_URL to aim page.goto('/...') at your test stack; the report goes to test-results/deep-qa/. See deep-qa/RUNNING.md.",
+        "import * as path from 'node:path';",
+        "import { defineConfig } from '@playwright/test';",
+        "",
+        "export default defineConfig({",
+        "  testDir: './specs',",
+        "  retries: 0,",
+        "  workers: 1,",
+        "  reporter: [",
+        "    ['list'],",
+        "    ['json', { outputFile: path.join(process.cwd(), 'test-results/deep-qa/results.json') }],",
+        "  ],",
+        "  outputDir: path.join(process.cwd(), 'test-results/deep-qa/artifacts'),",
+        "  use: process.env.DEEP_QA_BASE_URL ? { baseURL: process.env.DEEP_QA_BASE_URL } : {},",
+        "});",
+        ""])
+
+
+def _companion(run_dir: Path, held: Optional[Dict[str, bytes]], name: str, text: str, dst: str, add) -> None:
+    """Stage a generated file of the branch under `runs/<run>/codify/<name>` (never over a link; kept in `held` for a pulled run, which is never written) and add it to the files with the SHA-256 of what was staged, so that
+    `write` checks that it did not change after the plan."""
+    data = text.encode("utf-8")
+    src = "%s/%s" % (COMPANION_STAGED, name)
+    if held is not None:
+        held[src] = data
+    else:
+        folder = run_dir / COMPANION_STAGED
+        if _there(folder) and (os.path.islink(str(folder)) or not os.path.isdir(str(folder))):
+            raise Exit(4, "%s is a link or not a folder" % COMPANION_STAGED)
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / name
+        if target.is_symlink():
+            raise Exit(4, "%s/%s is a link" % (COMPANION_STAGED, name))
+        target.write_bytes(data)
+    add(src, dst, sha256=hashlib.sha256(data).hexdigest())
+
+
+def _is_companion(item: Mapping[str, str]) -> bool:
+    return item["src"].startswith(COMPANION_STAGED + "/")
+
+
+# ---------------------------------------------------------------- RUNNING.md: how the copied tests are run
+
+_ENV_READ_RES = (re.compile(r"process\.env\.([A-Za-z_][A-Za-z0-9_]*)"), re.compile(r"process\.env\[\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\]"), re.compile(r"\b(QA_[A-Z0-9_]+)\b"))
+_ORIGIN_RE = re.compile(r"https?://[A-Za-z0-9._~-]+(?::[0-9]{1,5})?", re.ASCII)
+_HURL_VAR_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_-]{0,63})\s*\}\}", re.ASCII)
+_HURL_FUNCTIONS = frozenset(("newUuid", "newDate"))
+_HURL_SECTION_RE = re.compile(r"\[([A-Za-z]+)\]\s*")
+_HURL_CAPTURE_RE = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_-]{0,63})\s*:")
+_NODE_FLOOR_RE = re.compile(r">=\s*([0-9]+(?:\.[0-9]+){0,2})")
+MAX_LISTED = 40                          # entries of one list of RUNNING.md before it says how many more there are
+MAX_ORIGINS = 40
+
+
+def _t(value: object, limit: int = 160) -> str:
+    """Text that came from a run file, as one visible line that cannot close a Markdown code span."""
+    return plain_text(str(value), limit).replace("`", "'")
+
+
+def _hurl_inputs(text: str) -> List[str]:
+    """The variables a Hurl file reads (`{{name}}`), without the ones the file makes itself (`[Captures]`) and Hurl's own functions, in order of first use."""
+    captured: Set[str] = set()
+    section = ""
+    for line in text.splitlines():
+        found = _HURL_SECTION_RE.fullmatch(line.strip())
+        if found is not None:
+            section = found.group(1)
+        elif not line.strip():
+            section = ""
+        elif section == "Captures":
+            made = _HURL_CAPTURE_RE.match(line)
+            if made is not None:
+                captured.add(made.group(1))
+    names: List[str] = []
+    for name in _HURL_VAR_RE.findall(text):
+        if name not in captured and name not in _HURL_FUNCTIONS and name not in names:
+            names.append(name)
+    return names
+
+
+def _env_name(name: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "_", name.upper())
+
+
+def _json_of(run_dir: Path, rel: str) -> object:
+    path = _regular(run_dir, rel)
+    if path is None:
+        return None
+    try:
+        return read_bounded_json(path, MAX_CONFIG_BYTES, MAX_REPORT_DEPTH)
+    except (ValueError, OSError, RecursionError):
+        return None
+
+
+def _sandbox_record(run_dir: Path) -> Optional[Dict[str, Any]]:
+    """`runs/<run>/env.json` of the run's sandbox when it is one (`sandbox.ENV_SCHEMA`), else None."""
+    env = _json_of(run_dir, "env.json")
+    return env if isinstance(env, dict) and env.get("schema") == sandbox.ENV_SCHEMA and isinstance(env.get("services"), dict) else None
+
+
+def _host_port(env: Optional[Mapping[str, Any]], service: object, port: object) -> Optional[int]:
+    ports = env["services"].get(service) if env is not None and isinstance(service, str) else None
+    host = ports.get(str(port)) if isinstance(ports, dict) else None
+    return host if isinstance(host, int) and not isinstance(host, bool) and 0 < host < 65536 else None
+
+
+def _hurl_record(run_dir: Path, src: str, name: str) -> Optional[Dict[str, Any]]:
+    """What the run recorded for a Hurl file: `invocation.json` of the folder whose copy was taken (`api/hurl/<n>/in/<name>`), when it names the file; None for a file with no such record."""
+    parts = src.split("/")
+    if len(parts) != 5 or parts[:2] != ["api", "hurl"] or parts[3] != "in":
+        return None
+    record = _json_of(run_dir, "api/hurl/%s/invocation.json" % parts[2])
+    spec = record.get("spec") if isinstance(record, dict) else None
+    return record if isinstance(record, dict) and isinstance(spec, list) and name in spec else None
+
+
+def _origin_of(record: Optional[Mapping[str, Any]], env: Optional[Mapping[str, Any]]) -> str:
+    """Where the run aimed a Hurl file: its `--target`, or the loopback port the sandbox published for its service and port."""
+    if record is None:
+        return "not recorded: the run kept no invocation record of this file"
+    if isinstance(record.get("target"), str):
+        return _t(record["target"], 200)
+    host = _host_port(env, record.get("service"), record.get("port"))
+    where = "sandbox service %s, port %s" % (_t(record.get("service"), 60), _t(record.get("port"), 10))
+    return "http://%s:%d (%s)" % (sandbox.LOOPBACK, host, where) if host is not None else "%s (the run's env.json no longer says which loopback port)" % where
+
+
+def _login_line(recipe: Mapping[str, Any], role: str) -> Optional[str]:
+    """The login the run made for `role`, as a command line of names: the recipe `api_cmd.py login` kept in `api/logins.json` (the path, the field names, the token field, the scheme, where). None when a part is not a plain word."""
+    fields = recipe.get("fields")
+    words = ["api_cmd.py", "login", "--role", role, "--path", recipe.get("path"), "--fields", ",".join(fields) if isinstance(fields, list) and all(isinstance(f, str) for f in fields) else None,
+             "--token-field", recipe.get("token_field"), "--scheme", recipe.get("scheme")]
+    if isinstance(recipe.get("target"), str):
+        words += ["--target", recipe["target"]]
+    elif recipe.get("service") is not None and recipe.get("port") is not None:
+        words += ["--service", recipe["service"], "--port", recipe["port"]]
+    if any(not isinstance(w, (str, int)) or isinstance(w, bool) for w in words):
+        return None
+    texts = [str(w) for w in words]
+    if any(len(w) > 300 or any(ord(c) < 32 or ord(c) == 127 or c == "`" for c in w) for w in texts):
+        return None
+    quoted = [("'%s'" % w if w in common.SCHEMES else shlex.quote(w)) for w in texts]          # `Bearer` and a space after it read as a header to the secret check, which would hide the next word: the quote ends the word
+    return " ".join(quoted)
+
+
+def _node_floor() -> Optional[str]:
+    """The highest Node version the pinned packages of `web-node` ask for (`engines.node` in the lockfile the plugin installs them from), as `X.Y.Z or later`; None when the lockfile does not say."""
+    try:
+        entry = provision.load_lock()["tools"]["web-node"]
+        lock = read_bounded_json(provision.SKILL_DIR / provision._safe_relative(entry["lockfile"]) / "package-lock.json", 16 * 1024 * 1024, MAX_REPORT_DEPTH)
+        floors = []
+        for package, version in entry["packages"].items():
+            if package in PINNED:
+                engines = lock["packages"]["node_modules/" + package].get("engines") or {}
+                found = _NODE_FLOOR_RE.search(str(engines.get("node", "")))
+                if found is not None:
+                    floors.append(tuple(int(n) for n in found.group(1).split(".")))
+        return ".".join(str(n) for n in max(floors)) + " or later" if floors else None
+    except (provision.IntegrityError, KeyError, TypeError, ValueError, OSError, AttributeError):
+        return None
+
+
+def _layer_of(item: Mapping[str, str], base: str) -> Optional[str]:
+    dst = item["dst"]
+    if item.get("surface") in flows.MOBILE_SURFACES:
+        return item["surface"]
+    if dst.startswith(base + "/specs/"):
+        return "web"
+    if dst.startswith(HURL_DIR + "/"):
+        return "api"
+    if is_tg_file(dst):
+        return "telegram"
+    if dst.startswith(MCP_DESTINATIONS):
+        return "mcp"
+    if dst.startswith(BATS_DIR + "/"):
+        return "cli"
+    return None
+
+
+def _left_out(plan: Mapping[str, Any]) -> Dict[str, List[str]]:
+    """`{layer: ["name: reason", ...]}` of everything the plan names as left out, in the words the run gave."""
+    left: Dict[str, List[str]] = {}
+    for row in plan["web"]["not_passed"]:
+        left.setdefault("web", []).append("%s: %s" % (_t(row.get("flow"), 80), _t(row.get("reason"), 200)))
+    for row in plan["refused"]:
+        left.setdefault("mobile", []).append("%s: %s" % (_t(row.get("flow"), 80), _t(row.get("reason"), 200)))
+    for row in plan["mcp"]["unsupported"]:
+        left.setdefault("mcp", []).append("%s: %s" % (_t(row.get("target"), 80), _t(row.get("reason"), 300)))
+    for row in plan["bats"]["not_passed"]:
+        left.setdefault("cli", []).append("%s: %s" % (_t(row.get("name"), 80), _t(row.get("reason"), 200)))
+    for row in plan["bats"]["dropped"]:
+        left.setdefault("cli", []).append("%s: %s" % (_t(row.get("name") or row.get("case"), 80), _t(row.get("reason"), 200)))
+    for row in plan["telegram"]["not_passed"]:
+        left.setdefault("telegram", []).append("%s: %s" % (_t(row.get("name"), 80), _t(row.get("reason"), 200)))
+    return left
+
+
+def _more(items: Sequence[str], limit: int = MAX_LISTED) -> List[str]:
+    return list(items[:limit]) + (["... and %d more" % (len(items) - limit)] if len(items) > limit else [])
+
+
+def mcp_warning(plan: Mapping[str, Any]) -> Optional[str]:
+    """The warning for a run whose MCP tests were not written because the project holds servers in several frameworks and `--mcp-framework` was not given; None otherwise."""
+    for row in plan["mcp"]["unsupported"]:
+        found = re.search(r"several frameworks \(([^)]*)\)", str(row.get("reason", "")))
+        if found is not None and "--mcp-framework" in str(row.get("reason", "")):
+            return "no MCP test was written: the project holds MCP servers in several frameworks (%s); pass --mcp-framework NAME (one of them) to plan and write to get the tests of that framework" % _t(found.group(1), 200)
+    return None
+
+
+def _running_text(root: Path, run_dir: Path, run_id: str, document: Mapping[str, Any], plan: Mapping[str, Any], base: str) -> str:
+    """The text of `deep-qa/RUNNING.md`: how to run what the branch carries, from what the run recorded. Names only, in English: no value of a secret is read here, and no file of `.deep-qa/env/` or the content of a seed is named."""
+    files = plan["files"]
+    config_dst = "%s/%s" % (base, CONFIG_NAME)
+    env = _sandbox_record(run_dir)
+    layers = {_layer_of(f, base) for f in files} - {None}
+    out: List[str] = ["# Running the deep-qa tests of this branch", "",
+                      "Written by stack-deep-qa (`codify.py`) from run `%s`. It lists names only: no value of a secret is written here, and none is needed to read it." % run_id, ""]
+
+    # the files, and the specs that assert nothing
+    spec_items = [f for f in files if f["dst"].startswith(base + "/specs/") and ".spec." in posixpath.basename(f["dst"])]
+    smoke = plan["web"]["smoke"]
+    out += ["## What is on this branch", ""]
+    out += ["- %s: %d" % (name, count) for name, count in (("Playwright specs under `%s/specs/`" % base, len(spec_items)), ("Hurl files under `%s/`" % HURL_DIR, sum(1 for f in files if f["dst"].startswith(HURL_DIR + "/"))),
+                                                              ("Maestro flows under `%s/`" % MAESTRO_DIR, sum(1 for f in files if f.get("surface") in flows.MOBILE_SURFACES)),
+                                                              ("MCP, bats and Telegram test files (each file's header says how to run it)", sum(1 for f in files if _layer_of(f, base) in ("mcp", "cli", "telegram")))) if count]
+    if smoke:
+        out += ["", "**Smoke checks.** %d of the %d copied specs hold no assertion (no `expect(`, `toHave`, `toBe` or `assert`): they pass whenever no step throws, and prove nothing about what the page shows:" % (len(smoke), len(spec_items)), ""]
+        out += ["- `%s`" % _t(name, 120) for name in _more(smoke)]
+    out += [""]
+
+    # containment
+    out += ["## Run these against a test stack only", "",
+            "The copied fixture sets `REQUIRE_POLICY = false`, so the specs run **without the browser policy and the network containment** the plugin's run had: nothing here limits which hosts a spec reaches or which request it sends. "
+            "Point them at a test stack you own, never at production. Hurl files send what they say to `base_url`.", ""]
+
+    # the order
+    classes = {}
+    for flow in document["flows"]:
+        if flow["surface"] == "web" and flow["status"] == "passed":
+            classes[web_spec(flow)] = flow["class"]
+    specs = [f["dst"][len(base) + 1:] for f in spec_items]
+    hurl = []
+    for item in files:
+        if not item["dst"].startswith(HURL_DIR + "/"):
+            continue
+        name = item["dst"].rsplit("/", 1)[-1]
+        record = _hurl_record(run_dir, item["src"], name)
+        text = _run_text(run_dir, item["src"]) or ""
+        hurl.append((item["dst"], name, record, _hurl_inputs(text)))
+    logins = read_logins(run_dir)
+    out += ["## Order of a run", "", "The files are stateful: start the app and seed it first, run the observe-class files, then the mutate-class ones.", ""]
+    out += ["1. Start the app. The run used the plugin's sandbox%s:" % ("" if env is not None else " (its `env.json` is not in this copy, so the command is not known)"), ""]
+    if env is not None:
+        compose = [c for c in env.get("compose_files", []) if isinstance(c, str) and not c.startswith(".deep-qa/") and _clean_rel(c)]
+        pins = env.get("pins") if isinstance(env.get("pins"), dict) else {}
+        pin_words = ["--pin %s:%s=%s" % (_t(s, 60), _t(t, 10), _t(h, 10)) for s, ports in sorted(pins.items()) if isinstance(ports, dict) for t, h in sorted(ports.items())]
+        up = "python3 \"${CLAUDE_SKILL_DIR}/scripts/sandbox.py\" up --run %s %s" % (run_id, " ".join(["--compose %s" % shlex.quote(c) for c in compose] + pin_words))
+        out += ["   ```sh", "   " + up.rstrip(), "   ```", ""]
+        out += ["   Any test stack that answers on the origins below works as well."]
+        seeds = [s for s in env.get("seeds", []) if isinstance(s, dict)]
+    else:
+        seeds = []
+    out += ["2. Seed it, in this order:", ""]
+    if seeds:
+        out += ["   ```sh"]
+        for seed in seeds:
+            if isinstance(seed.get("file"), str) and not seed["file"].startswith(".deep-qa/"):
+                out += ["   python3 \"${CLAUDE_SKILL_DIR}/scripts/sandbox.py\" seed --run %s --service %s --file %s" % (run_id, _t(seed.get("service"), 60), shlex.quote(_t(seed["file"], 200)))]
+            elif isinstance(seed.get("argv"), list):
+                out += ["   python3 \"${CLAUDE_SKILL_DIR}/scripts/sandbox.py\" seed --run %s --service %s -- %s" % (run_id, _t(seed.get("service"), 60), " ".join(shlex.quote(_t(a, 100)) for a in seed["argv"][:20]))]
+            else:
+                out += ["   # a seed file the run kept private is not named here"]
+        out += ["   ```"]
+    else:
+        out += ["   The run recorded no seed."]
+    out += [""]
+    observe_specs = [s for s in specs if classes.get(s) == "observe"]
+    mutate_specs = [s for s in specs if classes.get(s) != "observe"]
+    observe_hurl = [h for h in hurl if h[2] is not None and h[2].get("cls") == "observe"]
+    mutate_hurl = [h for h in hurl if h not in observe_hurl]
+    for number, label, selected_specs, selected_hurl in ((3, "observe", observe_specs, observe_hurl), (4, "mutate", mutate_specs, mutate_hurl)):
+        out += ["%d. Run the %s-class files%s:" % (number, label, " (they change the app's data: reset and seed again before you run the observe-class files a second time)" if label == "mutate" else ""), ""]
+        if not selected_specs and not selected_hurl:
+            out += ["   None.", ""]
+            continue
+        out += ["   ```sh"]
+        if selected_specs:
+            out += ["   npx playwright test -c %s %s" % (config_dst, " ".join(shlex.quote(s) for s in selected_specs[:MAX_LISTED]))]
+        for dst, name, record, inputs in selected_hurl[:MAX_LISTED]:
+            role = record.get("role") if record is not None else None
+            facts = ["origin in the run: %s" % _origin_of(record, env), "guard class: %s" % (_t(record.get("cls"), 40) if record is not None else "not recorded")]
+            if role:
+                facts.append("role: %s" % _t(role, 63))
+            out += ["   # %s: %s" % (_t(name, 100), "; ".join(facts))]
+            if role and isinstance(role, str) and isinstance(logins.get(role), dict):
+                line = _login_line(logins[role], role)
+                out += ["   # its token comes from a login step the run made first: %s" % (line if line is not None else "see api/logins.json of the run")]
+            names = ["base_url"] + (["token"] if role else []) + [n for n in inputs if n not in ("base_url", "token")]
+            out += ["   hurl --test %s %s" % (" ".join("--variable %s=\"${%s}\"" % (n, _env_name(n)) for n in names), dst)]
+        if len(selected_hurl) > MAX_LISTED:
+            out += ["   # ... and %d more Hurl files of this class" % (len(selected_hurl) - MAX_LISTED)]
+        out += ["   ```", ""]
+    out += ["To run every Playwright spec at once: `npx playwright test -c %s`" % config_dst, ""] if specs else []
+
+    # variables
+    variables: Dict[str, str] = {}
+    origins: Set[str] = set()
+    for item in [f for f in files if f["dst"].startswith(base + "/specs/")]:
+        text = _run_text(run_dir, item["src"]) or ""
+        for pattern in _ENV_READ_RES:
+            for name in pattern.findall(text):
+                variables.setdefault(name, "read by the specs and helpers")
+        origins.update(_ORIGIN_RE.findall(text))
+    if specs:
+        variables.setdefault("DEEP_QA_BASE_URL", "read by `%s`: the base URL of `page.goto('/...')`" % CONFIG_NAME)
+    for _dst, _name, _record, inputs in hurl:
+        for name in inputs + ["base_url"]:
+            variables.setdefault(_env_name(name), "the Hurl variable `%s`, passed with `--variable`" % name)
+    out += ["## Environment variables", ""]
+    out += ["- `%s`: %s" % (name, why) for name, why in _more(sorted(variables.items()), 200)] if variables else ["None."]
+    out += ["", "Set them in your own environment or CI secrets. The values are not here."]
+    role_vars = [v for v in variables if v.startswith("QA_")]
+    if role_vars:
+        out += ["The `QA_*` names are the role variables the specs read: give each the value of that role in your own test stack."]
+    out += [""]
+
+    # origins
+    out += ["## Origins written into the specs", ""]
+    if origins:
+        by_host: Dict[int, Tuple[str, object]] = {}
+        if env is not None:
+            for service, ports in env["services"].items():
+                for target, host in (ports.items() if isinstance(ports, dict) else []):
+                    if isinstance(host, int) and not isinstance(host, bool):
+                        by_host[host] = (service, target)
+        pinned = {(s, str(t)) for s, ports in (env.get("pins") or {}).items() if isinstance(ports, dict) for t in ports} if env is not None and isinstance(env.get("pins"), dict) else set()
+        for origin in _more(sorted(origins), MAX_ORIGINS):
+            found = re.fullmatch(r"https?://(127\.0\.0\.1|localhost):([0-9]+)", origin)
+            owner = by_host.get(int(found.group(2))) if found is not None else None
+            out += ["- `%s`%s" % (_t(origin, 120), (": the sandbox's service `%s`, container port %s%s" % (_t(owner[0], 60), _t(owner[1], 10), ", pinned" if (owner[0], str(owner[1])) in pinned else "")) if owner else "")]
+        out += ["", "These origins point at the plugin's sandbox and must be changed (or the same pins used) to run elsewhere: edit them in the specs, or start your test stack on the same loopback ports."]
+    else:
+        out += ["None: the specs name no http(s) origin."]
+    out += [""]
+
+    # dev dependencies
+    out += ["## Dev dependencies", ""]
+    deps = plan["dev_dependencies"]
+    if deps:
+        out += ["- `%s`: %s" % (_t(name, 80), _t(version, 120)) for name, version in sorted(deps.items())]
+        floor = _node_floor() if specs else None
+        out += ["", "Add them to the project's own lockfile with its package manager at these versions: the plugin never edits `package.json`, and a version that differs from your lockfile is yours to reconcile."
+                + (" The Playwright packages need Node %s." % floor if floor else "")]
+    else:
+        out += ["None: the copied files need no package."]
+    out += [""]
+
+    # what was not generated
+    left = _left_out(plan)
+    produced = {("mobile" if layer in flows.MOBILE_SURFACES else layer) for layer in layers}
+    wanted = {("mobile" if f["surface"] in flows.MOBILE_SURFACES else f["surface"]) for f in document["flows"] if f["surface"] != "security"} | set(left)
+    out += ["## What was not generated, and why", ""]
+    lines: List[str] = []
+    warning = mcp_warning(plan)
+    if warning is not None:
+        lines.append("`mcp`: %s." % _t(warning, 400))
+    for layer in sorted(wanted):
+        reasons = [r for r in left.get(layer, []) if not (layer == "mcp" and warning is not None and "--mcp-framework" in r)]       # the choice of framework is the warning above
+        if layer in produced and reasons:
+            lines.append("`%s`: some files were left out: %s" % (layer, "; ".join(_more(reasons, 10))))
+        elif layer not in produced and not (layer == "mcp" and warning is not None and not reasons):
+            lines.append("`%s`: nothing was generated: %s" % (layer, "; ".join(_more(reasons, 10)) if reasons else "the run recorded no passing case"))
+    out += ["- " + line for line in lines] if lines else ["Nothing: every layer the run touched has files on this branch."]
+    out += [""]
+    return "\n".join(out)
 
 
 # ---------------------------------------------------------------- bats regression files from CLI runs and terminal sessions
@@ -1150,12 +1541,21 @@ def _plan(root: Path, run_id: str, folder: Optional[str], mcp_framework: Optiona
     pins.update(mcp_pins)
     pins.update(bats_pins_found)
     pins.update(telegram_deps)
+    warnings: List[str] = []
+    if specs:
+        config_dst = "%s/%s" % (base, CONFIG_NAME)
+        _companion(run_dir, held, CONFIG_NAME, _playwright_config(config_dst, run_id), config_dst, add)
     branch = BRANCH_PREFIX + run_id
     result = {"branch": branch, "worktree": str(root / STATE_FOLDER / run_id), "files": files,
               "dev_dependencies": pins, "skipped": skipped, "refused": refused, "web": {"not_passed": web_left, "smoke": _smoke_specs(run_dir, specs)}, "hurl": {"notes": hurl_notes}, "mcp": {"unsupported": unsupported, "notes": mcp_notes},
-              "bats": bats, "telegram": telegram}
+              "bats": bats, "telegram": telegram, "warnings": warnings}
     if pulled:
         result["pulled"] = _shown(root, run_dir)
+    if files:
+        _companion(run_dir, held, "RUNNING.md", _running_text(root, run_dir, run_id, document, result, base), RUNNING_DST, add)
+    warning = mcp_warning(result)
+    if warning is not None:
+        warnings.append(warning)
     return result, held or {}, run_dir, pulled
 
 
@@ -1440,6 +1840,16 @@ def _check_repository(root: Path, branch: str, worktree: Path) -> None:
         raise Exit(4, "%s exists; remove it first" % STATE_FOLDER + "/" + worktree.name)
 
 
+def _keep_existing_companions(root: Path, files: List[Dict[str, str]], warnings: List[str]) -> None:
+    """A generated file of the branch (the Playwright config, RUNNING.md) that the project already holds from an earlier codify is kept as it is: it leaves `files` and a warning says so. Every other file that is
+    already there is still a refusal (`_check_destinations`)."""
+    names, _folders = _tracked(root)
+    for item in [f for f in files if _is_companion(f) and f["dst"] in names]:
+        files.remove(item)
+        warnings.append("%s is already in the project: it is kept as it is and not written again" % mask_text(item["dst"]))
+        sys.stderr.write("codify: warning: %s\n" % warnings[-1])
+
+
 def _check_destinations(root: Path, files: Sequence[Dict[str, str]]) -> None:
     names, folders = _tracked(root)
     for item in files:
@@ -1594,6 +2004,7 @@ def cmd_write(args: argparse.Namespace) -> int:
     _check_repository(root, branch, worktree)
     if pulled and _there(_record_path(root, args.run)):
         raise Exit(4, "%s/%s.json exists; remove it or use another run" % (STATE_FOLDER, args.run))
+    _keep_existing_companions(root, files, result["warnings"])
     _check_destinations(root, files)
     content = _read_sources(run_dir, files, root if pulled else None, held)         # a project's own run folder tells the project by its place; a pulled copy has none
 
