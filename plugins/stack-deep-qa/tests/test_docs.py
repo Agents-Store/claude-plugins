@@ -3060,7 +3060,7 @@ class RrCodifyLane(unittest.TestCase):                                          
     def test_the_reference_says_what_the_code_file_check_reads_and_the_known_limit_of_the_data_rule(self):
         text = flat(self.CODIFY)
         for needle in ("the annotated assignment `token: str = \"x\"`", "a literal on the next line after `const token =`", "the `Bearer` concatenation", "a literal in an issued format, whatever it is called and even when it has no name",
-                       "The reason names the kind (for example \"a GitHub token shape\") and never the value", "**The known limit of the data rule:**",
+                       "The reason names the kind (for example \"an issued-format literal (kind: GitHub token)\") and never the value", "**The known limit of the data rule:**",
                        "a lowercase-hex or single-case key under a secret-named key", "is written unless the run knows the value"):
             self.assertIn(needle, text, needle)
 

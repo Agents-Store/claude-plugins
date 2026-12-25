@@ -1952,11 +1952,11 @@ def _issued_format(text: str) -> bool:
 
 def _format_hit(text: str) -> Optional[Tuple[int, str]]:
     """`(line, kind)` of the first line of a code file that holds a credential in an issued format (`_issued_label`), whatever stands in front of it (a name of any kind, none at all, a comment) and whatever the quotes around it are;
-    None when there is none. `kind` reads as a phrase (`"a GitHub token shape"`) and never holds the value. This is the table of `secrets_scrub.PRODUCTION_SHAPES` applied to a code file the way `_data_hit` applies it to a data file."""
+    None when there is none. `kind` reads as a phrase (`"an issued-format literal (kind: GitHub token)"`: no article is computed from the first letter of the label) and never holds the value. This is the table of `secrets_scrub.PRODUCTION_SHAPES` applied to a code file the way `_data_hit` applies it to a data file."""
     for number, line in enumerate(text.splitlines(), 1):
         label = _issued_label(line)
         if label is not None:
-            return number, "%s %s shape" % ("an" if label[:1] in "AEIOU" else "a", label)
+            return number, "an issued-format literal (kind: %s)" % label
     return None
 
 

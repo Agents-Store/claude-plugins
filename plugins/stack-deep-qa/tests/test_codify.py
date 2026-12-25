@@ -3199,7 +3199,7 @@ class RefusedFiles(unittest.TestCase):
     # ---- rr-codify C1: the issued-format table decides for any string literal of a code file
 
     def test_an_issued_format_literal_in_a_code_file_is_refused_whatever_it_is_called_or_when_it_has_no_name(self):
-        shapes = {"a Telegram bot token": DEMO_BOT, "a GitHub token": DEMO_GITHUB, "an AWS access key id": DEMO_AWS, "a live Stripe key": DEMO_PREFIXED[0], "a JWT": DEMO_JWT, "a Slack token": DEMO_PREFIXED[2]}
+        shapes = {"Telegram bot token": DEMO_BOT, "GitHub token": DEMO_GITHUB, "AWS access key id": DEMO_AWS, "live Stripe key": DEMO_PREFIXED[0], "JWT": DEMO_JWT, "Slack token": DEMO_PREFIXED[2]}
         texts = ("const token = '%s';\n", "const o = { botToken: '%s' };\n", "const g = '%s';\n", "const what = \"%s\";\n", "const t = `%s`;\n",
                  "await expect(page.locator('#out')).toHaveText('%s');\n", "const all = ['a', '%s'];\n", "await page.goto('/x?v=%s');\n", "x = '%s'\n", "def test_a():\n    assert get('%s') == 1\n")
         for kind, value in shapes.items():
@@ -3208,9 +3208,26 @@ class RefusedFiles(unittest.TestCase):
                     why = self.refusal(name, text % value)
                     self.assertIsNotNone(why, (name, text, kind))
                     self.assertIn("looks like a secret", why)
-                    self.assertIn("%s shape" % kind, why, (name, text))                                   # the kind, never the value
+                    self.assertIn("(kind: %s)" % kind, why, (name, text))                                   # the kind, never the value
                     self.assertNotIn(value, why)
                     self.assertNotIn(value[8:], why)
+
+    def test_the_kind_of_a_refused_literal_reads_as_a_phrase_for_every_kind_of_the_issued_format_table(self):
+        tail = "aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5zA7b"                                             # 40 characters, more than two distinct ones at the end
+        demos = {"Anthropic key": "sk-" + "ant-api03-" + tail, "OpenAI project key": "sk-" + "proj-" + tail, "OpenAI-style key": "sk-" + tail,
+                 "live Stripe key": "sk_" + "live_" + tail[:24], "GitHub token": "gh" + "p_" + tail, "GitHub fine-grained token": "github_" + "pat_" + tail + tail[:10],
+                 "GitLab token": "glp" + "at-" + tail[:20], "Slack token": "xox" + "b-" + tail[:20], "AWS access key id": DEMO_AWS, "Google API key": "AI" + "za" + tail[:35],
+                 "Docker Hub token": "dckr_" + "pat_" + tail[:24], "Infisical service token": "st." + tail[:24] + "." + tail[:24], "HuggingFace token": "hf" + "_" + tail,
+                 "Telegram bot token": DEMO_BOT, "npm token": "npm" + "_" + tail, "JWT": DEMO_JWT, "private key": "-----BEGIN " + "PRIVATE KEY-----"}
+        self.assertEqual(sorted(demos), sorted({label for _, label in codify.secrets_scrub.PRODUCTION_SHAPES}))     # a new kind of the table needs a demo here
+        for kind, value in demos.items():
+            hit = codify._format_hit("const v = '%s';\n" % value)
+            self.assertIsNotNone(hit, kind)
+            self.assertEqual(hit[0], 1)
+            self.assertEqual(hit[1], "an issued-format literal (kind: %s)" % kind, kind)                  # no article is computed from the first letter ("a npm token")
+            self.assertNotIn(value[8:], hit[1])
+            why = self.refusal("a.spec.ts", "const v = '%s';\n" % value)
+            self.assertIn("holds a private key" if kind == "private key" else "(line 1: an issued-format literal (kind: %s))" % kind, why or "", kind)   # a private-key block has its own earlier reason
 
     def test_the_three_probes_of_the_re_review_are_refused(self):
         for text in ("const token = '%s';\n" % DEMO_BOT, "const x = { botToken: '%s' };\n" % DEMO_BOT, "const g = '%s';\n" % DEMO_GITHUB):
@@ -3230,7 +3247,7 @@ class RefusedFiles(unittest.TestCase):
         self.put("web/project/specs/profile.spec.ts", "import { test } from '../deep-qa-fixture';\nconst t = { botToken: '%s' };\n" % DEMO_BOT)
         plan = codify.plan(self.root, RUN)
         self.assertEqual([r["file"] for r in plan["refused"]], [self.BASE + "/specs/profile.spec.ts"])
-        self.assertIn("a Telegram bot token shape", plan["refused"][0]["reason"])
+        self.assertIn("an issued-format literal (kind: Telegram bot token)", plan["refused"][0]["reason"])
         self.assertNotIn(DEMO_BOT, json.dumps(plan))
         self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
         self.assertNotIn(self.BASE + "/specs/profile.spec.ts", self.committed())
