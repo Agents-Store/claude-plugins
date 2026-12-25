@@ -1734,7 +1734,9 @@ class SessionFolderIsNeverWalked(unittest.TestCase):
         ('security-qa/scripts/static_scan.py', 'return base.is_dir() and any(p.is_file() for p in base.rglob("*"))'): (1, "the project's source tree, the plugin's rule folder and `static/raw`"),
         ('web-qa/scripts/origins.py', 'found = sorted(p for p in directory.glob(CHROMIUM_GLOB) if p.is_file())'): (1, 'the browser install folder'),
         ('web-qa/scripts/pw_project.py', 'for path in sorted((project / "specs").rglob("*")):'): (1, "the web project's `specs`"),
+        ('web-qa/scripts/pw_project.py', 'names = os.listdir(str(folder))'): (1, "the web project's `results` and `test-results` (only the names of one flow's attempts are read)"),
         ('web-qa/scripts/pw_results.py', 'for here, dirs, files in os.walk(str(folder), followlinks=False):'): (1, 'the folder of one flow'),
+        ('web-qa/scripts/pw_results.py', 'names = os.listdir(str(results))'): (1, "the web project's `results` (only the names of one flow's attempt logs are read)"),
     }
     SCRUBBED = {"api-qa/scripts/api_cmd.py", "deep-qa/scripts/scanrun.py", "mobile-qa/scripts/mobsec_cmd.py", "mobile-qa/scripts/traffic_cmd.py", "web-qa/scripts/pw_project.py"}
     TRAFFIC_READERS = {"mobile-qa/scripts/traffic_cmd.py", "mobile-qa/scripts/devstate.py", "deep-qa/scripts/report.py", "qa-guard/scripts/tools.py"}
