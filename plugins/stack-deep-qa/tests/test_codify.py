@@ -2736,7 +2736,7 @@ CODE_SHAPES_THAT_ARE_WRITTEN = (
     ("a.spec.ts", PILOT_SHAPES),
     ("a.spec.ts", "const h = { Authorization: `Bearer ${token}` };\nconst g = { Authorization: 'Bearer ' + token };\nawait page.fill('#password', creds.password);\n"),
     ("a.spec.ts", "const h = { Authorization: 'Bearer example-not-a-token' };\nconst c = { cookie: 'sid=bad' };\nconst key = `item-${index}-of-the-list`;\n"),
-    ("a.spec.ts", "const w = { password: '12345', token: 'wrong-token-on-purpose' };\nconst id = { session: '123e4567-e89b-12d3-a456-426614174000' };\n"),
+    ("a.spec.ts", "const w = { password: '12345', token: 'wrong-token-on-purpose' };\nconst id = { session: '%s' };\n" % "-".join(("123e4567", "e89b", "12d3", "a456", "426614174000"))),
     ("a.spec.ts", "const key = 'checkout_flow_with_discount_code_2';\nconst t = { token: 'secret-token-for-test-1234', url: 'postgres://user:pass@localhost/db' };\n"),
     ("a.js", "const out = await login({ password: getPassword(), apiKey: process.env.API_KEY });\n"),
     ("test_a.py", "token = os.environ['QA_TOKEN']\nheaders = {'Authorization': f'Bearer {token}'}\nr = client.post('/login', json={'password': 'nope'})\n"),
