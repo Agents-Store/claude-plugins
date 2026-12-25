@@ -3,7 +3,8 @@
 `candidates TOOL FOLDER` reads what `zap_cmd.py` left in `runs/<run>/dast/zap/<n>/` (the `traditional-json-plus` report
 `report.json`; when it cannot be read, the SARIF report `report.sarif.json`), what `nuclei_cmd.py` left in
 `runs/<run>/dast/nuclei/<n>/` (`nuclei.jsonl`, one result per line) or what `dast_cmd.py` left of a dalfox run in
-`runs/<run>/dast/dalfox/<n>/` (`dalfox.json`) and returns `{candidates, skipped, files, over_limit}`. The tool of a result is the argument, never what a file says about itself. A candidate has the finding fields
+`runs/<run>/dast/dalfox/<n>/` (`dalfox.json`) and returns `{candidates, skipped, files, over_limit}`; the command prints that summary and `by_rule` (`{oracle: count}` of the candidates written, the 10 largest only) with `by_rule_more` (the number of other
+oracles), because one cause often shows as many candidates. The tool of a result is the argument, never what a file says about itself. A candidate has the finding fields
 of `findings.CANDIDATE_FIELDS` plus `id` (`DAST-` and 8 hex digits of the sha16 of `tool|oracle|method|route|param`), `tool`,
 `oracle_level` 1, `reproductions` `{"passed": 1, "attempts": 1}` and an `invocation` of names only (the run's target, mode and
 role, never a credential). The oracle is `zap-<plugin id>`, the severity comes from ZAP's `riskcode` (3 high, 2 medium, 1 low,
@@ -73,6 +74,7 @@ TITLE_CHARS = 160
 EXCERPT_CHARS = 2000
 HEADER_NAMES = 60
 ID_RE = re.compile(r"DAST-[0-9a-f]{8}", re.ASCII)
+BY_RULE_SHOWN = 10                                           # the summary names the rules with the most candidates, and counts the other rules
 ZAP_JSON, ZAP_SARIF = "report.json", "report.sarif.json"
 NUCLEI_JSONL = "nuclei.jsonl"
 SCAN_STATUS = "scan-status.json"
@@ -870,6 +872,12 @@ def cmd_candidates(args: argparse.Namespace) -> int:
     summary = {"out": str(out), "candidates": len(result["candidates"]), "skipped": result["skipped"],
                "files": result["files"], "over_limit": result["over_limit"]}
     summary.update({key: settled[key] for key in ("already_listed", "kept_from_earlier", "replaced")})
+    by_rule: Dict[str, int] = {}
+    for candidate in result["candidates"]:
+        by_rule[candidate["oracle"]] = by_rule.get(candidate["oracle"], 0) + 1      # one cause often shows as many candidates (a missing header on every route)
+    biggest = sorted(by_rule.items(), key=lambda item: (-item[1], item[0]))
+    summary["by_rule"] = dict(biggest[:BY_RULE_SHOWN])
+    summary["by_rule_more"] = max(0, len(biggest) - BY_RULE_SHOWN)
     for note in importkit.settle_notes(settled, out):
         sys.stderr.write(note + "\n")
     if state is not None:

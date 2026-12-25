@@ -550,6 +550,32 @@ class CommandLine(Project):
         self.assertEqual(findings.find_candidate(self.run_dir, cid)["id"], cid)
         self.assertNotIn(TOKEN, out.read_text())
 
+    def zap_alerts(self, *alerts):
+        """A demo ZAP report: each of `alerts` is `(plugin id, [route paths])`."""
+        rows = [{"pluginid": plugin, "alertRef": plugin + "-1", "alert": "Demo alert %s" % plugin, "name": "Demo alert %s" % plugin, "riskcode": "1", "confidence": "2",
+                 "instances": [{"id": str(n), "uri": "http://shop.example.test" + path, "method": "GET", "param": "", "evidence": "", "otherinfo": ""} for n, path in enumerate(paths)]}
+                for plugin, paths in alerts]
+        return json.dumps({"@programName": "ZAP", "site": [{"@name": "http://shop.example.test", "alerts": rows}]})
+
+    def test_the_summary_counts_candidates_by_rule(self):
+        self.put(text=self.zap_alerts(("10038", ["/a", "/b", "/c"]), ("10096", ["/d"])))
+        done = self.cli("candidates", "--run", RUN, "--tool", "zap", "--dir", str(self.folder))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        summary = json.loads(done.stdout)
+        self.assertEqual(summary["candidates"], 4)
+        self.assertEqual(summary["by_rule"], {"zap-10038": 3, "zap-10096": 1})
+        self.assertEqual(summary["by_rule_more"], 0)
+        self.assertEqual(list(summary["by_rule"]), ["zap-10038", "zap-10096"])                  # the largest first
+
+    def test_the_summary_keeps_the_ten_largest_rules_and_counts_the_rest(self):
+        alerts = [("1%04d" % n, ["/p%d" % i for i in range(n + 1)]) for n in range(12)]       # rule n has n + 1 candidates
+        self.put(text=self.zap_alerts(*alerts))
+        summary = json.loads(self.cli("candidates", "--run", RUN, "--tool", "zap", "--dir", str(self.folder)).stdout)
+        self.assertEqual(len(summary["by_rule"]), 10)
+        self.assertEqual(summary["by_rule"]["zap-10011"], 12)
+        self.assertNotIn("zap-10000", summary["by_rule"])
+        self.assertEqual(summary["by_rule_more"], 2)
+
     def test_the_summary_repeats_a_cut_scan_and_says_nothing_of_a_folder_without_a_status(self):          # plan 6, T4 (63)
         self.put()
         done = self.cli("candidates", "--run", RUN, "--tool", "zap", "--dir", str(self.folder))
