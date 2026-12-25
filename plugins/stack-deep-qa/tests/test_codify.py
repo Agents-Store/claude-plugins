@@ -653,7 +653,7 @@ class Codify(unittest.TestCase):
     # ---- C6: a run pulled back from a leased machine
 
     def pull(self, suffix="", keep_local=False, lease=LEASE):
-        """The run as `remote.py pull` leaves it, below `.deep-qa/remote/<lease>/runs/`; the project's own copy is removed unless `keep_local`."""
+        """The run as `remote.py pull` leaves it, below `.deep-qa/remote/` as the lease's pulled runs; the project's own copy is removed unless `keep_local`."""
         target = self.root / ".deep-qa/remote" / lease / "runs" / (RUN + suffix)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(str(self.run_dir), str(target))

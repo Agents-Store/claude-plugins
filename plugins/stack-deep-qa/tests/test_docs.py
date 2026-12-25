@@ -2085,7 +2085,7 @@ class CodifyLaneDocs(unittest.TestCase):                                        
 
     def test_the_reference_says_how_a_remote_run_is_codified_and_how_the_mcp_framework_is_named(self):
         text = flat(self.CODIFY)
-        for needle in ("A run pulled back from a leased machine", "`.deep-qa/remote/<lease>/runs/<run>`", "codify runs on the controller, after the final pull and before the lease is deleted, with `--dir`",
+        for needle in ("A run pulled back from a leased machine", "that the pull names, below `.deep-qa/remote/`", "codify runs on the controller, after the final pull and before the lease is deleted, with `--dir`",
                        "`--dir DIR` is checked as `pilot.py --dir` is", "a copy marked `incomplete.json` (its ledger did not verify) is refused with exit 2",
                        "A pulled copy is never written", "`write` leaves every file of DIR as it was pulled", "A pulled ledger gets no entry",
                        "`write --dir` appends no `test.generated`", "writes the record `.deep-qa/codify/<run>.json`",

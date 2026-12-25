@@ -75,7 +75,7 @@ never touched, and `package.json` is never edited.
 
 ## A run pulled back from a leased machine
 
-A run made on a leased machine comes back with `remote.py pull` into `.deep-qa/remote/<lease>/runs/<run>` (or `<run>.<n>` for a numbered copy). The leased copy of the project has no git, so codify runs on the
+A run made on a leased machine comes back with `remote.py pull` into the folder `<run>` (or `<run>.<n>` for a numbered copy) that the pull names, below `.deep-qa/remote/`. The leased copy of the project has no git, so codify runs on the
 controller, after the final pull and before the lease is deleted, with `--dir`:
 
 ```bash
