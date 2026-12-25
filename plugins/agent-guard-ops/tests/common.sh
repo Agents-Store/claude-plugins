@@ -42,6 +42,9 @@ tok() {
   s="${s//@PROD@//da""ta/example-prod}"
   s="${s//@DEV@//da""ta/example-dev}"
   s="${s//@EXTRA@//da""ta/example-extra}"
+  s="${s//@BINSH@//bin/s""h}"
+  s="${s//@DEVTCP@//dev/t""cp}"
+  s="${s//@NCAT@/nc""at}"
   printf '%s' "$s"
 }
 
@@ -118,7 +121,7 @@ report() {
   fi
 }
 
-# A `docker` shim: containers `old-prod` (2 days), `mid-test` (10 hours), `fresh-test` (1 minute); compose project
+# A `docker` shim: containers `old-prod` (2 days), `mid-test` (10 hours), `fresh-test` and `fresh-app` (1 minute); compose project
 # `shop-prod` (2 days) and `test123` (1 minute).
 make_docker_shim() {
   local old mid new
@@ -134,7 +137,7 @@ case "\$1" in
       case "\$r" in
         old-prod|shop-prod-web-1) echo "/\$r|$old|true" ;;
         mid-test) echo "/\$r|$mid|true" ;;
-        fresh-test|test123-db-1) echo "/\$r|$new|true" ;;
+        fresh-test|test123-db-1|fresh-app) echo "/\$r|$new|true" ;;
       esac
     done ;;
   ps)

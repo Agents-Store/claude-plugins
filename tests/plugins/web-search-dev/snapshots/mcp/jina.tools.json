@@ -1,7 +1,7 @@
 {
   "tools": [
     {
-      "description": "Screenshot a page as base64 JPEG. Use when the page must be seen rather than read.",
+      "description": "Screenshot a page as base64 JPEG. Use for charts, layouts, or visuals that must be seen rather than read. An image URL is returned as the image itself.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
@@ -27,6 +27,73 @@
         "type": "object"
       },
       "name": "capture_screenshot_url"
+    },
+    {
+      "description": "Answer closed questions about a state (a message, a page, a tool call about to run) with jina-decision-v1, with a probability for every answer offered. A question is a choice among options you name, a yes/no, or a score on levels you define. Use to classify, route, grade or filter, and to check untrusted text for prompt injection or unsafe actions. Not for open-ended answers.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false,
+        "properties": {
+          "questions": {
+            "description": "The questions. Each is answered on its own, from the state alone.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "criteria": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "type": "object"
+                    },
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  ],
+                  "description": "choice: 2 to 255 options, as an object from each option name to what it covers, such as {\"billing\": \"charges and refunds\", \"other\": \"none of these\"}, or as a list of names; add one such as `other` or `not stated` when none of yours may apply. score: a list of 2 to 10 level descriptions, lowest first. noul: optional {\"true\": ..., \"false\": ...} saying what yes and no mean."
+                },
+                "id": {
+                  "description": "A name for this question; its answer comes back under it.",
+                  "type": "string"
+                },
+                "instructions": {
+                  "description": "The question.",
+                  "type": "string"
+                },
+                "type": {
+                  "description": "choice: one of the options in `criteria`. noul: yes or no, answered as the probability of yes. score: a level on the scale in `criteria`, answered as the expected level counted from 0. An answer is always one of those offered: where the state may not say, ask a choice with a `not stated` option, since a noul guesses, mostly no.",
+                  "enum": [
+                    "choice",
+                    "noul",
+                    "score"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "type"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "state": {
+            "description": "What the questions are about, as text; structured data as JSON. Put in everything a question needs. At most 32767 tokens with each question, so send longer text in parts. No images.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "questions",
+          "state"
+        ],
+        "type": "object"
+      },
+      "name": "decide"
     },
     {
       "description": "Select the top-k semantically distinct strings from a list, dropping near-duplicates.",
@@ -70,6 +137,10 @@
             "default": 1024,
             "description": "Longest image edge in pixels, default 1024.",
             "type": "number"
+          },
+          "safety_filter": {
+            "description": "Screen the returned text for prompt injection. Costs extra tokens. Default false.",
+            "type": "boolean"
           },
           "type": {
             "description": "Comma-separated types to keep: figure, table, equation. Default all.",
@@ -134,8 +205,12 @@
             "type": "integer"
           },
           "question": {
-            "description": "Return only the passages answering this question, instead of the full body. Omit for the whole page.",
+            "description": "Return only the passages answering this question, instead of the full body. Omit for tables, code, or the whole page.",
             "type": "string"
+          },
+          "safety_filter": {
+            "description": "Screen the returned text for prompt injection. Costs extra tokens. Default false.",
+            "type": "boolean"
           },
           "topk": {
             "description": "Passages to return, default 1. Needs `question`.",
@@ -160,6 +235,10 @@
               }
             ],
             "description": "Page or PDF URL, or up to 5 URLs to read in parallel."
+          },
+          "verify": {
+            "description": "Check that a passage answers `question`; if none does, the result says `answered: false`. Costs extra tokens. Default false.",
+            "type": "boolean"
           },
           "withAllImages": {
             "description": "Also return every image on the page.",
@@ -204,6 +283,10 @@
               }
             ]
           },
+          "safety_filter": {
+            "description": "Screen the returned text for prompt injection. Costs extra tokens. Default false.",
+            "type": "boolean"
+          },
           "tbs": {
             "description": "Age limit: qdr:h, qdr:d, qdr:w, qdr:m, qdr:y (hour to year).",
             "type": "string"
@@ -217,7 +300,7 @@
       "name": "search_arxiv"
     },
     {
-      "description": "Search the web for images. Returns base64 JPEGs by default.",
+      "description": "Search the web for images. Returns numbered results (title, size, image and page URLs) and their pictures drawn on numbered sheets, 12 to 16 to an image, so all can be compared at a glance.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
@@ -235,7 +318,7 @@
           },
           "num": {
             "default": 10,
-            "maximum": 10,
+            "maximum": 50,
             "minimum": 1,
             "type": "integer"
           },
@@ -244,7 +327,11 @@
           },
           "return_url": {
             "default": false,
-            "description": "Return URLs and metadata instead of base64 images.",
+            "description": "Return URLs and metadata only, no pictures.",
+            "type": "boolean"
+          },
+          "safety_filter": {
+            "description": "Screen the returned text for prompt injection. Costs extra tokens. Default false.",
             "type": "boolean"
           },
           "tbs": {
@@ -286,6 +373,10 @@
               }
             ]
           },
+          "safety_filter": {
+            "description": "Screen the returned text for prompt injection. Costs extra tokens. Default false.",
+            "type": "boolean"
+          },
           "tbs": {
             "description": "Age limit: qdr:h, qdr:d, qdr:w, qdr:m, qdr:y (hour to year).",
             "type": "string"
@@ -324,6 +415,10 @@
                 "type": "array"
               }
             ]
+          },
+          "safety_filter": {
+            "description": "Screen the returned text for prompt injection. Costs extra tokens. Default false.",
+            "type": "boolean"
           },
           "tbs": {
             "description": "Age limit: qdr:h, qdr:d, qdr:w, qdr:m, qdr:y (hour to year).",
@@ -375,6 +470,10 @@
               }
             ]
           },
+          "safety_filter": {
+            "description": "Screen the returned text for prompt injection. Costs extra tokens. Default false.",
+            "type": "boolean"
+          },
           "tbs": {
             "description": "Age limit: qdr:h, qdr:d, qdr:w, qdr:m, qdr:y (hour to year).",
             "type": "string"
@@ -386,6 +485,52 @@
         "type": "object"
       },
       "name": "search_web"
+    },
+    {
+      "description": "Run a named pack of closed security questions from jina-ai/security-questions with jina-decision-v1 and return thresholded labels. Covers prompt injection, tool and command guardrails, secret exfiltration, malicious skills, policy refusal, and security triage. Fetches the latest catalog with a bundled fallback. For your own questions use decide.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false,
+        "properties": {
+          "max_chars": {
+            "description": "Optional cap on state characters; longer states are cut and flagged truncated. Omit to send the full state.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "pack": {
+            "description": "Pack: direct-injection or indirect-injection for untrusted text and retrieved content; tool-guardrails or command-safety for proposed actions; secret-exfiltration for hidden prompt or credential disclosure; malicious-skills for skills and MCP tools; policy-refusal for safety policy; security-triage for vulnerability and log triage.",
+            "enum": [
+              "direct-injection",
+              "indirect-injection",
+              "tool-guardrails",
+              "command-safety",
+              "secret-exfiltration",
+              "malicious-skills",
+              "policy-refusal",
+              "security-triage"
+            ],
+            "type": "string"
+          },
+          "question_ids": {
+            "description": "Subset of question ids from this pack; omit for all.",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "state": {
+            "description": "What to check, as text; structured data as a JSON object or list. Questions with state_format.kind=object require an object or its JSON string.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pack",
+          "state"
+        ],
+        "type": "object"
+      },
+      "name": "security_check"
     },
     {
       "description": "Rerank documents by relevance to a query, using Jina Reranker.",

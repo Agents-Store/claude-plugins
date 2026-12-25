@@ -85,7 +85,7 @@
       "name": "plane-ops",
       "source": "./plugins/plane-ops",
       "description": "Plane Agile Ops knowledge plugin. Sprint planning, task decomposition, estimation, backlog management, velocity tracking, retrospectives, standups, intake triage, modules, epics, milestones, roadmaps, dependencies, burndown, and page publishing. Written for Plane MCP 0.3.0+ (resource tools with an action parameter, PQL filters, releases); a bootstrap skill discovers the tools across naming conventions and translates for older per-operation connectors.",
-      "version": "2.0.14",
+      "version": "2.0.16",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -327,7 +327,7 @@
       "name": "web-search-dev",
       "source": "./plugins/web-search-dev",
       "description": "Developer reference for web search, scraping and documentation lookup — Firecrawl, Exa, Jina, Perplexity, Context7 MCP tools and REST/SDK/CLI — plus Pexels and Unsplash REST media search.",
-      "version": "1.4.0",
+      "version": "1.5.0",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -479,7 +479,7 @@
       "name": "seo-dev",
       "source": "./plugins/seo-dev",
       "description": "SEO development plugin for Agents Store. Technical SEO, structured data (JSON-LD), metadata API, Core Web Vitals, sitemaps, and content optimization patterns for Next.js App Router.",
-      "version": "1.1.7",
+      "version": "1.2.0",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -526,8 +526,8 @@
     {
       "name": "dokploy-dev",
       "source": "./plugins/dokploy-dev",
-      "description": "Dokploy self-hosted PaaS development plugin (aligned with Dokploy v0.31.x). Deploy applications, provision 6 database types (Postgres, MySQL, MariaDB, MongoDB, Redis, LibSQL), manage domains and Docker Compose stacks, AND debug failed deployments end-to-end — reads runtime logs of every container (including each container in a Docker Compose stack) over the API/MCP with tail/since/search, plus AI-powered log analysis (ai-analyzeLogs), Docker container and host introspection (server health, events, disk usage, images, volumes), Traefik diagnosis, and a guided recovery chain. MCP/REST reference: the 604 operations in 57 categories of v0.30.7 (the published MCP and CLI surface) indexed with params — covers per-service Docker network management, vault (external secrets) providers, DNS providers, forward-auth SSO domain protection, SCIM provisioning, build concurrency, and the auto-generated @dokploy/cli (604 commands incl. read-logs). Uses the official @dokploy/mcp server (secret fields are redacted by default since 0.30.0) plus debugging-focused slash commands including /compose-logs.",
-      "version": "1.8.0",
+      "description": "Dokploy self-hosted PaaS development plugin (aligned with Dokploy v0.32.x). Deploy applications, provision 6 database types (Postgres, MySQL, MariaDB, MongoDB, Redis, LibSQL), manage domains and Docker Compose stacks, AND debug failed deployments end-to-end — reads runtime logs of every container (including each container in a Docker Compose stack) over the API/MCP with tail/since/search, plus AI-powered log analysis (ai-analyzeLogs), Docker container and host introspection (server health, events, disk usage, images, volumes), Traefik diagnosis, and a guided recovery chain. MCP/REST reference: the 604 operations in 57 categories of v0.30.7 (the published MCP and CLI surface) indexed with params — covers per-service Docker network management, vault (external secrets) providers, DNS providers, forward-auth SSO domain protection, SCIM provisioning, build concurrency, and the auto-generated @dokploy/cli (604 commands incl. read-logs). Uses the official @dokploy/mcp server (secret fields are redacted by default since 0.30.0) plus debugging-focused slash commands including /compose-logs.",
+      "version": "1.9.0",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -549,7 +549,7 @@
         "log-analysis",
         "runtime-logs",
         "compose-logs",
-        "dokploy-v0.31",
+        "dokploy-v0.32",
         "dev",
         "agents-store"
       ],
@@ -558,8 +558,8 @@
     {
       "name": "nocodb-ops",
       "source": "./plugins/nocodb-ops",
-      "description": "NocoDB ops plugin for Agents Store. Record management, filtering (structured filters, exactDate date filters), sorting, reports, search, webhooks (events, payload, conditions), and data import/export for business users via the NocoDB MCP server (writes in batches of up to 100 records; extra tools on Cloud/licensed through listTools/callTool) and curl on the v3 API.",
-      "version": "1.3.2",
+      "description": "NocoDB ops plugin for Agents Store. Record management, filtering (structured filters, exactDate date filters), sorting, reports, search, webhooks (events, payload, conditions), and data import/export for business users via the NocoDB MCP server (writes in batches of up to 100 records; 200+ tools on Cloud/licensed, all listed on /mcp) and curl on the v3 API.",
+      "version": "1.3.3",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -577,8 +577,8 @@
     {
       "name": "nocodb-dev",
       "source": "./plugins/nocodb-dev",
-      "description": "NocoDB schema development plugin. Meta API v3 via curl and MCP (schema tools on Cloud/licensed, called by name on /mcp) — tables, fields (35 types), views (9 types), filters, sorts, hooks (HookV3), comments, scripts, dashboards & widgets, workflows, documents, plus workspaces / members / teams / tokens. Bundles both Data API and Meta API OpenAPI specs.",
-      "version": "1.4.2",
+      "description": "NocoDB schema development plugin. Meta API v3 via curl and MCP (schema tools on Cloud/licensed, called by name on /mcp) — tables, fields (36 types), views (9 types), filters, sorts, hooks (HookV3), comments, scripts, dashboards & widgets, workflows, documents, plus workspaces / members / teams / tokens. Bundles both Data API and Meta API OpenAPI specs.",
+      "version": "1.5.0",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -629,7 +629,7 @@
       "name": "n8n-dev",
       "source": "./plugins/n8n-dev",
       "description": "n8n workflow automation dev plugin. MCP tools guide (external + native), workflow patterns, expression syntax, validation, node configuration, Code node patterns, REST API reference, CLI recipes, and troubleshooting.",
-      "version": "1.3.3",
+      "version": "1.3.4",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -699,7 +699,7 @@
       "name": "stack-composable-stack-v1",
       "source": "./plugins/stack-composable-stack-v1",
       "description": "Composable Stack v1 architecture plugin. How PostgreSQL (direct MCP + PostgREST API), NocoDB, n8n, Trigger.dev, and NocoBase (prod + dev sandbox) fit together for data-driven applications with low-code interfaces: layer roles, data-access selection, integration patterns between services, and project bootstrap. Tool knowledge comes from its dependencies.",
-      "version": "3.0.7",
+      "version": "3.0.8",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -895,7 +895,7 @@
       "name": "infisical-dev",
       "source": "./plugins/infisical-dev",
       "description": "Infisical CLI dev plugin for Agents Store. Complete command-line coverage for secrets management — install & auth, infisical run/secrets/export, dynamic secrets, secret scanning with pre-commit hooks, machine-identity CI/CD auth, self-hosted, and troubleshooting.",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -943,7 +943,7 @@
       "name": "chatwoot-dev",
       "source": "./plugins/chatwoot-dev",
       "description": "Chatwoot dev plugin for Agents Store. Full REST API coverage (Application, Platform, and Public/Client APIs) with bundled OpenAPI specs, official chatwoot CLI recipes, webhook & agent-bot automation, and troubleshooting for developers building on Chatwoot. Authenticates with the api-access-token header (hyphenated, proxy-safe) via CHATWOOT_API_KEY against CHATWOOT_BASE_URL.",
-      "version": "1.2.2",
+      "version": "1.3.0",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -1057,7 +1057,7 @@
       "name": "session-doctor-dev",
       "source": "./plugins/session-doctor-dev",
       "description": "Read-only audit of a Claude Code session: where it runs, what context it loaded, which model and effort it used, the skills it invoked, every HTTP request with its status code, and the status of each API token seen in the session — with concrete fixes.",
-      "version": "0.1.2",
+      "version": "0.1.3",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -1149,7 +1149,7 @@
       "name": "agent-guard-ops",
       "source": "./plugins/agent-guard-ops",
       "description": "Safety guards for Claude Code, three PreToolUse hooks that ask before the riskiest operations and stay silent on everyday work: irreversible deletion, takeover of the host or of the guards themselves, and secrets leaving the machine. One hook for Bash, one for MCP tools, one for the file tools. Never blocks, only asks. The host's own production paths, trusted domains and API hosts are set once in the plugin options, nothing is built into the code.",
-      "version": "1.0.5",
+      "version": "1.1.2",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -1212,7 +1212,7 @@
       "name": "remote-browser-ops",
       "source": "./plugins/remote-browser-ops",
       "description": "A throwaway Chrome for an agent on a remote Linux server. A person signs in to it through a password-protected screen link (a quick tunnel), then the agent or a subagent drives the signed-in browser over CDP with short, predictable commands, and removes everything at the end. For consoles that only a person can sign in to: store consoles, cloud consoles, SaaS admin panels.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": {
         "name": "AGENTS.STORE"
       },

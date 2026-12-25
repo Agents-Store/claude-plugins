@@ -1,5 +1,12 @@
 # LEARNINGS
 
+## 2026-12-13 — refresh: Node.js requirement of the two `npx` MCP servers
+
+**Problem:** `.mcp.json` starts `trigger.dev@latest mcp` and `n8n-mcp` through `npx`, and `init-project` said nothing about Node.js. The Trigger.dev CLI needs Node.js 22.22 or later since 4.9.7 (4.9.3 accepted 18.20), and `n8n-mcp` declares `^22.23.4 || ^24.22.1 || >=26.12.1`, so a machine on an older release can lose one or both servers with no hint in the skill.
+**Fix:** `init-project` states the requirement before the connection checks and has a troubleshooting row for a stdio server that does not start. Checked with no other change needed: n8n 3.5 release notes, the n8n-mcp 2.107.0 tool list, the Trigger.dev 4.9.4–4.9.7 release notes (`trigger_task` still defaults to `dev`, `list_runs` too), the prebuilt PostgreSQL configuration of MCP Toolbox 1.20.0 (unchanged) and PostgREST 16.7–16.8. Test snapshots follow the services: n8n 3.5.6 adds `move_agent`, and Trigger.dev reworded the `trigger_task` description. `[upstream]` pinned to n8n 3.5.6, n8n-mcp 2.107.0, Trigger.dev 4.9.7, Toolbox 1.20.0 and PostgREST 16.8.
+**Source:** https://github.com/triggerdotdev/trigger.dev/releases/tag/v4.9.7 ; https://www.npmjs.com/package/n8n-mcp ; https://github.com/n8n-io/n8n/releases/tag/n8n%403.5.6 (all read 2026-12-13)
+**Severity:** Minor
+
 ## 2026-12-04 — refresh: n8n behaviour wording covers 3.x
 
 **Problem:** n8n 3.0 is stable from 3.4.1, and four skills still tied current behaviour to "n8n 2.x" (`$env` blocked by default, Code nodes in task runners, Publish before the production webhook URL receives events). A reader on 3.x could take these rules as no longer applying.

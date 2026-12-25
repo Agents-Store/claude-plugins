@@ -6,14 +6,14 @@ env = { DOKPLOY_URL = "https://dokploy.example.com", DOKPLOY_API_KEY = "dummy" }
 [skip]
 "skill-budget" = ["skills/mcp-patterns/SKILL.md"]
 
-# Dokploy: server text aligned with Dokploy 0.31.8; the operation indexes and @dokploy/mcp / @dokploy/cli stay at 0.30.7, the latest published packages (2026-12-05).
+# Dokploy: server text aligned with Dokploy 0.32.0; the operation indexes and @dokploy/mcp / @dokploy/cli stay at 0.30.7, the latest published packages (2026-12-24).
 # There is no vendored content: the indexes in skills/api-reference/references are generated from OpenAPI but edited by refresh, so skip_paths is not needed.
 [upstream]
-reviewed = 2026-12-05
+reviewed = 2026-12-24
 [[upstream.source]]
 kind = "github-release"
 id = "Dokploy/dokploy"
-pinned = "0.31.8"
+pinned = "0.32.0"
 [[upstream.source]]
 kind = "npm"
 id = "@dokploy/mcp"

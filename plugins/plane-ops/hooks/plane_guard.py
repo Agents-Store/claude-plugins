@@ -59,7 +59,7 @@ LOSS_BY_RESOURCE = {
     "initiative": "the initiative (or its project links)",
     "state": "the state; move its work items to another state first",
     "label": "the label and its assignment to every work item",
-    "workitem": "the work item with its comments, links, attachments and work logs",
+    "workitem": "the work item and its sub-work items, with their comments, links, attachments and work logs",
     "workitem_type": "the work item type",
     "workitem_property": "the custom property definition or its options and values",
     "workitem_comment": "the comment",

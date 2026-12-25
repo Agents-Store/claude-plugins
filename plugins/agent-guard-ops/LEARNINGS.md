@@ -2,6 +2,156 @@
 
 Fixes, corrections and discoveries made while using this plugin. Newest first.
 
+## 2026-12-19 — hooks (1.1.2): the owner approved the same key for the same host again and again
+
+**Problem:** after 1.1.0 the guard still asked every time a key went to a vendor's API it does not know
+(`$SCW_SECRET_KEY` to Scaleway's API: 5 of 48 prompts in two days). A list of vendor hosts in the code would be hard-
+coded for one owner, and a list in a project file could be widened by any repository; the per-machine option
+`trusted_api_hosts` needs the owner to edit settings for every new service.
+**Fix:** the guard remembers the owner's yes. When it asks about a key and a host, it writes the pair under the tool
+call's id in its data folder (`CLAUDE_PLUGIN_DATA`); the same hook, registered for PostToolUse, sees that the call ran
+in a mode where its ask reached a person (default, acceptEdits, plan, auto; never bypassPermissions or dontAsk), so the
+owner approved it, and adds the pair to `approved-sends.json` there. The ask names every pair a yes will remember. The
+next send of that key to that host passes; another key, another host, or the pair next to an unapproved key still asks.
+A refused call never runs and a failed run is not read as a yes; such a note is dropped after a day. The data folder
+lies under Claude Code's plugins folder, which the guards already protect: a Bash or file write there asks (tested).
+After every other call the wrapper exits before starting Python.
+**Asked by:** the owner (2026-12-19): «я ж не буду постоянно говорить что доверено что нет? … зачем хардкодить».
+
+## 2026-12-17 — hooks (1.1.1): docker stop on another daemon was judged by this machine's containers
+
+**Problem:** the commit review of 1.1.0 (STACKMAKER-129) found that `docker -H ssh://<server> stop <name>`, `docker
+--context <ctx> rm -f <name>` and `DOCKER_HOST=… docker …` were checked with `docker inspect` of this machine. A
+container of the other server that is not here, or a young one with the same name here, counted as fresh, so stopping
+production elsewhere passed. Present since the long-running check came in.
+**Fix:** a docker command with a global `-H`/`--host`, `-c`/`--context` or `--config` (alone or in a cluster), or with
+DOCKER_HOST, DOCKER_CONTEXT or DOCKER_CONFIG anywhere in the command, is judged like a command for another server
+(REMOTE): every container or compose stack it names counts as long-lived and asks. 6 cases (5 asks), 3 mutants.
+**Found by:** the security-guidance review of the 1.1.0 commit; the owner chose to close it at once.
+
+## 2026-12-17 — hooks (1.1.0): the owner approved ~600 prompts per 20 sessions; most were false alarms
+
+**Problem:** the audit of 20 parent sessions (2026-12-14, STACKMAKER-125) counted 609 prompts of these guards, every one
+approved, most of them at night. 279 were `rm "${D:?}"`: the `?` of the expansion was read as a glob. The rest: a
+scratch glob with its own prefix (`rm /tmp/build-run.*`), git in a scratch clone, psql dropping a test database, `nc -z`
+probes, a script file piped into bash, example env files, a Sentry region host and the Dokploy provider lists. A replay
+of 6000 commands of later sessions found more: chmod's mode read as a path (`chmod 700 f` in a production folder wrote
+`<folder>/700`), `crontab -l 2>/dev/null`, `git config <key>` (a read) and the gh credential helper.
+**Fix:** each of them passes, with an ask twin in the suite and a mutant: `${NAME:?}` is the variable; a glob passes
+only in `/tmp`, `var/tmp` or a job's tmp, in the last component, with a prefix of 3+ characters that is not `tmp` or a
+shared name (Claude Code's folders of other users included); git reset, clean and checkout pass in a clone with its own
+`.git` directory (no link, no `core.worktree`) under `/tmp` or a job's tmp, named by `git -C <absolute path>` or the
+folder the command starts in, when nothing in the command changes folder, links, moves or names a git dir; `DROP
+DATABASE` passes for a literal name holding `test`, `e2e` or `ci` as a word; `nc -z` of a literal host without `-e`,
+`-c`, `-l` or a proxy. A `${X:-${Y}}` default word that holds another expansion is not read; a path made of it asks.
+Seven more shells (ash, mksh, yash, posh, csh, tcsh, fish), `su` and `script` are read like bash: their `-c` string,
+their heredoc body and a pipe into them.
+**Review before release:** a key sent to a host named after it (`$AIRTABLE_TOKEN` to Airtable's API host) passed in a
+draft; anyone who registers `airtable.<tld>` could take the key, so it asks again: list such hosts in
+`trusted_api_hosts`. A dry-run push passed too; `--no-dry-run` cancels it, so it asks again. So does a script file piped
+into its interpreter (`cat gen.sh | bash`): four reviews in a row found a way to feed that `cat` something else (stdin,
+a fifo, a device, a link). And a draft trusted a `cd` before git: a failed `cd` leaves `git clean -fdx` in the project.
+A DROP or TRUNCATE inside a young test container passed in a draft too; every review found another way to point its psql
+at another database, so it asks again.
+**Not changed:** `gh pr merge -R $R` still asks (every way of following the variable produced parser differentials in
+review; the ask says to write the repository literally), and Payload rewinds still ask (the config may read another
+variable than `DATABASE_URI`).
+**Measured:** 6000 Bash commands of recent sessions: 92 asks with 1.0.7, 43 with 1.1.0, none new; every one left was
+read and is a real risk or a deliberate ask.
+**Root cause:** checks that matched a command's words without what bash makes of them (a `?` in `${…}`, a mode).
+**Severity:** Major
+
+## 2026-12-16 — hooks (1.0.7): a heredoc's pipeline ended at a comment; a shell name from braces or a parameter
+
+**Problem:** a third automated security review, of the 1.0.6 commit, found two more ways around the heredoc check. The
+text after a body was matched line by line by hand, so a later line ending in `| # note` or `|&` ended the pipeline
+before the `ssh host` it feeds. And a shell name was read only after quote removal: `{bash,-s} <<EOF` (brace expansion
+makes it `bash -s`), `$'\x62ash'` inside an unclosed `$( … )` and `S=bash; $S <<EOF` were no shell. 1.0.5 and 1.0.6 let
+all of them through. The probe that followed the fix found three more of the same kind: a stepped range
+(`ba{s..s..1}h`), a backquoted program (`` `cat f` <<EOF ``), and `source /dev/stdin`, `.` and `eval "$(cat)"`, which
+run the body. The review of that commit found one more: a parameter inside a name (`ba${X}sh`, `/bin/$S`, `bash$E`).
+**Fix:** all the text after a body goes to the splitter, which already ends a pipeline where bash does (it joins a line
+after `|`, `&&` or `||`, over comments and blank lines); the hand-made line matching is gone. A name is read after
+`$'…'` is decoded and a brace list expanded (the innermost list first, a stepped range with every term of its range;
+more than 256 words, or a range longer than that, counts as a shell without building it). A word with a parameter or a
+substitution in it is read with a glob in its place, outside redirections; an argument that is only a parameter is not,
+since `python3 - "$f" <<'PY'` is common and the parameter may be anything. A program word with a parameter, a
+substitution or a backquote in it may be a shell, since what it holds is not known, and so may `eval`, `source` and `.`.
+Measured on 6000 commands from the last sessions: one more ask, a script for a remote host written through `$S` (ssh in
+a variable) whose body writes `/etc/…`; with `ssh` written out, 1.0.6 asks the same. 33 new cases (23 asks), 14 new
+mutants.
+**Found by:** the security-guidance reviews of the 1.0.6 and 1.0.7 commits, and the probe after the first fix. The
+owner's ruling (2026-12-16): further findings of these reviews go to the tracker, not into another round of this
+version.
+
+## 2026-12-16 — hooks: ANSI-C quotes hid names and paths; 1.0.5 hid text after `$( … )#` and after `)]]`
+
+**What happened.** The splitter of 1.0.5 learned comments and `[[ … ]]`, and an automated review of its merge found two
+places where it dropped text that bash runs. After the `)` of `$( … )`, `<( … )` or `$(( … ))` it thought a new word
+began, so in `echo $(true)#; rm …` it read the `#` as a comment; bash reads `$(true)#` as one word and runs the rest. A
+test ended only at a `]]` after a blank, while bash also ends it at a `]]` after an operator: in `[[ ( -n x )]]; rm …;
+echo ]]` the guard read everything up to the last `]]` as the test. 1.0.4 asked before both. The probe that followed
+found an older hole, there since the first version: nothing in the guard knew ANSI-C quoting. `$'\x72m' -rf /etc`,
+`rm -rf $'\057etc'` and `rm -rf $'/etc'` passed, and so did a command after `echo $'\''`, where the guard took the
+escaped quote for the closing one and read the rest as quoted text. `$"…"` (a string the locale may translate) left
+its `$` on the word.
+
+**The first fix and its review.** The word went on after the `)` of a substitution, a test ended at the first `]]` after
+a blank or an operator, and the splitter decoded `$'…'`. The code review of that fix found it unsafe in two ways.
+`$$'…'` is the parameter `$$` and a plain quote, but the splitter opened an ANSI-C string there, so `echo $$'\' ; rm …
+#'` passed. And the early end of a test is not always bash's end: a `]]` inside a regex group, an extglob group `@( … )`
+or `$( … )` is text to bash, so `[[ x =~ (]] #) ]]; rm …` gave the guard a test, then a "comment" that hid the command.
+The same review found older ways around the splitter: `\x{72}`, a line continuation between `$` and the quote, `\$'…'`
+inside backticks, a substitution that `eval` or `sh -c` runs, a quoted `)` inside `"$( … )"`, a quote or an escaped
+backtick inside backticks, `<<EOF` inside quotes or a comment, and a substitution in an unquoted heredoc body.
+
+**Fix.** A comment no longer hides anything: the text the splitter drops as a comment is read as a command too, and so
+is the inside of a test that holds another `]]` word (bash may have ended the test there). A test without one ends where
+bash ends it and is not read, so `=~ (zsh|bash)` is no pipe into bash. `$` opens `$'…'` only when it is not the second
+half of `$$`, also across a line continuation. `$'…'` decodes `\x{…}` as well, and inside backticks it ends at the
+backtick. Inside backticks a quote ends at the first unescaped backtick, the text is unescaped the way bash does (`\$`,
+`` \` ``, `\\`) and nested backticks are read. The end of `$( … )` is found a second time with quotes and comments
+respected. `eval` and `sh -c` read the substitutions in their text, with and without the backslash before `$`. A `<<`
+inside quotes or a comment opens no heredoc, and the substitutions in a body with an unquoted delimiter are read.
+
+**The review of the fix.** It found three more ways through. The second reading of `$( … )` doubled the work at every
+`$(')'`, so thirty of them kept the guard busy past its 15 seconds, and a hook that runs out of time decides nothing. A
+heredoc inside `"$( … )"` was no longer taken out (1.0.5 took it out), so a `)` line in its body ended the substitution
+early and hid the lines after it; the same mistake asked about Claude Code's own commit-message form, `git commit -m
+"$(cat <<'EOF' … )"`. And the comment text read again was read from the starting folder, without the `cd` before it or
+the `ssh` around it. It also found a `$( … )` end that missed `${…}` and case patterns, delimiters with more word after
+them (`<<E-OF`, `<<EOF'X'`), `<<` inside `$(( … ))` or `${…}`, and `ssh host <<EOF` and `docker exec -i c sh <<EOF`
+bodies taken for data.
+
+**Fix, last round.** Substitutions are remembered per text, and a command that takes more than 10 seconds to read asks.
+Heredocs are found two ways, line by line as in 1.0.5 and by a scan that follows quotes, `$( … )` inside double quotes,
+backticks, comments, `${…}` and arithmetic, and the command asks if either reading asks. A body that `bash`, `sh`, `ssh`
+or `docker exec … sh` reads is checked as commands. The text of a comment, and the inside of a doubtful test, are read
+as commands in their place, one subshell deeper, so the folder and the remote server around them count; a substitution
+after a `cd` is read in that folder. The end of `$( … )` knows `${…}`, case patterns and line continuations. 168 new
+cases (115 asks), 2 changed, 73 mutants. Measured on 6000 commands from the last sessions here: the same 91 asks as
+1.0.5, not one more. Still open, as before: a brace list (`rm -rf {/etc,/tmp/x}`) and a variable set earlier in the same
+command (`X=/etc; rm -rf "$X"`) are not expanded.
+
+**The security review of the commit** found the last three. Whether a shell reads a heredoc body was decided from the
+text in front of `<<` on its own line only, so `<<EOF bash`, a `bash \` on the line before and `bash -c "$(cat)" <<EOF`
+passed, as they did in 1.0.5; a `-c` anywhere on the line counted as "the shell reads no stdin"; and a broad `except
+Exception` in a docker or git lookup could swallow the time limit. Now the pipeline the heredoc feeds decides, before
+and after `<<` and across continued lines, `-c` or not, while a command beside it after `&&` or `;` does not (`bash x.sh
+&& cat > notes <<EOF` writes a file); and the time limit is a BaseException.
+
+**The second security review of the commit** found two more ways around it, and a probe of the fix a third. A shell name
+was matched as written, so `b'a'sh`, `ba\sh`, `"bash"` and `/bin/b*sh` were no shell; the pipeline was read from the
+heredoc's own line, so `cat <<EOF |` with `ssh host` on the line after the body, and a group or subshell closed after it
+(`} | ssh host`), passed; and a heredoc in a group inside `$( … )` or backticks passed the same way. Now quotes and
+backslashes are taken out of a name and a glob that matches a shell counts; the text after the body is added for the
+splitter to decide (the next line, over blank, comment and continued lines, or all of it inside a group or an unclosed
+`(` or backtick); and a `|`, `&&` or `||` at a line end joins the next line in the splitter itself, which also closes
+`cat .env |` with `curl` on the next line.
+
+**Found by:** the security-guidance review of the 1.0.5 merge (the first two); a probe of other quoting forms the
+same afternoon (ANSI-C); the code review of the fix (the rest); its re-review (the last round); the two security reviews of the commit.
+
 ## 2026-12-16 — hooks: a command inside a group, a subshell or a function body passed unread
 
 **Problem:** the deletion of a system folder wrapped in `{ …; }`, `( … )`, a function body `f() { …; }`, a case arm,
@@ -45,7 +195,6 @@ suite in a throwaway one (ordinary user, no network, no host folder), and CI use
 **Root cause:** destructive text kept where a shell parses it, in a suite trusted to be harmless without isolation.
 **When adding a case:** single quotes for the label and the command.
 **Severity:** Critical
-
 ## 2026-12-01 — hooks: the Bash and MCP guards blocked every call on macOS /bin/bash 3.2
 
 **Problem:** On a Mac without a newer bash on PATH, Claude Code runs a hook as `bash <hook>` with bash 3.2. There

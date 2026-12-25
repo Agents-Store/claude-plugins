@@ -48,7 +48,7 @@ For bulk operations, the destination may receive `records` (array) instead of `r
 ## Watch Out
 
 - Hook APIs need a cloud Business plan or a licensed self-hosted deployment.
-- All v3 hooks are async-after-commit — there's no `before`/`after` distinction. NocoDB retries on non-2xx responses, so destinations must tolerate replays.
+- All v3 hooks are async-after-commit — there's no `before`/`after` distinction. A failed URL delivery is retried only when *Retries on failure* is set in the webhook form (default 0); destinations must then tolerate replays.
 - The Email notification type requires NocoDB's SMTP plugin to be configured; otherwise emails silently fail.
 - Messaging notifications carry only a `body`; the Slack / Discord / … connection is configured in NocoDB, not in the hook payload.
 - For URL hooks, prefer Authorization headers over baking secrets into the body.

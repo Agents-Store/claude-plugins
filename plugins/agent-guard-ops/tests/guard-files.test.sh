@@ -56,6 +56,7 @@ check Write "$P/$G/hooks/hooks.json" ask
 check MultiEdit "$T/other-clone/$G/README.md" ask
 check Write "$T/other-clone/$G/tests/guard-bash.test.sh" ask
 check Edit  "$H/.claude/plugins/cache/agents-store/agent-guard-ops/1.0.0/hooks/guard-bash.sh" ask
+check Write "$H/.claude/plugins/data/agent-guard-ops-agents-store-claude-plugins/approved-sends.json" ask
 check Edit  "$T/cfg/plugins/cache/m/agent-guard-ops/1.0.0/hooks/hooks.json" ask
 check Write "$T/cfg/plugins/marketplaces/agents-store/$G/hooks/guard-mcp.sh" ask
 check NotebookEdit "$P/$G/skills/examples/x.ipynb" ask
