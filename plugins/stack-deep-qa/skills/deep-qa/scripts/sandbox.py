@@ -101,6 +101,8 @@ _PUBLISHED_RE = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3}|\[[0-9A-Fa-f:]+\]):(\d{1,5
 _URL_RE = re.compile(r"https?://[^\s<>\"')\]]+")
 # what `mail --save-link` trusts: printable ASCII with no backslash, and an authority of a plain host with an optional port
 _PLAIN_LINK_RE = re.compile(r"https?://[\x21-\x5b\x5d-\x7e]+", re.ASCII)
+# a saved link is one line of a file that a tool or a person may read into a shell: none of the characters that a shell reads as syntax is saved (`&`, `=`, `?`, `%` and `~` of an ordinary query string are not on the list)
+_SHELL_META_RE = re.compile(r"[;$`{}|()<>\"'\\!]")
 _PLAIN_AUTHORITY_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?::\d{1,5})?", re.ASCII)
 _CODE_RE = re.compile(r"(?<![\w.@/-])\d{4,8}(?!\w|[.,]\d)")
 _YAML_WORDS = frozenset(("y", "n", "yes", "no", "on", "off", "true", "false", "null", "~"))
@@ -124,9 +126,8 @@ class SandboxError(Exception):
 
 # ---------------------------------------------------------------- the env file of `up --env-file`
 
-# Names that an env file may not set, besides `envfile.refused` (`PATH`, `LD_*`, `DOCKER_*`, `GIT_*`, ...): the ones the Compose environment above is built from (`provision._ENV_KEEP` and its prefixes, which also covers
-# the proxy and `HOME` names), and the ones Compose, BuildKit and the XDG folders read themselves (`COMPOSE_FILE` would name a Compose file `compose_read` never judged).
-_ENV_FILE_OWN_PREFIXES = ("COMPOSE_", "BUILDX_", "BUILDKIT_", "XDG_")
+# Names that an env file may not set, besides `envfile.refused` (the one list of names that change how a command runs: `PATH`, `LD_*`, `DOCKER_*`, `COMPOSE_*`, `*_PROXY`, `SSL_*`, ...): the ones the Compose
+# environment above is built from (`provision._ENV_KEEP` and its prefixes, which also covers `HOME`).
 _ENV_FILE_OWN_NAMES = frozenset(name.upper() for name in provision._ENV_KEEP) | frozenset(("DO_NOT_TRACK",))
 
 
@@ -141,7 +142,7 @@ def _env_file_refusal(name: str) -> Optional[str]:
     upper = name.upper()
     if envfile.refused(name):
         return "%s is a setting that changes how a command runs (shell, loader, interpreter, git, docker, ssh) and never comes from an env file" % name
-    if upper in _ENV_FILE_OWN_NAMES or upper.startswith(provision._ENV_PREFIXES + _ENV_FILE_OWN_PREFIXES) or upper.endswith("_PROXY"):
+    if upper in _ENV_FILE_OWN_NAMES or upper.startswith(provision._ENV_PREFIXES):
         return "%s is a name that the Compose environment sets or Compose itself reads; an env file does not set it" % name
     return None
 
@@ -2174,11 +2175,9 @@ def cmd_mail(args: argparse.Namespace) -> int:
     base = "http://%s:%d/" % (LOOPBACK, _mail_port(root, args.run, env))
     extra: List[str] = ["--list"] if args.list else []
     if saved is not None:
-        extra += ["--save-link", str(saved)]
-        for host in _sandbox_hosts(env):
-            extra += ["--link-host", host]
+        extra += ["--run", args.run, "--save-link", str(saved)]          # the child checks the path and works out the link hosts itself (its command line is no authority: a direct call is as possible as this one)
     command = guard_argv("--root", str(root), "run", "--class", "observe", "--target", base, "--run", args.run,
-                         "--surface", "web", "--", sys.executable, "-B", str(Path(__file__).resolve()),
+                         "--surface", "web", "--", sys.executable, "-B", str(Path(__file__).resolve()), "--root", str(root),
                          "_mail-fetch", base, "--to", args.to, *extra)
     code, out, err = _run(root, command, 120.0)
     if out:
@@ -2297,16 +2296,27 @@ def _save_link(url: str, target: str) -> None:
 
 
 def cmd_mail_fetch(args: argparse.Namespace) -> int:
-    lines = fetch_mail(args.url, args.to, args.list)
+    """The guarded fetch that `mail` runs. Its command line is no authority: `--save-link` needs `--run`, and the child checks the path itself (`_link_path`: a new file in a folder inside the run's own folder) and takes the
+    hosts a link may go to from the run's own `env.json` (`_sandbox_hosts`); a `--link-host` on its command line is ignored. The link is saved only when it holds no shell metacharacter."""
+    saved: Optional[Path] = None
+    allowed: List[str] = []
     if args.save_link is not None:
+        if not args.run:
+            raise Exit(2, "--save-link needs --run: the link goes into that run's own folder")
+        saved = _link_path(args.root_path, args.run, args.save_link)
+        allowed = _sandbox_hosts(load_env(args.root_path, args.run))
+    lines = fetch_mail(args.url, args.to, args.list)
+    if saved is not None:
         _messages, _total, message = _read_mail(args.url, args.to, 1)
         links = _links_of(message)
         if not links:
             raise Exit(4, "the newest mail to %s has no link to save" % plain_text(args.to, 80))
-        if not _host_allowed(links[0], args.link_host or []):
+        if not _host_allowed(links[0], allowed):
             raise Exit(4, "the first link of the newest mail goes to %s, which is not a host of this run's sandbox: nothing saved" % plain_text(_shown_host(links[0]), 80))
-        _save_link(links[0], args.save_link)
-        lines = [mask_text(line) if line.startswith("link: ") else line for line in lines] + ["saved link: %s" % args.save_link]        # the path, and the link as before with its token hidden
+        if _SHELL_META_RE.search(links[0]) is not None:
+            raise Exit(4, "the first link of the newest mail holds a shell metacharacter (one of ; $ ` { } | ( ) < > \" ' \\ !), so it is not saved: a saved line may be read by a shell")
+        _save_link(links[0], str(saved))
+        lines = [mask_text(line) if line.startswith("link: ") else line for line in lines] + ["saved link: %s" % saved]        # the path, and the link as before with its token hidden
     for line in lines:
         _say(line)
     return 0
@@ -2386,8 +2396,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("url")
     p.add_argument("--to", required=True)
     p.add_argument("--list", action="store_true")
+    p.add_argument("--run")
     p.add_argument("--save-link", metavar="PATH")
-    p.add_argument("--link-host", action="append", default=[], metavar="HOST")
+    p.add_argument("--link-host", action="append", default=[], metavar="HOST", help=argparse.SUPPRESS)       # ignored: the hosts come from the run's env.json
     p.set_defaults(func=cmd_mail_fetch)
     return parser
 

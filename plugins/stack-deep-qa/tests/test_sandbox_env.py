@@ -208,7 +208,8 @@ class EnvFileUp(Base):
 
     def test_the_names_that_change_how_a_command_runs_or_that_the_compose_environment_sets_are_refused(self):
         for name in ("PATH", "DOCKER_HOST", "LD_PRELOAD", "PYTHONPATH", "GIT_DIR", "COMPOSE_FILE", "COMPOSE_PROJECT_NAME", "HOME", "LANG", "HTTP_PROXY", "https_proxy", "XDG_CONFIG_HOME",
-                     "BUILDX_BUILDER", "DO_NOT_TRACK", "no_proxy", "SSL_CERT_FILE", "npm_config_cache", "UV_CACHE_DIR", "PLAYWRIGHT_BROWSERS_PATH"):
+                     "BUILDX_BUILDER", "DO_NOT_TRACK", "no_proxy", "SSL_CERT_FILE", "npm_config_cache", "UV_CACHE_DIR", "PLAYWRIGHT_BROWSERS_PATH",
+                     "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "HOSTALIASES", "LOCALDOMAIN", "RES_OPTIONS", "PIP_INDEX_URL", "MALLOC_CONF", "GCONV_PATH", "NLSPATH", "BUILDKIT_HOST"):     # the shared list of envfile.py
             with self.subTest(name):
                 fake = FakeDocker()
                 code, _out, err = self.up(fake, "--env-file", self.env_file("%s=%s\n" % (name, VALUE_A)))

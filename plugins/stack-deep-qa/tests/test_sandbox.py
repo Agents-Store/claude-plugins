@@ -2661,10 +2661,25 @@ class MailFetch(unittest.TestCase):
         out = self.fetch(Flood, "--list")[1]
         self.assertEqual(len([line for line in out.splitlines() if line.startswith("message: ")]), 20)
 
-    def test_save_link_writes_the_first_link_of_the_newest_mail_as_one_private_line(self):
+    def run_folder(self, services=None):
+        """A project with the run RUN, whose `env.json` names the sandbox's services and published ports: what the hidden child reads its link hosts from (never from its command line)."""
         folder = make_project(self, {})
-        target = folder / "reset-link.txt"
-        rc, out, err = self.fetch(SandboxLinkMailServer, "--save-link", str(target), "--link-host", LOOP + ":38080")
+        run_dir = folder / ".deep-qa/runs" / RUN
+        run_dir.mkdir(parents=True)
+        sandbox._write_env(folder, RUN, {"schema": sandbox.ENV_SCHEMA, "services": services or {"web": {"3000": 38080}}, "seeds": [], "compose_files": []})
+        return folder, run_dir
+
+    def fetch_saving(self, handler, folder, *extra, root=True):
+        base = self.serve(handler)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            rc = sandbox.main((["--root", str(folder)] if root else []) + ["_mail-fetch", base, "--to", "jane@example.test", *extra])
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_save_link_writes_the_first_link_of_the_newest_mail_as_one_private_line(self):
+        folder, run_dir = self.run_folder()
+        target = run_dir / "reset-link.txt"
+        rc, out, err = self.fetch_saving(SandboxLinkMailServer, folder, "--run", RUN, "--save-link", str(target))
         self.assertEqual(rc, 0, err)
         self.assertEqual(target.read_text(), "http://%s:38080/reset?token=abc123def456ghi789\n" % LOOP)
         self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
@@ -2673,19 +2688,21 @@ class MailFetch(unittest.TestCase):
         self.assertNotIn("abc123def456ghi789", out + err)                                                    # the path is printed, never the token
 
     def test_save_link_refuses_a_link_to_another_host_an_existing_file_and_a_mail_without_a_link(self):
-        folder = make_project(self, {})
-        target = folder / "reset-link.txt"
-        rc, _out, err = self.fetch(ForeignLinkMailServer, "--save-link", str(target), "--link-host", LOOP + ":38080")      # the FIRST link is the one that counts
+        folder, run_dir = self.run_folder()
+        target = run_dir / "reset-link.txt"
+        rc, _out, err = self.fetch_saving(ForeignLinkMailServer, folder, "--run", RUN, "--save-link", str(target))      # the FIRST link is the one that counts
         self.assertEqual(rc, 4)
         self.assertIn("not a host of this run's sandbox", err)
         self.assertFalse(target.exists())
-        rc, _out, err = self.fetch(SandboxLinkMailServer, "--save-link", str(target), "--link-host", LOOP + ":38081")       # the right host, the wrong port
+        folder2, run_dir2 = self.run_folder({"web": {"3000": 38081}})
+        target2 = run_dir2 / "reset-link.txt"
+        rc, _out, err = self.fetch_saving(SandboxLinkMailServer, folder2, "--run", RUN, "--save-link", str(target2))       # the right host, the wrong port
         self.assertEqual(rc, 4)
-        self.assertFalse(target.exists())
-        rc, _out, _err = self.fetch(NoLinkMailServer, "--save-link", str(target), "--link-host", LOOP + ":38080")
+        self.assertFalse(target2.exists())
+        rc, _out, _err = self.fetch_saving(NoLinkMailServer, folder, "--run", RUN, "--save-link", str(target))
         self.assertEqual(rc, 4)
         target.write_text("old\n")
-        rc, _out, err = self.fetch(SandboxLinkMailServer, "--save-link", str(target), "--link-host", LOOP + ":38080")
+        rc, _out, err = self.fetch_saving(SandboxLinkMailServer, folder, "--run", RUN, "--save-link", str(target))
         self.assertEqual(rc, 2)
         self.assertEqual(target.read_text(), "old\n")
 
@@ -2696,9 +2713,9 @@ class MailFetch(unittest.TestCase):
             class Odd(MailServer):
                 text = "Open %s now" % link
                 searches = []
-            folder = make_project(self, {})
-            target = folder / ("link%d.txt" % index)
-            rc, _out, err = self.fetch(Odd, "--save-link", str(target), "--link-host", "web")
+            folder, run_dir = self.run_folder({"web": {}})
+            target = run_dir / ("link%d.txt" % index)
+            rc, _out, err = self.fetch_saving(Odd, folder, "--run", RUN, "--save-link", str(target))
             self.assertEqual(rc, 4, (link, err))
             self.assertFalse(target.exists(), link)
 
@@ -2706,10 +2723,60 @@ class MailFetch(unittest.TestCase):
         class ByName(MailServer):
             text = "Open http://web:3000/verify?code=1 now"
             searches = []
-        folder = make_project(self, {})
-        rc, _out, err = self.fetch(ByName, "--save-link", str(folder / "link.txt"), "--link-host", "web")
+        folder, run_dir = self.run_folder()
+        rc, _out, err = self.fetch_saving(ByName, folder, "--run", RUN, "--save-link", str(run_dir / "link.txt"))
         self.assertEqual(rc, 0, err)
-        self.assertEqual((folder / "link.txt").read_text(), "http://web:3000/verify?code=1\n")
+        self.assertEqual((run_dir / "link.txt").read_text(), "http://web:3000/verify?code=1\n")
+
+    # ---- fw-remote, sec-remote-machines-I4: the hidden child trusts nothing of its command line
+
+    def test_the_hidden_child_checks_the_save_path_itself_and_writes_nothing_outside_the_run_folder(self):
+        folder, run_dir = self.run_folder()
+        outside = folder / "outside-link.txt"
+        for given in (str(outside), "../outside-link.txt", str(folder / ".bashrc"), str(run_dir / "missing-folder" / "x.txt"), str(run_dir), ""):
+            rc, _out, err = self.fetch_saving(SandboxLinkMailServer, folder, "--run", RUN, "--save-link", given)
+            self.assertEqual(rc, 2, (given, err))
+        self.assertFalse(outside.exists())
+        self.assertFalse((folder / ".bashrc").exists())
+
+    def test_the_hidden_child_ignores_a_link_host_given_on_its_command_line(self):
+        class Evil(MailServer):
+            text = "Open http://evil.example.test/x now"
+            searches = []
+        folder, run_dir = self.run_folder()
+        target = run_dir / "link.txt"
+        rc, _out, err = self.fetch_saving(Evil, folder, "--run", RUN, "--save-link", str(target), "--link-host", "evil.example.test")
+        self.assertEqual(rc, 4, err)
+        self.assertIn("not a host of this run's sandbox", err)
+        self.assertFalse(target.exists())
+
+    def test_a_save_link_without_a_run_is_exit_2_and_a_run_without_a_sandbox_is_refused(self):
+        folder, run_dir = self.run_folder()
+        target = run_dir / "link.txt"
+        self.assertEqual(self.fetch_saving(SandboxLinkMailServer, folder, "--save-link", str(target))[0], 2)
+        bare = make_project(self, {})
+        (bare / ".deep-qa/runs" / RUN).mkdir(parents=True)
+        rc, _out, _err = self.fetch_saving(SandboxLinkMailServer, bare, "--run", RUN, "--save-link", str(bare / ".deep-qa/runs" / RUN / "link.txt"))
+        self.assertEqual(rc, 2)
+        self.assertFalse((bare / ".deep-qa/runs" / RUN / "link.txt").exists())
+
+    def test_a_link_with_shell_metacharacters_is_never_saved(self):
+        for index, link in enumerate(("http://web:3000/x;id${IFS}-u", "http://web:3000/x$(id)", "http://web:3000/x`id`", "http://web:3000/x{a,b}", "http://web:3000/x|y", "http://web:3000/x!y",
+                                      "http://web:3000/x;y")):
+            class Meta(MailServer):
+                text = "Open %s now" % link
+                searches = []
+            folder, run_dir = self.run_folder()
+            target = run_dir / ("meta%d.txt" % index)
+            rc, out, err = self.fetch_saving(Meta, folder, "--run", RUN, "--save-link", str(target))
+            self.assertEqual(rc, 4, (link, err))
+            self.assertIn("shell", err)
+            self.assertFalse(target.exists(), link)
+        folder, run_dir = self.run_folder()
+        class Query(MailServer):
+            text = "Open http://web:3000/verify?code=1&email=jane%40example.test&t=a-b_c.d~e now"
+            searches = []
+        self.assertEqual(self.fetch_saving(Query, folder, "--run", RUN, "--save-link", str(run_dir / "ok.txt"))[0], 0)              # an ordinary query string is fine
 
 
 class PrivateFiles(unittest.TestCase):
@@ -3251,15 +3318,14 @@ class MailCommand(LaneBase):
         self.run_cmd(fake, "mail", "--run", RUN, "--to", "jane@example.test")
         self.assertNotIn("--list", self.fetch_call(fake))                                           # without the flag the call is what it was
 
-    def test_save_link_is_passed_with_an_absolute_path_in_the_run_folder_and_the_hosts_of_the_sandbox(self):
+    def test_save_link_is_passed_with_an_absolute_path_in_the_run_folder_and_the_run_and_no_host_list(self):
         run_dir = self.root / ".deep-qa/runs" / RUN
         rc, out, err = self.run_cmd(self.fake, "mail", "--run", RUN, "--to", "jane@example.test", "--save-link", "reset-link.txt")
         self.assertEqual(rc, 0, err)
         call = self.fetch_call(self.fake)
         self.assertEqual(call[call.index("--save-link") + 1], str(run_dir.resolve() / "reset-link.txt"))
-        hosts = [call[i + 1] for i, word in enumerate(call) if word == "--link-host"]
-        self.assertIn(LOOP + ":49300", hosts)
-        self.assertIn("web", hosts)
+        self.assertEqual(call[call.index("--run", call.index("_mail-fetch")) + 1], RUN)                  # the child works out the hosts itself, from the run's env.json
+        self.assertNotIn("--link-host", call)
         self.assertEqual(out, "subject: Welcome\n")
 
     def test_save_link_refuses_a_path_outside_the_run_folder_and_an_existing_file(self):
