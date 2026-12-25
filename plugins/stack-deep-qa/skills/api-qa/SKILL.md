@@ -241,7 +241,7 @@ requests the BOLA check really sent (`null`, "not recorded", when the report doe
 A security candidate carries `evidence`: the masked check, request and response, with header names and no values, under
 `evidence/api/<tool>/`. No exploit, no report: a security finding needs it.
 
-The value of every credential field of a role and of every target secret is hidden by value, not only by shape (a role's identifier fields, `username`, `user`, `login`, `email` and `account`, stay visible unless the value looks like a credential: `masking.IDENTIFIER_FIELDS`, and [remote.md](../deep-qa/references/remote.md) says how the output is masked): after each tool run (`api_cmd.py`) the tool's
+The value of every credential field of a role and of every target secret is hidden by value, not only by shape, when it is six characters or more (`masking.MIN_SECRET_LEN`; a shorter value, such as a 4-digit PIN, is never hidden by value: the README's residual risk "The value scrub matches exact strings") (a role's identifier fields, `username`, `user`, `login`, `email` and `account`, stay visible unless the value looks like a credential: `masking.IDENTIFIER_FIELDS`, and [remote.md](../deep-qa/references/remote.md) says how the output is masked): after each tool run (`api_cmd.py`) the tool's
 own folder under `runs/<run>/api/<tool>/<n>/` is scrubbed in place, because a target can repeat the token in its 401 body and
 CATS `Test*.json` and Hurl's `report.json` and `store/` keep it. A text file that holds a value is rewritten with `***`; a
 binary file that holds one, or a file over 64 MiB, is removed and the removal is a ledger note and a key of the command's

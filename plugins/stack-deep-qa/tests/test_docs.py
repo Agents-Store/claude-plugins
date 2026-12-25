@@ -3060,7 +3060,7 @@ class RrCodifyLane(unittest.TestCase):                                          
     def test_the_reference_says_what_the_code_file_check_reads_and_the_known_limit_of_the_data_rule(self):
         text = flat(self.CODIFY)
         for needle in ("the annotated assignment `token: str = \"x\"`", "a literal on the next line after `const token =`", "the `Bearer` concatenation", "a literal in an issued format, whatever it is called and even when it has no name",
-                       "The reason names the kind (for example \"an issued-format literal (kind: GitHub token)\") and never the value", "**The known limit of the data rule:**",
+                       "The reason names the kind (for example \"an issued-format literal (kind: GitHub token)\") and never the value", "**The known limit of the data rule** (a file that is written, not one that is refused):",
                        "a lowercase-hex or single-case key under a secret-named key", "is written unless the run knows the value"):
             self.assertIn(needle, text, needle)
 
@@ -3095,7 +3095,7 @@ class RrLeaseLane(unittest.TestCase):                                           
     def test_leases_md_says_who_reads_the_two_lines_and_what_a_failed_write_does(self):
         text = flat(self.LEASES)
         for needle in ("every Android host, Docker host and Scaleway Mac needs them", "`lease.py prepare` all refuse a lease whose record disagrees with them, exit 4", "A write that fails is tried once more",
-                       "the machine is deleted, the exit code is 4 and the reason names the key file"):
+                       "the machine is deleted (a Scaleway Mac: its deletion is scheduled, because of Apple's 24 hour minimum), the exit code is 4 and the reason names the key file"):
             self.assertIn(needle, text, needle)
 
     def test_the_mobile_references_say_the_host_and_the_mac_are_vouched_by_the_key_file(self):
@@ -3105,3 +3105,52 @@ class RrLeaseLane(unittest.TestCase):                                           
             text = flat(path)
             for needle in needles:
                 self.assertIn(needle, text, (path.name, needle))
+
+
+class DocsTailLane(unittest.TestCase):                                            # plan 6, lane docs-tail: the six-character floor, the scope wording of web-qa, the Scaleway Mac reference, the shape of the codify limit
+    """Every reference that says a role or target secret is hidden by value also says that only a value of six characters or more is; web-qa says it reads `scope.yml` as it stands on disk; the references of the Scaleway Mac say a Mac made before 1.0.0 must be created again; the codify limit of the data rule stands after the list of what refuses a file."""
+
+    def test_the_references_that_hide_a_secret_by_value_name_the_six_character_floor(self):
+        for rel in ("api-qa/SKILL.md", "web-qa/references/oracles.md", "deep-qa/references/remote.md", "mobile-qa/references/mobile-security.md", "mobile-qa/references/android-emulator.md",
+                    "deep-qa/references/app-model.md", "security-qa/references/zap.md", "security-qa/references/nuclei.md", "security-qa/references/confirmation.md"):
+            text = flat(PLUGIN / "skills" / rel)
+            self.assertTrue("six characters" in text, rel)
+            self.assertTrue("MIN_SECRET_LEN" in text or "masker's own rule" in text, rel)
+        api = flat(PLUGIN / "skills/api-qa/SKILL.md")
+        self.assertIn("a shorter value, such as a 4-digit PIN, is never hidden by value", api)
+        self.assertIn("The value scrub matches exact strings", api)                                           # the README bullet that says it
+
+    def test_web_qa_says_it_reads_scope_yml_as_it_stands_on_disk_and_not_a_scope_the_owner_confirmed(self):
+        for rel in ("web-qa/scripts/pw_project.py", "web-qa/references/flows-and-specs.md", "web-qa/SKILL.md"):
+            text = (PLUGIN / "skills" / rel).read_text(encoding="utf-8")
+            self.assertNotIn("owner-confirmed", text, rel)
+            self.assertNotIn("the confirmed scope", " ".join(text.split()), rel)
+        module = " ".join((PLUGIN / "skills/web-qa/scripts/pw_project.py").read_text(encoding="utf-8").split())
+        self.assertIn("as the file stands on disk, confirmed or not", module)
+        self.assertIn("as it stands on disk, whether or not the owner confirmed it", module)
+        self.assertIn("scope file references as it stands on disk", module)
+        self.assertIn("After the scan `test` also refuses", module)
+        self.assertIn("as the file stands on disk and whether or not the human confirmed it", flat(PLUGIN / "skills/web-qa/references/flows-and-specs.md"))
+        self.assertIn("`pw_project.py` reads `scope.yml` as it stands on disk without checking it", flat(PLUGIN / "skills/web-qa/SKILL.md"))
+
+    def test_the_references_of_the_scaleway_mac_say_one_made_before_1_0_0_must_be_created_again(self):
+        for rel in ("mobile-qa/references/ios-mac.md", "deep-qa/references/leases.md"):
+            text = flat(PLUGIN / "skills" / rel)
+            self.assertIn("created before release 1.0.0 has no address in its key file", text, rel)
+            self.assertIn("until it is created again", text, rel)
+        self.assertIn("Namespace Mac has no key file", flat(PLUGIN / "skills/mobile-qa/references/ios-mac.md"))
+        self.assertIn("the machine is deleted (a Scaleway Mac: its deletion is scheduled", flat(PLUGIN / "skills/deep-qa/references/leases.md"))
+        self.assertIn("the lease's key file does not vouch for it", flat(PLUGIN / "skills/mobile-qa/references/ios-mac.md"))
+
+    def test_the_codify_reference_puts_the_limit_of_the_data_rule_after_the_list_and_says_a_comment_is_read(self):
+        text = (PLUGIN / "skills/deep-qa/references/codify.md").read_text(encoding="utf-8")
+        refused = text.split("`plan` and `write` run one check, `codify.refusal`")[1].split("Any other kind of file (a bats file)")[0]
+        items = [l for l in refused.splitlines() if l.startswith("- ")]
+        self.assertEqual(len(items), 4, items)                                                                   # the list holds what refuses a file, and nothing that is written
+        self.assertFalse(any("known limit" in item for item in items))
+        after = [l for l in refused.splitlines() if l.startswith("**The known limit of the data rule**")]
+        self.assertEqual(len(after), 1)
+        self.assertGreater(refused.index(after[0]), refused.index(items[-1]))                                    # a sentence after the list
+        flat_text = " ".join(text.split())
+        for needle in ("any line of the file, a comment included,", "an example token in a comment stops the file too", "the assets of the plugin that runs `codify.py`", "a run made by an older plugin and codified after an update"):
+            self.assertIn(needle, flat_text, needle)

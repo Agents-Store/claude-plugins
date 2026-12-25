@@ -926,8 +926,20 @@ class PlanSixRelease(unittest.TestCase):                                        
         items = [l for l in left.splitlines() if l.startswith("- ")]
         self.assertEqual(len(items), len([l for l in left.splitlines() if l.strip()]))                      # one line each, nothing else in the subsection
         for needle in ("Playwright inside the pinned runner container", "`remote.py push --allow-env-file`", "`remote.py authorize-hop`", "`Origin:`", "`tools.py`", "`--mcp-server MODULE:OBJECT`",
-                       "`importkit.mask_string`", "`api_cmd.py login --all`", "digest", "`--json`", "`--state-dir`"):
+                       "`importkit.mask_string`", "`api_cmd.py login --all`", "digest", "`--json`", "`--state-dir`",
+                       "stays opt-out, not opt-in", "`--ignore-pnpmfile`", "scratch `HOME`",                                                   # the docs-final review's mobile note
+                       "`name@domain`", "`0x7f000001`", "only the first origin of a value is",                                                  # parked and residual-lane items: one line each
+                       "A lowercase-hex or single-case key", "comments included", "assets of the plugin that runs it", "`pw_project._sha256_file`", "before the first attempt", "git filter and diff drivers",
+                       "`*.spec.*` helper", "`scope.yml` as it stands on disk", "`sandbox.py mail --save-link`", "`execute()`", "a 4-digit PIN", "does not parse", "Namespace Mac", "must be created again"):
             self.assertTrue(any(needle in item for item in items), needle)
+        self.assertEqual(len([l for l in body.splitlines() if l.startswith("- **Web")]), 2)                  # the Web bullet is two bullets of their own
+        for line in body.splitlines():
+            if line.startswith("- **Web"):
+                self.assertLess(len(line.split()), 200, line[:40])
+        for needle in ("`ftp://host:/x`", "`https:host`", "`https:/host`", "`\"value\":`", "`macssh.py hop_down`", "the lease's key file does not vouch for it", "`device.py --backend mac-ssh`",
+                       "`device.py --backend remote-kvm --lease`", "refuses one below any `.git` folder", "an issued-format literal (kind: GitHub token)",
+                       "the assets of the plugin that runs it", "`server` or `mcp` as a word part", "and is not covered"):
+            self.assertIn(needle, flat, needle)                                                                  # each residual lane's release notes are in the per-area bullets
         self.assertNotRegex(text, r"\bP[1-5]\b")
         self.assertNotRegex(text, r"(?i)https?://|\b\d{1,3}(\.\d{1,3}){3}\b")                              # no host, no address
 
@@ -980,6 +992,11 @@ class PlanSixRelease(unittest.TestCase):                                        
                      "complete and consistent, not authentic", "trusts the leased host's key on first use", "`remote.py authorize-hop`", "`remote.py push --allow-env-file`",
                      "descriptor word", "Hurl captures are hidden by default", "vouched for by the state home"):
             self.assertIn(risk, risks, risk)
+        for risk in ("every string that follows a `\"value\":` key", "reads every line, comments included", "equal the assets of the plugin that runs it", "has the fixture, the policy and the specs that need them refused",   # the residual lanes' limits
+                     "Every path that reaches a leased machine by address", "(`device.py --backend remote-kvm --lease`)", "The Namespace Mac has no key file", "A Scaleway Mac leased before 1.0.0 has no address in its key file and must be created again",
+                     "refuses a file below any `.git` folder", "`https:host`", "`0x7f000001`"):
+            self.assertIn(risk, risks, risk)
+        self.assertEqual(risks.count("The value scrub matches exact strings"), 1)                                  # an existing bullet is extended, not repeated
         flat = FLAT_README
         for sentence in ("identifier fields (`username`, `user`, `login`, `email`, `account`) stay visible unless their value is shaped like a credential",   # the masker hides role and target secrets by value, not usernames
                          "`masking.IDENTIFIER_FIELDS`", "port-less `url` scope line of the `http` scheme does not cover it", "`--from-env NAME`", "(`spec_files`)", "runs every git command with the project's hooks off"):

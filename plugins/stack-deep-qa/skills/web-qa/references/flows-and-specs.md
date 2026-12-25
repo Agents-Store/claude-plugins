@@ -51,7 +51,7 @@ const email = process.env.QA_BUYER_EMAIL!;
 const password = process.env.QA_BUYER_PASSWORD!;
 ```
 
-`pw_project.py test` gives the spec an allow-listed environment (see [What the spec runs as](#what-the-spec-runs-as)): the variables the confirmed scope's roles name as `${VAR}` reach it, so they must be set where the agent runs; a `${VAR}` written only in a flow's step data does not. Any other variable of the controller is absent from `process.env` in the spec.
+`pw_project.py test` gives the spec an allow-listed environment (see [What the spec runs as](#what-the-spec-runs-as)): the variables `scope.yml` names as `${VAR}` (the roles' and the targets'; a name that only an ownership token holds does not) reach it, as the file stands on disk and whether or not the human confirmed it, so they must be set where the agent runs; a `${VAR}` written only in a flow's step data does not. Any other variable of the controller is absent from `process.env` in the spec.
 A spec never prints, attaches or asserts on a credential, and never calls `context.storageState()` or writes a state file:
 it logs in with the form every time, in a helper under `specs/` if several flows need it. Another role is another flow
 (and another context): never reuse one role's session for another.

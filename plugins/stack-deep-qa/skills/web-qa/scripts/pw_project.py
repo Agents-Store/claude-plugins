@@ -24,7 +24,7 @@ reaches a file, a process or a socket whole (`import * as`, a default import, `r
 skips comments and string text; it is a small scanner, not a parser, and a lint for honest mistakes, not a boundary: a spec runs as Node on
 the controller host. What limits it is its environment, built by `spec_environment` (`PATH`, `LANG`, `LC_ALL`, `TZ`, a fresh `HOME` under
 the run's `web/home/`, `PLAYWRIGHT_BROWSERS_PATH`, the `DEEP_QA_*` names a spec reads, the `DEEP_QA_DATA_*` hand-over names, and the
-`${VAR}` names the confirmed scope references: nothing else of the controller's, and never a name only a flow's step carries), and a target you do not trust belongs on a rented Docker host. After the scan
+`${VAR}` names `scope.yml` references, as the file stands on disk, confirmed or not (on Claude Code the guard hook asks the human before any change to it; on other agents nothing asks): nothing else of the controller's, and never a name only a flow's step carries), and a target you do not trust belongs on a rented Docker host. After the scan
 `test` also refuses (exit 2, naming the file) a project whose copied files (`ASSET_FILES`, `package.json`) differ from `assets/` by SHA-256, whose
 `node_modules` is not the link to the provisioned install, that holds a link under `specs/` or a file outside `specs/`, `results/`,
 `test-results/` and `heal/`; `init` restores the copies. Before the first attempt it writes one ledger note on the web surface,
@@ -84,7 +84,7 @@ MAX_SPEC_BYTES = 2097152
 MAX_HAR_BYTES = 64 * 1024 * 1024
 MAX_SCOPE_READ = 1024 * 1024
 # the environment of the spec child (ruling C1): these names of the controller's, the few `DEEP_QA_*` names a spec reads, the hand-over
-# names under `SPEC_ENV_PREFIX`, and the `${VAR}` names the owner-confirmed scope file references; nothing else of the controller's
+# names under `SPEC_ENV_PREFIX`, and the `${VAR}` names the scope file references as it stands on disk (`pw_project.py` does not check that the owner confirmed it); nothing else of the controller's
 # environment reaches a spec. The `DEEP_QA_*` names are an allow-list, not a deny-list: the plugin's own secrets and key paths
 # (`DEEP_QA_LEASE*`, `DEEP_QA_KVM_SSH`, `DEEP_QA_MAC_SSH`, `DEEP_QA_MAC_SUDO_PASSWORD`, `DEEP_QA_SSH_KEY`, ...) never match it, and a name the
 # plugin adds later is withheld until it is listed here. Data the agent writes (a flow's steps) names nothing: it never widens the list.
@@ -765,7 +765,7 @@ def _read_scope_text(root: Path) -> str:
 
 
 def referenced_names(root: Path) -> Set[str]:
-    """The `${VAR}` names a spec may read besides the `DEEP_QA_*` ones: every name the owner-confirmed scope file references (the roles'
+    """The `${VAR}` names a spec may read besides the `DEEP_QA_*` ones: every name the scope file references as it stands on disk, whether or not the owner confirmed it (the roles'
     and the targets' own: the guard resolves the targets' from its environment and fails without them) except one that only an ownership
     token holds. Never a name that only a flow's steps carry: the flows are written by the agent, and a name taken from them would let
     the agent widen what the spec can read (`${SCW_SECRET_KEY}` in a step). Names only, never values."""

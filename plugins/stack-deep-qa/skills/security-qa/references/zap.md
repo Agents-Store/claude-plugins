@@ -91,7 +91,7 @@ insights, statistics}`: every request and response in full. `sarif-json` has the
 from `riskcode` (3 high, 2 medium, 1 low, 0 info), the CWE, the method, the route (numeric and UUID path segments become
 `{id}`), the parameter, a masked request line, header names (never values), the response status, and a masked excerpt of the
 response body (2000 characters). Cookies, the `Authorization` header and every other header value are not copied. The raw
-folder keeps the full reports with the credential fields of the roles and the target secrets hidden by value (`secrets_scrub.scrub_tree`; a role's identifier fields, `username`, `user`, `login`, `email` and `account`, stay visible unless they look like a credential, `masking.IDENTIFIER_FIELDS`); a header
+folder keeps the full reports with the credential fields of the roles and the target secrets hidden by value when they are six characters or more (`secrets_scrub.scrub_tree`, `masking.MIN_SECRET_LEN`; a shorter value is not hidden; a role's identifier fields, `username`, `user`, `login`, `email` and `account`, stay visible unless they look like a credential, `masking.IDENTIFIER_FIELDS`); a header
 secret the target never echoed is not a value the plugin knows, so treat the raw folder as sensitive.
 
 A candidate is a candidate: the same alert seen once is not a finding. It becomes one after two reproductions

@@ -24,7 +24,8 @@ flow id as `"$FLOW"`, the project root as `"$ROOT"` and the app's base URL as `"
 
 ## Before you start
 
-1. `scope.yml` validates and the human confirmed it for this run (`qa_guard.py scope validate`, then `scope confirm`);
+1. `scope.yml` validates and the human confirmed it for this run (`qa_guard.py scope validate`, then `scope confirm`; the guard asks for the confirmation before any class above `observe`,
+   and `pw_project.py` reads `scope.yml` as it stands on disk without checking it);
    the app's base URL is inside a `targets` entry of it. A wildcard host (`*.example.test`) or a network range
    reaches no browser flow (init says so on stderr, one line per skipped target): list each concrete host or url.
 2. The tools are installed. Nothing is fetched without the human's yes; ask, then pass `--yes`:

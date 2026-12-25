@@ -162,7 +162,7 @@ that was sent, the route (numeric and UUID path segments become `{id}`), the par
 masked request line, the header names, the status, and the masked raw request and raw response, each cut to 2000 characters (the
 cut comes after the masking, so a value is never cut in half). Header lines whose name says credential, cookie, key or session are
 hidden whole; the role and target secret values are hidden wherever they appear. The `curl-command` field, which repeats the
-headers, is never copied. The raw folder keeps the full file with the role and target secret values hidden by value; a cookie or
+headers, is never copied. The raw folder keeps the full file with the role and target secret values hidden by value (six characters or more, `masking.MIN_SECRET_LEN`); a cookie or
 header the target never echoed is not a value the plugin knows, so treat the raw folder as sensitive.
 
 A candidate is a candidate: a result seen once is not a finding. It becomes one after two reproductions (`findings.is_confirmed`),
