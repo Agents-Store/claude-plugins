@@ -3090,18 +3090,18 @@ class CodifyCompanions(unittest.TestCase):
 
     # ---- R2: RUNNING.md
 
-    ADMIN_TOKEN = "demo-admin-token-8842-ZZ"
+    ADMIN_TOKEN = "demo-admin-8842-ZZ"
     SCOPE = ("version: 1\nproject: demo-shop\ncapability_level: L0\nlease_budget_eur: 0\ntargets:\n  - id: local\n    kind: host\n    match: localhost\n    env: local\n"
              "    classes: [observe, mutate, active-scan]\n    rate: {rps: 5, burst: 10}\nroles:\n  - name: admin\n    token: ${QA_ADMIN_TOKEN}\n  - name: viewer\n    token: ${QA_VIEWER_TOKEN}\n")
-    LOGIN_SPEC = ("import { test, expect } from '../deep-qa-fixture';\ntest('login', async ({ page }) => {\n  await page.goto('http://127.0.0.1:41001/login');\n"
+    LOGIN_SPEC = ("import { test, expect } from '../deep-qa-fixture';\ntest('login', async ({ page }) => {\n  await page.goto('http://127.0.0.1:5000/login');\n"
                   "  await page.fill('#email', process.env.QA_BUYER_EMAIL!);\n  await page.fill('#pw', process.env['QA_BUYER_PASSWORD']!);\n  await expect(page).toHaveURL(/account/);\n});\n")
 
     def rich_run(self):
         """A run with a sandbox (two services, one pinned port, one seed file), Hurl invocations of two origins, a role-bound file, a file whose token a login made, and a spec that reads two variables and holds one origin."""
         (self.root / ".deep-qa/scope.yml").write_text(self.SCOPE)
         (self.run_dir / "env.json").write_text(json.dumps({
-            "schema": "deep-qa/env@1", "project": "qa-demo", "compose_files": ["docker-compose.yml", ".deep-qa/env/override.yml"], "services": {"web": {"3000": 41001}, "api": {"8080": 41002}},
-            "pins": {"web": {"3000": 41001}}, "seeds": [{"service": "api", "file": "seed/demo.sql", "sha256": "0" * 64}, {"service": "api", "file": ".deep-qa/env/private.sql", "sha256": "1" * 64}],
+            "schema": "deep-qa/env@1", "project": "qa-demo", "compose_files": ["docker-compose.yml", ".deep-qa/env/override.yml"], "services": {"web": {"3000": 5000}, "api": {"8080": 9000}},
+            "pins": {"web": {"3000": 5000}}, "seeds": [{"service": "api", "file": "seed/demo.sql", "sha256": "0" * 64}, {"service": "api", "file": ".deep-qa/env/private.sql", "sha256": "1" * 64}],
             "env_file": ".deep-qa/env/run.env", "started_at": "2026-12-20T10:00:00Z", "stopped_at": None}))
         self.add_flow("login", self.LOGIN_SPEC)
         self.ran(1, "orders.hurl", "GET {{base_url}}/orders\nHTTP 200\n", True)
@@ -3137,8 +3137,8 @@ class CodifyCompanions(unittest.TestCase):
     def test_running_md_names_every_hurl_origin_role_class_and_the_variables_it_was_run_with(self):
         text = self.write_rich()
         self.assertIn('hurl --test --variable base_url="${BASE_URL}" tests/hurl/deep-qa/orders.hurl', text)
-        self.assertIn("# orders.hurl: origin in the run: http://127.0.0.1:41001 (sandbox service web, port 3000); guard class: observe", text)
-        self.assertIn("# report.hurl: origin in the run: http://127.0.0.1:41002 (sandbox service api, port 8080); guard class: observe; role: viewer", text)
+        self.assertIn("# orders.hurl: origin in the run: http://127.0.0.1:5000 (sandbox service web, port 3000); guard class: observe", text)
+        self.assertIn("# report.hurl: origin in the run: http://127.0.0.1:9000 (sandbox service api, port 8080); guard class: observe; role: viewer", text)
         self.assertIn('hurl --test --variable base_url="${BASE_URL}" --variable token="${TOKEN}" tests/hurl/deep-qa/report.hurl', text)
         self.assertIn('hurl --test --variable base_url="${BASE_URL}" --variable token="${TOKEN}" --variable tenant="${TENANT}" tests/hurl/deep-qa/admin.hurl', text)
         self.assertIn("guard class: mutate; role: admin", text)
@@ -3160,14 +3160,14 @@ class CodifyCompanions(unittest.TestCase):
     def test_running_md_says_which_service_a_literal_origin_belongs_to_and_that_it_must_change(self):
         text = self.write_rich()
         section = text.split("## Origins written into the specs")[1].split("## Dev dependencies")[0]
-        self.assertIn("`http://127.0.0.1:41001`: the sandbox's service `web`, container port 3000, pinned", section)
+        self.assertIn("`http://127.0.0.1:5000`: the sandbox's service `web`, container port 3000, pinned", section)
         self.assertIn("point at the plugin's sandbox and must be changed (or the same pins used) to run elsewhere", section)
 
     def test_running_md_gives_the_order_the_app_the_seed_observe_then_mutate_with_the_recorded_names(self):
         text = self.write_rich()
         positions = [text.index(word) for word in ("1. Start the app", "2. Seed it", "3. Run the observe-class files", "4. Run the mutate-class files")]
         self.assertEqual(positions, sorted(positions))
-        self.assertIn("sandbox.py\" up --run %s --compose docker-compose.yml --pin web:3000=41001" % RUN, text)
+        self.assertIn("sandbox.py\" up --run %s --compose docker-compose.yml --pin web:3000=5000" % RUN, text)
         self.assertIn("sandbox.py\" seed --run %s --service api --file seed/demo.sql" % RUN, text)
         observe = text.split("3. Run the observe-class files")[1].split("4. Run the mutate-class files")[0]
         mutate = text.split("4. Run the mutate-class files")[1].split("## Environment variables")[0]
@@ -3222,7 +3222,7 @@ class CodifyCompanions(unittest.TestCase):
     def test_running_md_goes_through_the_secret_check_like_every_copied_file(self):
         self.rich_run()
         self.ran(4, "leak.hurl", "GET {{base_url}}/leak\nHTTP 200\n", True)
-        (self.run_dir / "api/hurl/4/invocation.json").write_text(json.dumps({"schema": "deep-qa/api-invocation@1", "tool": "hurl", "target": "http://u:%s@127.0.0.1:41002" % self.ADMIN_TOKEN,
+        (self.run_dir / "api/hurl/4/invocation.json").write_text(json.dumps({"schema": "deep-qa/api-invocation@1", "tool": "hurl", "target": "http://u:%s@127.0.0.1:9000" % self.ADMIN_TOKEN,
                                                                            "spec": ["leak.hurl"], "paths": [], "peers": [], "role": None, "cls": "observe"}))
         with mock.patch.dict(os.environ, {"QA_ADMIN_TOKEN": self.ADMIN_TOKEN}):
             self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
@@ -3239,3 +3239,49 @@ class CodifyCompanions(unittest.TestCase):
         self.assertIn("# orders.hurl: origin in the run: not recorded: the run kept no invocation record of this file; guard class: not recorded", staged)
         self.assertGreater(staged.index("orders.hurl"), staged.index("4. Run the mutate-class files"))
         self.assertIn("hurl --test --variable base_url=\"${BASE_URL}\"", text)
+
+    # ---- R4: several MCP frameworks and no --mcp-framework is said, not skipped
+
+    def test_a_write_with_several_mcp_frameworks_and_no_flag_warns_naming_the_flag_and_the_frameworks_and_goes_on(self):
+        self.add_flow("login", ASSERTING)                                                 # a test that does get copied
+        for name, text in McpCodify.PYTHON.items():
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).write_text(text)
+        for name, text in McpCodify.TYPESCRIPT.items():
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).write_text(text)
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "servers")
+        folder = self.run_dir / "mcp/inventory"
+        folder.mkdir(parents=True)
+        fixture = json.loads((FIXTURES / "mcp/probe-tools.json").read_text())["result"]
+        (folder / "tools.json").write_text(json.dumps({"schema": "deep-qa/mcp-inventory@1", "kind": "tools", "era": "legacy", "protocol_version": "2025-11-25", "tools": fixture["tools"],
+                                                       "pages": {"tools": 1}, "skipped": {}, "failures": [], "complete": True}))
+        (folder / "initialize.json").write_text(json.dumps({"schema": "deep-qa/mcp-inventory@1", "kind": "initialize", "era": "legacy", "protocol_version": "2025-11-25", "spec_revision": "2025-11-25"}))
+        (self.run_dir / "mcp/endpoint.json").write_text(json.dumps({"schema": "deep-qa/mcp-endpoint@1", "url": "http://%s:%d/mcp" % ("127.0.0" + ".1", 6280), "transport": "stdio",
+                                                                      "container": "qa-%s-mcp" % RUN, "target": "mcp:demo-server", "upstream": "legacy"}))
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)                         # it goes on with the tests it has
+        for word in ("warning", "--mcp-framework", "mcp-python", "mcp-ts"):
+            self.assertIn(word, self.err, word)
+        printed = json.loads(self.out)
+        self.assertEqual(len(printed["warnings"]), 1)
+        for word in ("--mcp-framework", "mcp-python", "mcp-ts"):
+            self.assertIn(word, printed["warnings"][0], word)
+        self.assertIn("tests/e2e/deep-qa/specs/login.spec.ts", self.committed())
+        text = git(self.root, "show", "deep-qa/%s:deep-qa/RUNNING.md" % RUN)                              # and RUNNING.md repeats it
+        section = text.split("## What was not generated, and why")[1]
+        for word in ("`mcp`", "--mcp-framework", "mcp-python", "mcp-ts"):
+            self.assertIn(word, section, word)
+        self.assertNotIn("`mcp`: nothing was generated", section)                                         # one line for it, not two
+
+    def test_with_the_flag_given_or_one_framework_there_is_no_warning(self):
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertNotIn("warning", self.err)
+        self.assertEqual(json.loads(self.out)["warnings"], [])
+
+    def test_a_go_server_is_not_the_several_frameworks_case_and_has_no_warning_but_a_line_of_its_own(self):
+        plan = {"mcp": {"unsupported": [{"target": "mcp:demo", "reason": "a Go server has no in-process test client"}]}}
+        self.assertIsNone(codify.mcp_warning(plan))
+        self.assertIsNone(codify.mcp_warning({"mcp": {"unsupported": []}}))
+        again = {"mcp": {"unsupported": [{"target": "mcp:demo", "reason": "the project holds MCP servers in several frameworks (mcp-python, mcp-ts): name one with --mcp-framework"}]}}
+        self.assertIn("mcp-python, mcp-ts", codify.mcp_warning(again))

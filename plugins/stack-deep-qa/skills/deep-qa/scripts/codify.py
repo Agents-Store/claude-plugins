@@ -22,7 +22,8 @@ result that names it says it passed, with the SHA-256 that was generated (`_pass
 bats trio (nothing is vendored into the project); `BATS_LIB_PATH` names where the libraries are. Telegram: for a bot whose framework seam tests `tg_cmd.py seams` ran (`runs/<run>/telegram/seams/<n>/result.json`), `plan`
 regenerates each file from its fixed template and the values that run kept (`tg_gen.build`: every value a JSON literal, no free text) and copies it into the project's own test folder (`tests/deep_qa/test_tg_<framework>_<case>.py`
 or `tests/deep-qa/tg-<framework>-<case>.test.ts`) **only when the newest result that names it says it passed and the SHA-256 it ran is the one regenerated now**; the dev dependency (pytest, or Node 22.18 or later) is
-printed in `dev_dependencies` and nothing is vendored. A file that did not pass, a template that changed since the run and a result that cannot be read are listed in `plan["telegram"]`. A web flow with no `spec` takes `specs/<flow id>.spec.ts` (the runner's rule, `web_spec`) and is copied only when its newest `web/project/results/<flow>-<n>.json` passed; `plan["web"]["not_passed"]` lists the others. `--dir DIR` (`plan` and `write`)
+printed in `dev_dependencies` and nothing is vendored. A file that did not pass, a template that changed since the run and a result that cannot be read are listed in `plan["telegram"]`. A web flow with no `spec` takes `specs/<flow id>.spec.ts` (the runner's rule, `web_spec`) and is copied only when its newest `web/project/results/<flow>-<n>.json` passed; `plan["web"]["not_passed"]` lists the others. Beside the copied tests `write` also adds two generated files, both checked like every copied file and never over a file the project has: `<test dir>/deep-qa/playwright.deep-qa.config.ts` (when a spec is copied) and `deep-qa/RUNNING.md`
+(how to run the branch, from what the run recorded: names only). `plan["web"]["smoke"]` lists the copied specs with no assertion, and `write` warns on standard error (and in `warnings`) when several MCP frameworks were found and `--mcp-framework` was not given. `--dir DIR` (`plan` and `write`)
 reads a run pulled back from a leased machine (checked as `pilot.py --dir` is; never written; no ledger entry, `.deep-qa/codify/<run>.json` records the files instead), and `--mcp-framework NAME` names the MCP framework of a project that holds several.
 Exit codes: 0 ok, 1 git or the ledger failed after the checks (branch and worktree stay),
 2 usage, 3 needs `--yes`, 4 refused or nothing to codify, 5 unreadable state.
@@ -128,6 +129,11 @@ def _say(obj: object) -> None:
 
 def _git(root: Path, *args: str, timeout: float = 120.0) -> Tuple[int, str, str]:
     return RUNNER(["git", *args], cwd=str(root), timeout=timeout)
+
+
+def _warn(text: str) -> None:
+    """One warning line on stderr (standard output is the JSON the caller reads)."""
+    sys.stderr.write("codify: warning: %s\n" % mask_text(text)[:600])
 
 
 def _brief(text: str) -> str:
@@ -1459,7 +1465,7 @@ def _source(root: Path, run_id: str, folder: Optional[str]) -> Tuple[Path, bool]
 
 
 def plan(root: Path, run_id: str, folder: Optional[str] = None, mcp_framework: Optional[str] = None, mcp_server: Optional[str] = None) -> dict:
-    """What `write` would do: `{branch, worktree, files: [{src, dst}], dev_dependencies, skipped, refused, mcp: {unsupported, notes}, bats: {candidates, passed, not_passed, dropped, notes}, telegram: {passed, not_passed, notes}}`. `src` is
+    """What `write` would do: `{branch, worktree, files: [{src, dst}], dev_dependencies, skipped, refused, web: {not_passed, smoke}, hurl: {notes}, warnings, mcp: {unsupported, notes}, bats: {candidates, passed, not_passed, dropped, notes}, telegram: {passed, not_passed, notes}}`. `src` is
     relative to the run folder, `dst` to the project root; a Maestro file's entry also holds the `sha256` of the bytes that were checked, a flow's its `surface`. `refused` lists the Maestro flows that passed
     and were not copied, each `{flow, reason}`, and every file `refusal` turns down (with the specs that import a refused helper), each `{file, reason}`. Raises Exit(2) for a run that does not exist. `folder` is the run folder of `--dir` (see `_source`); the plan then has `pulled`, that folder."""
     return _plan(Path(root), run_id, folder, mcp_framework, mcp_server)[0]
@@ -1847,7 +1853,7 @@ def _keep_existing_companions(root: Path, files: List[Dict[str, str]], warnings:
     for item in [f for f in files if _is_companion(f) and f["dst"] in names]:
         files.remove(item)
         warnings.append("%s is already in the project: it is kept as it is and not written again" % mask_text(item["dst"]))
-        sys.stderr.write("codify: warning: %s\n" % warnings[-1])
+        _warn(warnings[-1])
 
 
 def _check_destinations(root: Path, files: Sequence[Dict[str, str]]) -> None:
@@ -1993,6 +1999,8 @@ def cmd_write(args: argparse.Namespace) -> int:
                    + (" (%d bats file(s) are staged and wait for `cli_cmd.py regress`: only a file that passed counts)" % len(waiting) if waiting else ""))
     if len(files) > MAX_FILES:
         raise Exit(4, "%d files is more than the %d codify copies at once" % (len(files), MAX_FILES))
+    for line in result["warnings"]:                  # said before the consent question, so the human sees what the branch will not hold
+        _warn(line)
     for item in files:                      # whatever flows.json or a report held, nothing leaves the run or the worktree
         if not (_clean_rel(item["src"]) and _clean_rel(item["dst"])):
             raise Exit(4, "refused: %s is not a plain relative path" % mask_text(repr(item["dst"]))[:100])
