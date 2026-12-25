@@ -1203,6 +1203,23 @@ def _entropy(text: str) -> float:
     return -sum(n / len(text) * math.log2(n / len(text)) for n in counts.values())
 
 
+MAX_WORD_CHARS = 12
+MAX_PART_CHARS = 16                       # a part of this length or more is not a word a person strung together
+
+
+def _is_word(part: str) -> bool:
+    """A short lowercase alphabetic part: `secret`, `token`, `test`. A random alphabetic run (`AbCdEf...`) is not one, however alphabetic it is."""
+    return 0 < len(part) <= MAX_WORD_CHARS and part.isascii() and part.isalpha() and part.islower()
+
+
+def _is_random_part(part: str) -> bool:
+    """A part that mixes letters and digits and is spread over many characters (`4eC39HqLyjWDarjtT1zdp7dc`), or a long run of mixed case: what a service issues."""
+    if len(part) < 8:
+        return False
+    mixed = re.search(r"[0-9]", part) is not None and re.search(r"[A-Za-z]", part) is not None
+    return mixed and _entropy(part) >= MIN_ISSUED_ENTROPY
+
+
 def looks_issued(value: str) -> bool:
     """Whether a string reads as a credential somebody issued rather than one a person wrote for a test: a JWT (three base64url segments), a hex run of 32 or more, a base64 run of 32 or more with letters of both cases and
     digits, or at least `MIN_ISSUED_CHARS` characters of one token alphabet with a letter, a digit and an entropy of `MIN_ISSUED_ENTROPY` bits a character. A short word, a phrase, words joined by `-`, `_` or `.`, a UUID and a
@@ -1219,7 +1236,10 @@ def looks_issued(value: str) -> bool:
     if _BASE64_RUN_RE.fullmatch(value) and has_digit and re.search(r"[a-z]", value) and re.search(r"[A-Z]", value):
         return True
     parts = re.split(r"[-_.]", value)
-    if len(parts) >= 3 and 2 * sum(part.isalpha() for part in parts) >= len(parts):          # `secret-token-for-test-1234`: words a person strung together
+    words = [part for part in parts if _is_word(part)]
+    if any(len(part) >= MAX_PART_CHARS or (part not in words and _is_random_part(part)) for part in parts):          # `sk_live_<24 random>`: a long or high-entropy part is the issued one, whatever words stand beside it
+        return True
+    if len(parts) >= 3 and 2 * len(words) >= len(parts):          # `secret-token-for-test-1234`: words a person strung together
         return False
     return has_digit and has_letter and _entropy(value) >= MIN_ISSUED_ENTROPY
 

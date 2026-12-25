@@ -2722,6 +2722,11 @@ class McpServerLookup(unittest.TestCase):
 DEMO_HEX = "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432"                                         # 40 characters
 DEMO_JWT = ".".join(("eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiJkZW1vLXVzZXIifQ", "c2lnbmF0dXJlLWRlbW8tb25seQ"))
 DEMO_ISSUED = "ab12cd34" + "ef56gh78ij90kl"
+DEMO_PREFIXED = (                                                                              # a service prefix, then a random run: built from parts so no file holds the whole shape
+    "_".join(("sk", "live", "4eC39Hq" + "LyjWDarjtT1zdp7dc")),
+    "_".join(("sk", "test", "51H8abcd" + "EfGhIjKlMnOp")),
+    "-".join(("xoxb", "1234567890", "0987654321", "AbCdEfGh" + "IjKlMnOpQrStUvWx")),
+)
 DEMO_KEY_BLOCK = "-----BEGIN " + "PRIVATE KEY-----\nZGVtbw==\n-----END " + "PRIVATE KEY-----\n"
 PILOT_SHAPES = """export async function openMiniApp(page: any, tokenVar: string) {
   const token = process.env[tokenVar]!;
@@ -2806,6 +2811,19 @@ class RefusedFiles(unittest.TestCase):
     def test_every_shape_of_the_pilot_files_is_written(self):
         for name, text in CODE_SHAPES_THAT_ARE_WRITTEN:
             self.assertIsNone(self.refusal(name, text), text)
+
+    def test_a_service_prefix_with_a_random_part_is_refused_the_words_around_it_do_not_excuse_it(self):
+        for value in DEMO_PREFIXED:
+            for text in ("const apiKey = '%s';\n" % value, "const o = { secret: '%s' };\n" % value, "const token = '%s';\n" % value):
+                for name in ("a.spec.ts", "a.py"):
+                    why = self.refusal(name, text)
+                    self.assertIsNotNone(why, (name, text))
+                    self.assertNotIn(value, why)
+
+    def test_words_strung_together_with_a_number_are_still_written(self):
+        for value in ("secret-token-for-test-1234", "checkout_flow_with_discount_code_2", "correct-horse-battery-staple-1", "my.demo.password.for.the.test.suite.7"):
+            self.assertFalse(codify.looks_issued(value), value)
+            self.assertIsNone(self.refusal("a.spec.ts", "const password = '%s';\n" % value), value)
 
     def test_a_value_of_the_projects_secrets_is_refused_in_any_file(self):
         for name in ("a.spec.ts", "a.hurl", "a.yaml", "notes.txt"):
