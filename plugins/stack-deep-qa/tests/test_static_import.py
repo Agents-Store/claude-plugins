@@ -390,6 +390,102 @@ class PilotGaps(unittest.TestCase):
         replaced = self.cli("candidates", "--run", RUN, "--replace")
         self.assertNotIn("nothing was lost", replaced.stderr)
 
+    TRIVY_MESSAGE = ("Package: demo-lib\nInstalled Version: 1.0.0\nVulnerability CVE-2099-0001\nSeverity: HIGH\nFixed Version: 1.0.1\n"
+                     "Link: [CVE-2099-0001](https://docs.example.test/nvd/cve-2099-0001)")
+    OSV_MESSAGE = "Package 'demo-lib@1.0.0' is vulnerable to 'GHSA-xxxx-xxxx-xxxx' (also known as 'CVE-2099-0001')."
+
+    def test_a_dependency_candidate_names_the_package_and_the_fix(self):
+        rules = [{"id": "CVE-2099-0001", "shortDescription": {"text": "A demo advisory. It has a second sentence."}}]
+        self.put("trivy", sarif([{"rule": "CVE-2099-0001", "level": "error", "message": self.TRIVY_MESSAGE, "uri": "package-lock.json", "line": 14}], rules))
+        (c,) = static_import.candidates(self.run_dir)["candidates"]
+        self.assertEqual(c["title"], "demo-lib@1.0.0: CVE-2099-0001")
+        self.assertEqual((c["package"], c["version"], c["fixed_version"]), ("demo-lib", "1.0.0", "1.0.1"))
+        self.assertIn("1.0.1", c["expected"])
+        self.assertEqual(c["expected"], "Upgrade demo-lib to 1.0.1 or later")
+        self.assertEqual(c["actual"], "A demo advisory.")                                     # the first sentence of the rule's own text
+        self.assertEqual(c["id"], "SEC-d7e61481")                                              # the id of this input before the change
+        findings.normalize(findings.from_candidate(c, confidence="medium", oracle_level=1, reproductions=1))
+        kept = findings.from_candidate(c, confidence="medium", oracle_level=1, reproductions=1)
+        self.assertEqual(kept["expected"], c["expected"])
+        for bookkeeping in ("package", "version", "fixed_version"):
+            self.assertNotIn(bookkeeping, kept)
+
+    def test_an_osv_message_gives_the_same_package_and_version(self):
+        self.put("osv-scanner", sarif([{"rule": "GHSA-xxxx-xxxx-xxxx", "message": self.OSV_MESSAGE, "uri": "file:///src/package-lock.json"}]))
+        (c,) = static_import.candidates(self.run_dir)["candidates"]
+        self.assertEqual(c["title"], "demo-lib@1.0.0: GHSA-xxxx-xxxx-xxxx")
+        self.assertEqual((c["package"], c["version"]), ("demo-lib", "1.0.0"))
+        self.assertNotIn("fixed_version", c)
+        self.assertNotIn("expected", c)                                                         # no fixed version given: nothing to promise
+        self.assertEqual(c["id"], "SEC-c8d7cc93")
+        self.put("osv-scanner", sarif([{"rule": "GHSA-yyyy-yyyy-yyyy", "message": "Package '@demo/scoped-lib@2.0.0-rc.1' is vulnerable to 'GHSA-yyyy-yyyy-yyyy'."}]))
+        (scoped,) = static_import.candidates(self.run_dir)["candidates"]
+        self.assertEqual((scoped["package"], scoped["version"]), ("@demo/scoped-lib", "2.0.0-rc.1"))
+
+    def test_a_message_of_another_shape_keeps_the_old_title(self):
+        self.put("osv-scanner", sarif([{"rule": "CVE-2099-0009", "message": "something the scanner says in its own words"}]))
+        (c,) = static_import.candidates(self.run_dir)["candidates"]
+        self.assertEqual((c["title"], c["actual"]), ("something the scanner says in its own words",) * 2)
+        for key in ("package", "version", "fixed_version", "expected"):
+            self.assertNotIn(key, c)
+
+    def test_a_dockerfile_candidate_is_titled_by_its_rule(self):
+        message = ("Artifact: Dockerfile\nType: dockerfile\nVulnerability DS-0002\nSeverity: HIGH\n"
+                   "Message: Specify at least 1 USER command in Dockerfile with non-root user as argument\nLink: https://docs.example.test/ds-0002")
+        rules = [{"id": "DS-0002", "shortDescription": {"text": "Image user should not be root"}}]
+        self.put("trivy", sarif([{"rule": "DS-0002", "level": "error", "message": message, "uri": "Dockerfile", "line": 1}], rules))
+        (c,) = static_import.candidates(self.run_dir)["candidates"]
+        self.assertEqual((c["oracle"], c["title"]), ("iac", "DS-0002: Image user should not be root"))
+        self.assertIn("Specify at least 1 USER command", c["actual"])                           # the message stays in `actual`
+        self.assertEqual(c["location"], {"file": "Dockerfile", "line": 1})
+        self.assertEqual(c["id"], "SEC-d466d1dc")
+        self.put("trivy", sarif([{"rule": "DS-0002", "level": "error", "message": message, "uri": "Dockerfile", "line": 1}]))      # no short description: the Message line
+        (second,) = static_import.candidates(self.run_dir)["candidates"]
+        self.assertEqual(second["title"], "DS-0002: Specify at least 1 USER command in Dockerfile with non-root user as argument")
+        self.put("trivy", sarif([{"rule": "DS-0002", "level": "error", "message": "no fields at all", "uri": "Dockerfile", "line": 1}]))
+        (third,) = static_import.candidates(self.run_dir)["candidates"]
+        self.assertEqual(third["title"], "DS-0002")                                              # nothing better than the id: it is not said twice
+        self.put("trivy", sarif([{"rule": "DS-0002", "level": "error", "message": "m", "uri": "Dockerfile", "line": 1}],
+                                [{"id": "DS-0002", "shortDescription": {"text": "x" * 300}}]))
+        (long_one,) = static_import.candidates(self.run_dir)["candidates"]
+        self.assertEqual(long_one["title"], "DS-0002: " + "x" * 100)
+
+    def two_scanners(self, osv_rule="GHSA-xxxx-xxxx-xxxx", osv_message=None, trivy_message=None, trivy_version="1.0.0", package="demo-lib"):
+        self.put("osv-scanner", sarif([{"rule": osv_rule, "level": "warning", "message": osv_message or self.OSV_MESSAGE, "uri": "file:///src/package-lock.json"}]))
+        trivy = (trivy_message or self.TRIVY_MESSAGE).replace("demo-lib", package).replace("Installed Version: 1.0.0", "Installed Version: " + trivy_version)
+        self.put("trivy", sarif([{"rule": "CVE-2099-0001", "level": "error", "message": trivy, "uri": "package-lock.json", "line": 14}]))
+        return static_import.candidates(self.run_dir)
+
+    def test_one_advisory_from_two_scanners_is_one_candidate(self):
+        out = self.two_scanners()
+        (c,) = out["candidates"]
+        self.assertEqual(out["merged"], 1)
+        self.assertEqual((c["tool"], c["severity"]), ("trivy", "high"))                        # the first by severity, the higher one
+        self.assertEqual(c["also_reported_by"], ["osv-scanner"])
+        self.assertEqual(c["advisory_ids"], ["CVE-2099-0001", "GHSA-xxxx-xxxx-xxxx"])
+        self.assertEqual((out["skipped"], out["over_limit"]), (0, 0))
+        self.assertEqual(c["id"], "SEC-d7e61481")                                              # the kept candidate keeps its id
+        plain = self.two_scanners(osv_rule="CVE-2099-0001", osv_message="Package 'demo-lib@1.0.0' is vulnerable to 'cve-2099-0001'.")      # one id, spelled alike in any case
+        self.assertEqual((len(plain["candidates"]), plain["merged"]), (1, 1))
+        self.assertEqual(plain["candidates"][0]["advisory_ids"], ["CVE-2099-0001"])
+
+    def test_advisories_of_other_packages_or_versions_or_ids_are_not_merged(self):
+        for kwargs in ({"package": "other-lib", "osv_message": self.OSV_MESSAGE}, {"trivy_version": "2.0.0"},
+                       {"osv_rule": "GHSA-zzzz-zzzz-zzzz", "osv_message": "Package 'demo-lib@1.0.0' is vulnerable to 'GHSA-zzzz-zzzz-zzzz'."}):
+            with self.subTest(kwargs=kwargs):
+                out = self.two_scanners(**kwargs)
+                self.assertEqual((len(out["candidates"]), "merged" in out), (2, False), kwargs)
+                for c in out["candidates"]:
+                    self.assertNotIn("also_reported_by", c)
+
+    def test_the_cap_counts_the_merged_list(self):
+        self.two_scanners()
+        self.put("opengrep", sarif([{"rule": "r%d" % n, "level": "note"} for n in range(2)]))
+        with mock.patch.object(static_import, "MAX_CANDIDATES", 2):
+            out = static_import.candidates(self.run_dir)
+        self.assertEqual((len(out["candidates"]), out["over_limit"], out["merged"]), (2, 1, 1))        # 4 results, 3 candidates after merging, 1 over the cap of 2
+        self.assertEqual(out["over_limit_by_severity"], {"low": 1})
+
 
 class Mobile(unittest.TestCase):
     """Plan 4 task 12: mobsfscan's SARIF and MobSF's reduced report as `SEC-` candidates."""

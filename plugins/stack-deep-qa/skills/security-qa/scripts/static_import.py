@@ -10,6 +10,10 @@ signature), `tool`, `oracle_level` 1 and `reproductions` `{"passed": 1, "attempt
 names one in its properties or its help, and a MobSF rule that names one in its metadata): a secret value never takes part in it, and a secret candidate's title is the rule's name, never
 the scanner's message, which some scanners fill with the match. A found secret is at least `high`.
 
+A dependency candidate (`sca`) whose message names its package (Trivy's `Package:` lines, OSV-Scanner's `Package 'NAME@V' is vulnerable to 'ID'`) is titled `NAME@V: <advisory id>` and carries `package`, `version`
+and `fixed_version` (they stay out of findings, which keep `findings.CANDIDATE_FIELDS` only), and `expected` names the upgrade. Candidates of OSV-Scanner and Trivy that name the same package, version and file and share an advisory id
+(compared case-insensitively) are one: the first by severity keeps its id and gains `also_reported_by` and `advisory_ids`, and `merged` counts the folded ones. A Trivy misconfiguration is titled by its rule's name.
+
 A build made with `build_app.py --cleartext-sandbox` carries a test patch (`runs/<run>/mobile/build.json`, `test_patches` holding `cleartext-loopback`, and the `sha256` of the APK). The patch adds a
 network security config with a cleartext domain-config for loopback hosts, so the two MobSF rows it causes (`manifest_analysis.has_network_security` and a `network_security` row about clear text whose
 scope is a loopback host) are written with severity `info` and a title and text that start `Introduced by the test build (cleartext-loopback):`, never `high`, and the result names the patches in
@@ -78,6 +82,16 @@ _IAC_RULE = re.compile(r"(?:AVD-|DS-?[0-9]|KSV-?[0-9])")     # `DS-0002` (Trivy 
 # Opengrep names a rule after the config path it was given (`rules.dq-python-pickle-load` for `/rules/dq-python-pickle-load.json`)
 _OWN_RULE = re.compile(r"(?:[A-Za-z0-9_-]+\.)+(dq-[A-Za-z0-9-]+)")
 _SPACE = re.compile(r"\s+")
+# the dependency scanners' own message shapes: Trivy writes one `Name: value` line per field, OSV-Scanner one sentence
+_TRIVY_LINE = {name: re.compile(pattern, re.M) for name, pattern in (
+    ("package", r"^Package:[ \t]*(\S[^\n]*?)[ \t]*$"), ("version", r"^Installed Version:[ \t]*(\S[^\n]*?)[ \t]*$"),
+    ("fixed", r"^Fixed Version:[ \t]*(\S[^\n]*?)[ \t]*$"), ("advisory", r"^Vulnerability(?:[ \t]+ID:?)?[ \t]+(\S+)[ \t]*$"),
+    ("message", r"^Message:[ \t]*(\S[^\n]*?)[ \t]*$"))}
+_OSV_SENTENCE = re.compile(r"Package '([^']+)@([^'@]+)' is vulnerable to '([^']+)'(?: \(also known as ([^)]*)\))?")
+_QUOTED = re.compile(r"'([^']+)'")
+_ADVISORY_ID = re.compile(r"(?<![A-Za-z0-9])(?:CVE-[0-9]{4}-[0-9]{4,}|GHSA(?:-[0-9a-z]{4}){3})(?![A-Za-z0-9])", re.I | re.ASCII)
+ADVISORY_TOOLS = ("osv-scanner", "trivy")                    # the two dependency scanners whose reports of one advisory are merged
+MAX_ADVISORY_IDS = 10
 
 
 class Exit(Exception):
@@ -181,6 +195,38 @@ def relative_path(uri: str) -> str:
     return "/".join(s for s in text.split("/") if s not in ("", ".", ".."))
 
 
+def _norm_id(text: str) -> str:
+    """An advisory id as it is compared and shown: `CVE-` ids in upper case, `GHSA-` ids with the lower-case rest GitHub issues them with."""
+    text = text.strip()
+    return "GHSA-" + text[5:].lower() if text.upper().startswith("GHSA-") else text.upper()
+
+
+def _advisory(tool: str, message: str) -> Optional[Dict[str, Any]]:
+    """What a dependency scanner's result message says about the advisory: `{package, version, fixed (or None), advisory (the id it names, or None), ids}` (`ids`: every advisory id the
+    message names, normalised, in order), read from Trivy's `Package:`, `Installed Version:`, `Fixed Version:` and `Vulnerability` lines or OSV-Scanner's `Package 'NAME@V' is vulnerable to 'ID'
+    (also known as 'ID2')`. None for any other message, or when the package or its version is not there: the caller then keeps the scanner's own text."""
+    if tool == "trivy":
+        found = {name: (pattern.search(message).group(1) if pattern.search(message) else None) for name, pattern in _TRIVY_LINE.items()}
+        if not found["package"] or not found["version"]:
+            return None
+        package, version, fixed, advisory = found["package"], found["version"], found["fixed"], found["advisory"]
+        named = [advisory] if advisory else []
+    elif tool == "osv-scanner":
+        sentence = _OSV_SENTENCE.search(message)
+        if sentence is None:
+            return None
+        package, version, advisory, fixed = sentence.group(1), sentence.group(2), sentence.group(3), None
+        named = [advisory] + _QUOTED.findall(sentence.group(4) or "")
+    else:
+        return None
+    ids: List[str] = []
+    for text in named + _ADVISORY_ID.findall(message):
+        text = _norm_id(_clip(text, 60))
+        if text and text not in ids:
+            ids.append(text)
+    return {"package": package, "version": version, "fixed": fixed, "advisory": advisory, "ids": ids}
+
+
 def _read_regular(path: Path) -> Optional[bytes]:
     """The bytes of a regular file that is not a link, at most `file_bytes` of them; None otherwise."""
     try:
@@ -204,11 +250,13 @@ class _Builder:
         self.found: Dict[str, Dict[str, Any]] = {}
         self.invalid = 0
         self.over = 0
+        self.merged = 0                                      # dependency candidates folded into another scanner's report of the same advisory
+        self.advisories: Dict[str, List[str]] = {}           # candidate id -> the advisory ids its result named (kept for the merge only: never written)
         self.over_by_severity: Dict[str, int] = {}              # the candidates the cap dropped, by severity (a result beyond `results_per_file` is in `over` only: it was never read)
         self.scanned = ""                                    # the sha256 of the file MobSF scanned, as `mobsec_cmd.py mobsf` recorded it ("" when the evidence has none)
 
     def add(self, tool: str, rule_id: str, file: str, line: Optional[int], *, severity: str, message: str,
-            cwe: Optional[str], mastg: Optional[str] = None) -> None:
+            cwe: Optional[str], mastg: Optional[str] = None, summary: str = "") -> None:
         oracle = oracle_of(tool, rule_id)
         secret = oracle == "secrets"
         if secret and SEVERITY_RANK[severity] > SEVERITY_RANK["high"]:
@@ -231,6 +279,13 @@ class _Builder:
             "oracle_level": 1, "reproductions": {"passed": 1, "attempts": 1}}
         if not secret:
             fields["actual"] = _clip(message, TEXT_CHARS) or shown
+        if oracle == "sca":
+            self._describe_package(fields, tool, shown, message, summary)
+        elif oracle == "iac" and tool == "trivy":
+            # Trivy reports line 1 for a Dockerfile misconfiguration whatever the instruction: the location stays what the scanner gives. The title is the rule's name, not the scanner's message.
+            said = _TRIVY_LINE["message"].search(message)
+            text = _clip(summary or (said.group(1) if said else "") or shown, 100)
+            fields["title"] = shown if text == shown else "%s: %s" % (shown, text)
         if cwe:
             fields["cwe"] = cwe
         location: Dict[str, Any] = {}
@@ -247,7 +302,61 @@ class _Builder:
             return
         self.found[cid] = fields
 
+    def _describe_package(self, fields: Dict[str, Any], tool: str, shown: str, message: str, summary: str) -> None:
+        """A dependency candidate names its package, installed and fixed version and advisory, when the scanner's message does: the title is `NAME@V: <advisory id>`, `expected` the upgrade, `actual` the
+        advisory's first sentence (the rule's own short description). A message of another shape changes nothing."""
+        advisory = _advisory(tool, message)
+        if advisory is None:
+            return
+        fields["package"], fields["version"] = _clip(advisory["package"], 100), _clip(advisory["version"], 100)
+        fields["title"] = _clip("%s@%s: %s" % (fields["package"], fields["version"], advisory["advisory"] or shown), TITLE_CHARS)
+        if advisory["fixed"]:
+            fields["fixed_version"] = _clip(advisory["fixed"], 100)
+            fields["expected"] = _clip("Upgrade %s to %s or later" % (fields["package"], fields["fixed_version"]), TEXT_CHARS)
+        if summary:
+            fields["actual"] = _clip(re.split(r"(?<=[.!?])\s", summary.strip(), maxsplit=1)[0], TEXT_CHARS) or fields["actual"]
+        self.advisories[fields["id"]] = list(dict.fromkeys([_norm_id(_clip(shown, 60))] + advisory["ids"]))
+
+    def _merge_advisories(self) -> None:
+        """One advisory that both dependency scanners report (a GHSA id from one, a CVE id from the other) is one candidate: those of `ADVISORY_TOOLS` that name the same package, version and file
+        and share an advisory id are folded into the first of them by severity, then tool order, which keeps its id and gains `also_reported_by` and `advisory_ids`."""
+        groups: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
+        for candidate in self.found.values():
+            if candidate["tool"] in ADVISORY_TOOLS and candidate["id"] in self.advisories and candidate.get("package") and candidate.get("version"):
+                groups.setdefault((candidate["package"], candidate["version"], candidate["route"]), []).append(candidate)
+        for members in groups.values():
+            members.sort(key=lambda c: (SEVERITY_RANK[c["severity"]], c["tool"], c["signature"]))
+            ids = [set(self.advisories[m["id"]]) for m in members]
+            root = list(range(len(members)))
+
+            def find(i: int) -> int:
+                while root[i] != i:
+                    root[i] = root[root[i]]
+                    i = root[i]
+                return i
+
+            for i in range(len(members)):
+                for j in range(i + 1, len(members)):
+                    if members[i]["tool"] != members[j]["tool"] and ids[i] & ids[j]:
+                        root[find(j)] = find(i)
+            parts: Dict[int, List[int]] = {}
+            for i in range(len(members)):
+                parts.setdefault(find(i), []).append(i)
+            for part in parts.values():
+                if len(part) < 2:
+                    continue
+                kept = members[min(part)]
+                others = [members[i] for i in sorted(part) if members[i] is not kept]
+                reported_by = sorted({o["tool"] for o in others} - {kept["tool"]})
+                if reported_by:
+                    kept["also_reported_by"] = reported_by
+                kept["advisory_ids"] = sorted(set().union(*(ids[i] for i in part)))[:MAX_ADVISORY_IDS]
+                for other in others:
+                    del self.found[other["id"]]
+                    self.merged += 1
+
     def build(self) -> List[Dict[str, Any]]:
+        self._merge_advisories()
         ordered = sorted(self.found.values(), key=lambda c: (SEVERITY_RANK[c["severity"]], c["tool"], c["signature"]))
         self.over += max(0, len(ordered) - MAX_CANDIDATES)
         for dropped in ordered[MAX_CANDIDATES:]:
@@ -304,7 +413,8 @@ def _read_sarif(builder: _Builder, tool: str, data: bytes) -> None:
                                    else None)
             builder.add(tool, rule_id, relative_path(uri) if isinstance(uri, str) else "", line if line and line > 0 else None,
                         severity=severity_of(result, rule), message=_str(_dict(result.get("message")).get("text")),
-                        cwe=cwe, mastg=mastg_of(_properties(rule), _dict(rule.get("help")).get("text")))
+                        cwe=cwe, mastg=mastg_of(_properties(rule), _dict(rule.get("help")).get("text")),
+                        summary=_str(_dict(rule.get("shortDescription")).get("text")))
 
 
 def _read_mobsf(builder: _Builder, data: bytes) -> None:
@@ -465,6 +575,8 @@ def _candidates(run_dir: Path) -> dict:
         patches = []
     built = builder.build()
     result = {"candidates": built, "skipped": skipped + builder.invalid, "files": files, "over_limit": builder.over}
+    if builder.merged:
+        result["merged"] = builder.merged
     if builder.over_by_severity:
         result["over_limit_by_severity"] = {name: builder.over_by_severity[name] for name in findings.SEVERITIES if name in builder.over_by_severity}
     if patches:
@@ -496,6 +608,7 @@ def cmd_candidates(args: argparse.Namespace) -> int:
     write_json_atomic(out, result)
     summary = {"out": str(out), "candidates": len(result["candidates"]), "skipped": result["skipped"],
                "files": result["files"], "over_limit": result["over_limit"]}
+    summary["merged"] = result.get("merged", 0)
     if "over_limit_by_severity" in result:
         summary["over_limit_by_severity"] = result["over_limit_by_severity"]
     summary.update({key: settled[key] for key in ("already_listed", "kept_from_earlier", "replaced")})

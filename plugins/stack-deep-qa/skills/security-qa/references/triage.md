@@ -19,8 +19,13 @@ under tests/ and never deployed"). A reason is masked before it is saved, but ne
 - `sast` (Opengrep): follow the value. A `shell=True` call with a constant string is `reject`; one that takes a request
   field is `accept`. Our rules are listed in [rules](rules.md).
 - `sca` (OSV-Scanner, Trivy): a vulnerable package that the app never loads (a build tool, a test dependency) is `known`
-  or `reject`, with the reason. A fix version in the advisory is worth a line in the finding's `expected`.
-- `iac` (zizmor, Trivy misconfiguration): a workflow or Dockerfile weakness counts when the file is used. Read the
+  or `reject`, with the reason. The candidate carries `package`, `version` and, when the scanner gives one, `fixed_version`, its
+  title is `NAME@VERSION: <advisory id>` and its `expected` is the upgrade; the SARIF in `evidence/security/<tool>/` holds the
+  full advisory. One advisory that both scanners report (a GHSA id from one, a CVE id from the other) is one candidate: it
+  names the other scanner in `also_reported_by` and every id in `advisory_ids`, and the summary's `merged` counts the folded
+  ones.
+- `iac` (zizmor, Trivy misconfiguration): a Trivy candidate is titled `<rule id>: <the rule's name>`; Trivy reports line 1 for a
+  Dockerfile misconfiguration whatever the instruction, so find the instruction in the file. A workflow or Dockerfile weakness counts when the file is used. Read the
   workflow trigger before you accept a template injection: a `push` to a protected branch is not an attacker.
 - `secrets` (Betterleaks, TruffleHog): a placeholder, a documented example key or a test credential is `reject`
   ("demo value"). Anything that looks issued is `accept`, with severity `high` or more.
@@ -40,4 +45,6 @@ The scanners can quote the secret; the importer never does.
 ## Limits
 
 `skipped` counts files and lines the importer could not read; `over_limit` counts results beyond 2000 candidates (the most
-severe stay). A scanner that was skipped or whose output could not be read is not a pass: say which in the report.
+severe stay), and `over_limit_by_severity` says how severe the dropped candidates were: a dropped `high` or `critical` is a
+reason to split the scan or ask the human. A rerun of `candidates` refreshes candidates of the same id in place; nothing is lost
+and the decisions live in `triage.json`. A scanner that was skipped or whose output could not be read is not a pass: say which in the report.
