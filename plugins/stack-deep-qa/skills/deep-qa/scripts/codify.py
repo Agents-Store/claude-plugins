@@ -199,18 +199,47 @@ def test_dir(root: Path) -> str:
     return DEFAULT_TEST_DIR
 
 
-def _passed_hurl(run_dir: Path, names: Sequence[str]) -> Tuple[Set[str], int]:
-    """The flow files whose newest report names them with `success: true`, and how many folders or files were
-    unusable. Reports are consulted newest first (the highest integer folder). A newest report that cannot be
-    read stops the search: it might have named the flow, so an older pass must not decide for it."""
+def _hurl_name(value: object) -> Optional[str]:
+    """The Hurl file name of a report entry's `filename` (`/in/<name>`), or None when it is not a plain `<name>.hurl`."""
+    if not isinstance(value, str):
+        return None
+    name = value.replace("\\", "/").rsplit("/", 1)[-1]
+    return name if _HURL_NAME_RE.fullmatch(name) is not None and ".." not in name else None
+
+
+def _copy_digest(run_dir: Path, rel: Optional[str]) -> Optional[str]:
+    """The SHA-256 of a regular file of the run (at most `MAX_FILE_BYTES`), or None."""
+    path = _regular(run_dir, rel) if rel is not None else None
+    if path is None:
+        return None
+    try:
+        with open(str(path), "rb") as handle:
+            data = handle.read(MAX_FILE_BYTES + 1)
+    except OSError:
+        return None
+    return hashlib.sha256(data).hexdigest() if len(data) <= MAX_FILE_BYTES else None
+
+
+def _passed_hurl(run_dir: Path) -> Tuple[Dict[str, Tuple[bool, Optional[str]]], int, List[str]]:
+    """`({file name: (passed, the run's copy)}, unusable, notes)` for every Hurl file that a `api_cmd.py hurl` run of this run named. Each `api/hurl/<n>/` is a run: `in/<name>` holds the checked bytes that ran and
+    `report.json` what happened. The folders are consulted newest first (the highest integer folder) and the newest folder whose report names a file decides for it: `passed` is true when every entry of that name in
+    that report says `success: true`, and the copy is that folder's `in/<name>` (None when the folder kept none, or it is a link or too big). The login folders (`api/login/<n>/`) are never read. A folder with no readable report
+    (a Hurl parse error leaves none) blocks only the names its own `in/` folder holds, because they might have failed there; an older pass does not decide for those, and every other name goes on to the older folders.
+    A folder with neither a report nor a readable `in/` blocks nothing. Every folder without a usable report, and every entry that is not a plain file name, is counted in `unusable`. When an older folder holds a
+    file of a decided name with other bytes, a note says that the newest one decides."""
     skipped = 0
+    notes: List[str] = []
     folders = _listing(run_dir / "api" / "hurl") or []
     numbered = sorted((n for n in folders if re.fullmatch(r"[0-9]{1,9}", n)), key=int, reverse=True)
     skipped += len(folders) - len(numbered)
-    wanted = set(names)
-    decided: Dict[str, bool] = {}
+    decided: Dict[str, Tuple[bool, Optional[str]]] = {}
+    where: Dict[str, str] = {}                                  # name -> the folder that decided it
+    digests: Dict[str, Optional[str]] = {}                      # name -> the SHA-256 of the copy of the deciding folder
+    said: Set[str] = set()
     for count, number in enumerate(numbered):
-        report = _regular(run_dir, "api/hurl/%s/report.json" % number)
+        base = "api/hurl/%s" % number
+        held = [n for n in (_listing(run_dir / "api" / "hurl" / number / "in") or []) if _hurl_name(n) == n]
+        report = _regular(run_dir, base + "/report.json")
         document: object = None
         if report is not None and count < MAX_REPORTS:
             try:
@@ -219,16 +248,36 @@ def _passed_hurl(run_dir: Path, names: Sequence[str]) -> Tuple[Set[str], int]:
                 document = None
         if not isinstance(document, list):
             skipped += 1
-            break
+            for name in held:
+                if name not in decided:
+                    decided[name] = (False, None)
+                    where[name] = number
+                    digests[name] = None
+            continue
         seen: Dict[str, bool] = {}
         for element in document[:MAX_REPORTS]:
             if not isinstance(element, dict) or not isinstance(element.get("filename"), str):
                 continue
-            name = element["filename"].replace("\\", "/").rsplit("/", 1)[-1]
-            if name in wanted and name not in decided:
+            name = _hurl_name(element["filename"])
+            if name is None:
+                skipped += 1
+                continue
+            if name not in decided:
                 seen[name] = seen.get(name, True) and element.get("success") is True
-        decided.update(seen)
-    return {name for name, ok in decided.items() if ok}, skipped
+        for name, ok in seen.items():
+            copy = "%s/in/%s" % (base, name)
+            copy = copy if _regular(run_dir, copy) is not None else None
+            decided[name] = (ok, copy)
+            where[name] = number
+            digests[name] = _copy_digest(run_dir, copy)
+        for name in held:                                        # an older file of a decided name that is not the file that decided it
+            if name in decided and where[name] != number and name not in said and digests.get(name) is not None:
+                other = _copy_digest(run_dir, "%s/in/%s" % (base, name))
+                if other is not None and other != digests[name]:
+                    said.add(name)
+                    if len(notes) < 20:
+                        notes.append("%s: api/hurl/%s and api/hurl/%s hold different files of this name; the newest (api/hurl/%s) decides" % (name, where[name], number, where[name]))
+    return decided, skipped, notes
 
 
 def _passed_maestro(run_dir: Path, names: Sequence[str]) -> Tuple[Dict[str, str], int]:
@@ -898,11 +947,17 @@ def plan(root: Path, run_id: str) -> dict:
             skipped += 1
             continue
         names.append(name)
-    passed, bad = _passed_hurl(run_dir, names)
+    decided, bad, hurl_notes = _passed_hurl(run_dir)
     skipped += bad
-    for name in names:
-        if name in passed:
-            add("api/flows/" + name, "%s/%s" % (HURL_DIR, name))
+    for name in sorted(decided):                    # what ran decides: the copy its folder kept; a file of api/flows/ that a report names without a copy is the older way
+        passed, copy = decided[name]
+        if not passed:
+            continue
+        source = copy if copy is not None else ("api/flows/" + name if name in names else None)
+        if source is None:
+            skipped += 1
+            continue
+        add(source, "%s/%s" % (HURL_DIR, name))
 
     refused, unreadable = _mobile_files(root, run_dir, run_id, document, add)
     skipped += unreadable
@@ -922,7 +977,7 @@ def plan(root: Path, run_id: str) -> dict:
     pins.update(telegram_deps)
     branch = BRANCH_PREFIX + run_id
     return {"branch": branch, "worktree": str(root / STATE_FOLDER / run_id), "files": files,
-            "dev_dependencies": pins, "skipped": skipped, "refused": refused, "mcp": {"unsupported": unsupported, "notes": mcp_notes}, "bats": bats, "telegram": telegram}
+            "dev_dependencies": pins, "skipped": skipped, "refused": refused, "hurl": {"notes": hurl_notes}, "mcp": {"unsupported": unsupported, "notes": mcp_notes}, "bats": bats, "telegram": telegram}
 
 
 # ---------------------------------------------------------------- the checks of `write`

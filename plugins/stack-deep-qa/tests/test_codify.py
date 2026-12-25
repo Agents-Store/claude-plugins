@@ -62,6 +62,16 @@ class Codify(unittest.TestCase):
         (folder / "report.json").write_text(raw if raw is not None else json.dumps(
             [{"filename": name, "success": ok} for name, ok in results.items()]))
 
+    def ran(self, number, name, text, ok, raw=None, folder="hurl"):
+        """What `api_cmd.py hurl --file` leaves: the checked bytes in `api/<folder>/<n>/in/<name>` and a report that names `/in/<name>` (`ok` None: no report)."""
+        base = self.run_dir / "api" / folder / str(number)
+        (base / "in").mkdir(parents=True, exist_ok=True)
+        (base / "in" / name).write_text(text)
+        if raw is not None:
+            (base / "report.json").write_text(raw)
+        elif ok is not None:
+            (base / "report.json").write_text(json.dumps([{"filename": "/in/" + name, "success": ok}]))
+
     def main(self, *args, guard_code=0):
         real = codify.RUNNER
 
@@ -369,10 +379,10 @@ class Codify(unittest.TestCase):
         (self.run_dir / "api/flows/lonely.hurl").write_text("GET {{base_url}}/\nHTTP 200\n")
         self.assertNotIn("tests/hurl/deep-qa/lonely.hurl", [f["dst"] for f in codify.plan(self.root, RUN)["files"]])
 
-    def test_an_unreadable_newest_report_is_skipped_and_an_older_pass_does_not_decide(self):
-        self.report(2, None, raw="{ not json")
+    def test_an_unreadable_newest_report_blocks_the_names_its_folder_holds_and_no_others(self):      # C4: it used to stop the search for every name
+        self.ran(2, "orders.hurl", "GET {{base_url}}/orders\nHTTP 200\n", None, raw="{ not json")
         plan = codify.plan(self.root, RUN)
-        self.assertNotIn("tests/hurl/deep-qa/orders.hurl", [f["dst"] for f in plan["files"]])
+        self.assertNotIn("tests/hurl/deep-qa/orders.hurl", [f["dst"] for f in plan["files"]])      # it might have failed there
         self.assertGreaterEqual(plan["skipped"], 1)
 
     def test_a_linked_report_folder_or_report_is_not_read(self):
@@ -389,6 +399,95 @@ class Codify(unittest.TestCase):
         plan = codify.plan(self.root, RUN)
         self.assertEqual(plan["skipped"], 1)
         self.assertIn("tests/hurl/deep-qa/orders.hurl", [f["dst"] for f in plan["files"]])
+
+    # ---- C3: what ran is what is codified, wherever the project keeps the file
+
+    def hurl_dsts(self):
+        return {f["dst"]: f["src"] for f in codify.plan(self.root, RUN)["files"] if f["dst"].startswith("tests/hurl/")}
+
+    def test_a_hurl_file_kept_anywhere_in_the_project_is_codified_from_the_copy_that_ran(self):
+        (self.run_dir / "api/flows/orders.hurl").unlink()
+        (self.run_dir / "api/hurl/1/report.json").unlink()
+        self.ran(1, "checkout.hurl", "GET {{base_url}}/checkout\nHTTP 200\n", True)
+        self.assertEqual(self.hurl_dsts(), {"tests/hurl/deep-qa/checkout.hurl": "api/hurl/1/in/checkout.hurl"})
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertIn("tests/hurl/deep-qa/checkout.hurl", self.committed())
+        self.assertEqual(git(self.root, "show", "deep-qa/%s:tests/hurl/deep-qa/checkout.hurl" % RUN), "GET {{base_url}}/checkout\nHTTP 200\n")
+        paths = [json.loads(c[c.index("--detail") + 1])["path"] for c in self.calls if "test.generated" in c]
+        self.assertIn("tests/hurl/deep-qa/checkout.hurl", paths)
+
+    def test_the_bytes_written_are_the_bytes_that_ran_not_the_file_the_project_holds_now(self):
+        (self.run_dir / "api/flows/orders.hurl").write_text("GET {{base_url}}/edited\nHTTP 200\n")
+        self.ran(1, "orders.hurl", "GET {{base_url}}/orders\nHTTP 200\n", True)
+        self.assertEqual(self.hurl_dsts(), {"tests/hurl/deep-qa/orders.hurl": "api/hurl/1/in/orders.hurl"})      # one file, decided by the report folder
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertEqual(git(self.root, "show", "deep-qa/%s:tests/hurl/deep-qa/orders.hurl" % RUN), "GET {{base_url}}/orders\nHTTP 200\n")
+
+    def test_a_flows_folder_file_a_report_names_without_a_copy_is_still_codified(self):
+        self.assertEqual(self.hurl_dsts(), {"tests/hurl/deep-qa/orders.hurl": "api/flows/orders.hurl"})        # the setUp: a report, no in/ folder
+
+    def test_the_login_folders_are_never_codified(self):
+        self.ran(1, "login-alice.hurl", "POST {{base_url}}/login\nHTTP 200\n", True, folder="login")
+        self.assertEqual(sorted(self.hurl_dsts()), ["tests/hurl/deep-qa/orders.hurl"])
+
+    def test_the_newest_run_of_a_name_decides_and_a_different_file_of_that_name_is_said(self):
+        self.ran(1, "orders.hurl", "GET {{base_url}}/one\nHTTP 200\n", True)
+        self.ran(2, "orders.hurl", "GET {{base_url}}/two\nHTTP 200\n", True)
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(self.hurl_dsts(), {"tests/hurl/deep-qa/orders.hurl": "api/hurl/2/in/orders.hurl"})
+        self.assertTrue(any("orders.hurl" in note and "api/hurl/2" in note for note in plan["hurl"]["notes"]), plan["hurl"])
+        self.ran(3, "orders.hurl", "GET {{base_url}}/two\nHTTP 500\n", False)
+        self.assertEqual(self.hurl_dsts(), {})                                  # the newest run failed: an older pass does not decide
+
+    def test_the_same_bytes_in_two_folders_are_no_conflict(self):
+        for n in (1, 2):
+            self.ran(n, "orders.hurl", "GET {{base_url}}/same\nHTTP 200\n", True)
+        self.assertEqual(codify.plan(self.root, RUN)["hurl"]["notes"], [])
+
+    def test_a_copy_with_a_secret_is_refused_as_a_flows_file_is(self):
+        self.ran(2, "orders.hurl", "GET {{base_url}}/orders\nAuthorization: Bearer {{token}}-literal-part\nHTTP 200\n", True)
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertFalse(self.branch_exists())
+
+    def test_a_linked_or_odd_copy_is_not_codified(self):
+        outside = self.root / "outside.hurl"
+        outside.write_text("GET {{base_url}}/x\nHTTP 200\n")
+        base = self.run_dir / "api/hurl/2"
+        (base / "in").mkdir(parents=True)
+        (base / "in/linked.hurl").symlink_to(outside)
+        (base / "in/odd name.hurl").write_text("GET {{base_url}}/x\nHTTP 200\n")
+        (base / "report.json").write_text(json.dumps([{"filename": "/in/linked.hurl", "success": True}, {"filename": "/in/odd name.hurl", "success": True}]))
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(sorted(self.hurl_dsts()), ["tests/hurl/deep-qa/orders.hurl"])
+        self.assertGreaterEqual(plan["skipped"], 1)
+
+    # ---- C4: a run with no report hides only what its own folder holds
+
+    def test_a_folder_without_a_report_blocks_the_names_its_in_folder_holds(self):
+        self.ran(2, "orders.hurl", "GET {{base_url}}/orders\nHTTP 200\n", None)          # it might have failed there
+        self.assertEqual(self.hurl_dsts(), {})
+        self.assertGreaterEqual(codify.plan(self.root, RUN)["skipped"], 1)
+
+    def test_a_folder_without_a_report_does_not_hide_other_names(self):
+        self.ran(2, "broken.hurl", "GET {{base_url}\nHTTP 200\n", None)                   # a parse error leaves no report
+        self.ran(3, "other.hurl", "GET {{base_url}}/other\nHTTP 200\n", True)
+        self.assertEqual(sorted(self.hurl_dsts()), ["tests/hurl/deep-qa/orders.hurl", "tests/hurl/deep-qa/other.hurl"])
+        self.assertEqual(codify.plan(self.root, RUN)["skipped"], 1)
+
+    def test_a_folder_with_neither_a_report_nor_an_in_folder_is_counted_and_stops_nothing(self):
+        (self.run_dir / "api/hurl/2").mkdir()
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["skipped"], 1)
+        self.assertEqual(sorted(self.hurl_dsts()), ["tests/hurl/deep-qa/orders.hurl"])
+
+    def test_an_unreadable_in_folder_without_a_report_is_counted_and_stops_nothing(self):
+        outside = self.root / "elsewhere"
+        outside.mkdir()
+        (self.run_dir / "api/hurl/2").mkdir()
+        (self.run_dir / "api/hurl/2/in").symlink_to(outside)
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["skipped"], 1)
+        self.assertEqual(sorted(self.hurl_dsts()), ["tests/hurl/deep-qa/orders.hurl"])
 
     def test_nothing_to_codify_is_refused(self):
         self.report(1, {"/in/orders.hurl": False})
