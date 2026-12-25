@@ -2279,7 +2279,7 @@ class LoginLedger(unittest.TestCase):
                 self.assertNotIn(value, stream)
         for path in (self.run_dir / "api/login/1").rglob("*"):
             if path.is_file():
-                for value in [LOGIN_ENV["QA_ALICE_PASSWORD"], LOGIN_ENV["QA_ALICE_EMAIL"], self.token]:
+                for value in [LOGIN_ENV["QA_ALICE_PASSWORD"], self.token]:                 # the e-mail is a user name: not hidden by value (plan 6, masking lane)
                     self.assertNotIn(value, path.read_text(errors="replace"), path.name)
 
 

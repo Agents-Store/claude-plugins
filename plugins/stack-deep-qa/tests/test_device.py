@@ -1659,9 +1659,9 @@ class Evidence(Base):
 
     def with_escaped_roles(self):
         scope = self.root / ".deep-qa/scope.yml"
-        scope.write_text(SCOPE.replace("roles: []", "roles:\n  - name: alice\n    username: ${DEEP_QA_ALICE_USER}\n    password: ${DEEP_QA_ALICE_PASSWORD}\n"
-                                       "  - name: bob\n    username: ${DEEP_QA_BOB_USER}"))
-        patch = mock.patch.dict(os.environ, {"DEEP_QA_ALICE_USER": self.ESCAPED[0], "DEEP_QA_ALICE_PASSWORD": self.ESCAPED[1], "DEEP_QA_BOB_USER": self.ESCAPED[2]})
+        scope.write_text(SCOPE.replace("roles: []", "roles:\n  - name: alice\n    password: ${DEEP_QA_ALICE_PASSWORD}\n    token: ${DEEP_QA_ALICE_TOKEN}\n"
+                                       "  - name: bob\n    password: ${DEEP_QA_BOB_PASSWORD}"))      # credential fields: a plain user name is no longer hidden by value
+        patch = mock.patch.dict(os.environ, {"DEEP_QA_ALICE_PASSWORD": self.ESCAPED[0], "DEEP_QA_ALICE_TOKEN": self.ESCAPED[1], "DEEP_QA_BOB_PASSWORD": self.ESCAPED[2]})
         patch.start()
         self.addCleanup(patch.stop)
         node = ('<node index="0" text="%s" resource-id="com.example.shop:id/user" class="android.widget.EditText" content-desc="%s" password="false" bounds="[0,0][1,1]"/>')
