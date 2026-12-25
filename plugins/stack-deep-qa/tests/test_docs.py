@@ -2850,6 +2850,30 @@ class FwMobileLane(unittest.TestCase):                                          
         for name in tg_http.RESERVED_HEADER_NAMES:
             self.assertIn("`%s`" % name, security)
 
+    MOBILE = PLUGIN / "skills/mobile-qa"
+
+    def test_the_mobile_docs_say_plainly_what_a_local_build_runs_and_what_ignore_scripts_does_not_cover(self):      # sec-mobile-mcp-cli-telegram-I1 and M1
+        building = flat(self.MOBILE / "references/building.md")
+        for needle in ("A local build runs the repository's own build code on this machine (the controller host), as the user, with the user's real home folder and the network open",
+                       "whatever `--ignore-scripts` says", "That code can read the user's files", "a repository you do not trust is built on a lease",
+                       "**What `--ignore-scripts` covers, and what it does not.**", "a committed `.pnpmfile.cjs`", "a `.yarnrc` with `yarn-path`", "the install step is **not inert**"):
+            self.assertIn(needle, building, needle)
+        skill = flat(self.MOBILE / "SKILL.md")
+        for needle in ("runs the repository's own build code on this machine as the user, with the network open", "`--ignore-scripts` does not stop a committed package-manager hook file",
+                       "never locally"):
+            self.assertIn(needle, skill, needle)
+        source = (self.MOBILE / "scripts/build_app.py").read_text(encoding="utf-8")
+        self.assertIn("`--ignore-scripts` stops only the dependencies' lifecycle scripts", " ".join(source.split()))
+
+    def test_the_mobile_docs_say_that_a_value_that_reads_as_a_host_is_checked_against_the_backends(self):         # sec-mobile-mcp-cli-telegram-I2
+        building = flat(self.MOBILE / "references/building.md")
+        for needle in ("Besides the one-origin rule above, **a value without a scheme that reads as a host is checked too.**", "`//host/path`", "a `host:port`", "a dotted name (`api.example.test`, `192.0.2.7`", "or it is exit 4",
+                       "A version (`1.2.3`), a time (`12:30`), a plain word (`staging`)"):
+            self.assertIn(needle, building, needle)
+        self.assertNotIn("a value that does not start with a scheme is not checked", building)
+        self.assertIn("a value that reads as a host (`host:port`, `//host/path`, a dotted name)", flat(self.MOBILE / "SKILL.md"))
+        self.assertIn("so must the host of a value that reads as a host", build_app.BUILD_VAR_HELP)
+
 
 if __name__ == "__main__":
     unittest.main()

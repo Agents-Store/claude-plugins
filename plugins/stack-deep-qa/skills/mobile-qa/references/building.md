@@ -58,6 +58,8 @@ that holds a lockfile deciding:
 | `yarn.lock` whose first lines say `# yarn lockfile v1` | pinned yarn classic | `yarn install --frozen-lockfile --ignore-scripts --non-interactive --cache-folder <scratch>/yarn-cache` |
 | `package-lock.json` or `npm-shrinkwrap.json` | npm (comes with Node) | `npm ci --ignore-scripts` |
 
+**What `--ignore-scripts` covers, and what it does not.** The flag stops the lifecycle scripts of the *dependencies* (`postinstall` and the like). It does not stop project code that the package manager or the build loads by itself: a committed `.pnpmfile.cjs` (pnpm runs it at install), a `.yarnrc` with `yarn-path` (the yarn launcher runs that file), `app.config.js`, `babel.config.js`, `metro.config.js`, the Gradle wrapper and the project's own Gradle scripts all run during the install or the build. So the install step is **not inert**: a local build executes the repository's own build code (see "Local or on a lease").
+
 The step runs in the folder that holds the lockfile; the `expo prebuild` and Gradle steps keep the project's folder. The store and the cache are in the scratch folder, which is removed afterwards, on a
 failure too (on a lease and on a Mac, a folder `~/deepqa-build-<run>-pm` beside the copy, removed with it).
 
@@ -114,7 +116,7 @@ that keep it from becoming a second environment:
 - **A URL value must be a backend of the scope.** A value that starts with `http://`, `https://`, `ws://` or `wss://` (any other `scheme://` is refused too) must have a scheme, host and port that the `backends` of the scope's
   app target list (`ws` counts as `http` and `wss` as `https`), the way `traffic_cmd.py` reads them; otherwise exit 4: "the variable points outside the scope's backends: the app would talk to a host this run may not
   touch". The reason is the one of the whole plugin: a build must not teach the app a host that this run is not allowed to touch. A URL with a login in it (`http://user@host`) is exit 2. A value holds **one** origin: a `://` anywhere after the scheme is exit 2 (`http://127.0.0.1:8080/a,http://other.test/`, `http://127.0.0.1:8080?u=http://other.test`), also in a value that does not start with a scheme (`x,http://other.test/`), because the app could split the value and talk to the second host. Only URLs are checked.
-  Besides the one-origin rule above, a value that does not start with a scheme is not checked, so `//host`, `a%3A%2F%2Fb` and a bare host name pass: put no host in a build variable except as a full `http(s)` URL of a scope backend.
+  Besides the one-origin rule above, **a value without a scheme that reads as a host is checked too.** A value that starts with `//` (`//host/path`), a `host:port`, a dotted name (`api.example.test`, `192.0.2.7`, also followed by a path or a query), `localhost` and a bare IPv6 address must name the host of a backend of the app target (and its port, when the value gives one), or it is exit 4 with the same message: a bare host can be baked into the bundle as easily as a URL. A version (`1.2.3`), a time (`12:30`), a plain word (`staging`), a path (`/api/v1`), an email address and `a%3A%2F%2Fb` are no host and pass unchecked. A dotted value that is really a file name (`logo.png`) reads as a host too: pass it without the dot, or not as a build variable.
 - **Where they go.** The variables join the environment of the bundling steps only: `expo prebuild` and Gradle on Android (a React Native app's JavaScript is bundled inside Gradle), `expo prebuild` and `xcodebuild` on the
   Mac, locally and on a lease. The `install` step, which runs the project's packages, never sees them, and the environment stays an allow-list: the given names are the only additions. On a lease and on a Mac each is one
   shell word (`shlex.quote`), so a value with `&` or `;` is passed whole. Flutter and a native project read no `EXPO_PUBLIC_*` variable: `--build-var` for one is exit 4.
@@ -152,7 +154,9 @@ for the sandbox, and the owner's repository is not where this tool edits. `--cle
 
 ## Local or on a lease
 
-A local build runs the project's own code (its npm install and Gradle scripts, with the network open) as the user, with the user's files. A
+A local build runs the repository's own build code on this machine (the controller host), as the user, with the user's real home folder and the network open: the committed package-manager hook files
+and config files named above, `gradlew` and the project's Gradle scripts, and `expo prebuild`, whatever `--ignore-scripts` says. That code can read the user's files (`~/.ssh`, `~/.claude`, the workspace `.env`) and send them out;
+the environment of the steps is an allow-list, but the folders it can reach are not limited. Nothing in the plugin stops a local build of a repository you did not write, so the choice is yours: a
 repository you do not trust is built on a lease: `--where lease:ID` ships `git archive HEAD` over ssh into `~/deepqa-build-<run>` on the prepared
 lease, builds there with the pinned SDK, fetches the APK, compares its sha256 with the lease's own `sha256sum` (a mismatch is exit 5) and removes the
 folder. The lease's host, address and login never reach the output, `build.json` or the ledger. `aapt2` is needed on this machine too, because the

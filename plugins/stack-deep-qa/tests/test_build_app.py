@@ -1942,11 +1942,29 @@ class BuildVariables(Base):
             err = self.refused("EXPO_PUBLIC_API_URL=" + value, text="second URL")                          # no origin check runs on such a value, so none may pass
             self.assertNotIn("evil.test", err)
         self.reset()
-        self.build("--build-var", "EXPO_PUBLIC_API_HOST=127.0.0.1:8080")                                  # a bare host is not a URL and stays as it was
+        self.build("--build-var", "EXPO_PUBLIC_API_HOST=127.0.0.1:8080")                                  # a bare host:port of a scope backend passes (sec-mobile-mcp-cli-telegram-I2)
+
+    def test_a_value_that_reads_as_a_host_must_be_a_host_of_the_scopes_backends(self):                   # sec-mobile-mcp-cli-telegram-I2
+        text = "points outside the scope's backends: the app would talk to a host this run may not touch"
+        for value in ("evil.example.test", "evil.example.test:8443", "//evil.example.test/api", "evil.example.test/api", "EVIL.Example.test", "evil.example.test.", "192.0.2.7", "192.0.2.7:8080",
+                      "127.0.0.1:9999", "127.0.0.2", "127.0.0.2:8080", "//127.0.0.1:9999/x", "//127.0.0.2", "//", "///x", "localhost", "localhost:8080", "::1", "api.example.test?x=1"):
+            err = self.refused("EXPO_PUBLIC_API_HOST=" + value, code=4, text=text)
+            self.assertIn("EXPO_PUBLIC_API_HOST", err)
+        for value in ("127.0.0.1", "127.0.0.1:8080", "//127.0.0.1:8080/api", "//127.0.0.1", "127.0.0.1:8080/api?x=1", "127.0.0.1/api"):
+            self.reset()
+            self.build("--build-var", "EXPO_PUBLIC_API_HOST=" + value)
+            self.assertEqual(self.result()["build_vars"], ["EXPO_PUBLIC_API_HOST"])
+
+    def test_values_that_are_no_host_need_no_backend(self):                                              # sec-mobile-mcp-cli-telegram-I2: the check must not break plain settings
+        self.put(".deep-qa/scope.yml", SCOPE)                                                          # a scope whose app lists no backend: only a host-like value needs one
+        for value in ("staging", "qa-sandbox-demo-7", "1.2.3", "1.0", "v1.2", "12:30", "en-US", "1", "true", "/api/v1", "a%3A%2F%2Fb", "jane@example.test", "a:/b//c"):
+            self.reset()
+            self.build("--build-var", "EXPO_PUBLIC_FLAVOR=" + value)
 
     def test_building_md_one_origin_rule_refuses_a_second_url_and_lets_the_listed_shapes_without_a_scheme_pass(self):     # docs R16: building.md says both, next to each other
         self.refused("EXPO_PUBLIC_X=x,http://other.test/", text="second URL")
-        for value in ("//host", "a%3A%2F%2Fb", "bare-host"):
+        self.refused("EXPO_PUBLIC_X=//host", code=4, text="points outside the scope's backends")                # a `//host` value is a host: it must be a backend (sec-mobile-mcp-cli-telegram-I2)
+        for value in ("a%3A%2F%2Fb", "bare-host"):
             self.reset()
             self.build("--build-var", "EXPO_PUBLIC_X=" + value)
 
