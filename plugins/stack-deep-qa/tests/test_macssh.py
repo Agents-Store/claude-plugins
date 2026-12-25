@@ -2268,6 +2268,32 @@ class HopVouched(HopBase):
         self.assertFalse(self.mac.folder(self.run_id).exists())                                                 # the Mac's side was taken away all the same
 
 
+    def test_hop_down_names_the_key_file_as_the_cause_when_it_does_not_vouch_for_the_lease_and_keeps_the_manual_step(self):
+        for how in ("no key file", "another address", "another login"):
+            with self.subTest(how):
+                self.setUp()
+                self.hop_up()
+                if how == "no key file":
+                    self.unvouch()
+                else:
+                    lease.save_record(self.root, {**self.rec, "ip": "198.51.100.77"} if how == "another address" else {**self.rec, "ssh_user": "other"})
+                problems = self.hop_down()
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("the lease's key file does not vouch for it", problems[0])                       # the cause is the key file, not the machine
+                self.assertNotIn("did not answer", problems[0])
+                self.assertIn("revoke-hop --lease %s --run %s" % (self.rec["id"], self.remote_run), problems[0])      # the manual step is still printed
+                self.assertNotIn("198.51.100.77", problems[0])
+                self.assertNotIn(DOCKER_ADDRESS, problems[0])
+
+    def test_hop_down_still_says_the_machine_did_not_answer_when_the_revoke_failed_for_that_reason(self):
+        self.hop_up()
+        self.docker.spawn_hook = lambda command: "exit 255"
+        problems = self.hop_down()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("the machine did not answer", problems[0])
+        self.assertNotIn("key file", problems[0])
+
+
 class HostKeys(unittest.TestCase):
     def test_only_plain_keys_of_the_known_types_become_lines_for_the_mac(self):
         folder = make_project(self, {"known": "\n".join([

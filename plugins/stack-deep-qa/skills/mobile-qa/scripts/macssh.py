@@ -585,7 +585,8 @@ def hop_down(root: Path, run_id: str, host: kvm.Host, lease_id: str, remote_run:
             lease.vouch_record(Path(root), rec, environ)               # a record the key file does not vouch for is not reached to take a line out: the manual step below is the way
             remote_mod.revoke_hop(Path(root), rec, environ, remote_run)
     except Stop as exc:
-        problems.append("the hop's key line was not removed from the Docker host (%s): %s" % ("no such lease" if exc.code == 2 else "the machine did not answer", hop_manual_step(lease_id, remote_run)))
+        cause = "no such lease" if exc.code == 2 else "the lease's key file does not vouch for it" if exc.code == 4 and exc.message.startswith("refused") else "the machine did not answer"       # `lease.vouch_record` is the one `refused` Stop of the try
+        problems.append("the hop's key line was not removed from the Docker host (%s): %s" % (cause, hop_manual_step(lease_id, remote_run)))
     except Exception:
         problems.append("the hop's key line was not removed from the Docker host (unexpected error): %s" % hop_manual_step(lease_id, remote_run))
     return problems
