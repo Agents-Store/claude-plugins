@@ -442,6 +442,17 @@ class StructuredMode(unittest.TestCase):
             self.assertEqual(mask_text_structured(line), mask_text(line), line)                            # the same as the default mode
         self.assertEqual(mask_text_structured('"token_budget": 8000000,'), '"token_budget": 8000000,')
 
+    def test_a_quote_left_open_after_a_secret_name_is_not_carried_over_a_blank_line(self):          # the documented limit of the base masker (references/remote.md): a decision to change it, not a side effect
+        for text in ('token: "abc\\\n\nsecond"', 'token: "abc\nsecond"'):                              # a backslash that continues the value over a blank line, and the plain open quote
+            for how, out in (("text", mask_text(text)), ("structured", mask_text_structured(text))):
+                self.assertTrue(out.startswith('token: "***'), (how, out))
+                self.assertTrue(out.endswith('second"'), (how, out))                                  # what follows the line with the open quote prints as it is
+            state, shown = [], []
+            for line in text.split("\n"):
+                shown.append(mask_text_structured(line + "\n", state))
+            self.assertTrue("".join(shown).endswith('second"\n'), shown)                              # one line at a time, as `remote.py exec` feeds it
+        self.assertEqual(mask_text('token: "abc\nsecond"'), 'token: "***\nsecond"')                  # a multi-line quoted secret that is no PEM block is not hidden whole
+
     PROBES = {
         "tokens": ('tokens: [\n  "k1k1k1k1",\n  "k2k2k2k2"\n]', ("k1k1", "k2k2")),
         "api_keys": ('api_keys: [\n  "k1k1k1k1"\n]', ("k1k1",)),

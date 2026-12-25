@@ -624,6 +624,9 @@ def mask_values_deep(node: Any, values: Iterable[str]) -> Any:
 #   a continued line that holds an unclosed double quote after a credential flag or `://` plus userinfo characters up to the backslash, and a JSON line in which a secret-named key follows the closer of the entry and a bracket follows that key,
 #   set `_HIDE_REST`; so do a line that leaves a quote open inside a secret-named bracket (or at its opener) and holds a credential flag that runs on over the line break (T5d), a JSON line that opens a secret-named bracket and holds a string with a credential that takes its closer, and `hide_rest(state)`, which `remote.py exec` calls for a line it drops because it is over-long: what such a line opens is not known.
 #
+# The limit of the base masker that both modes share: after a secret name a quoted value is hidden to the end of the LINE. A quote that is left open on that line (a backslash that continues it over a blank line included) is not carried, so the lines
+# that follow print as they are, and so does a multi-line quoted secret that is no PEM block (a stray apostrophe would otherwise hide the rest of the output). A test pins this (`StructuredMode`), and changing it is a decision.
+#
 # A PEM private-key block (`-----BEGIN [RSA |EC |OPENSSH |ENCRYPTED ]PRIVATE KEY-----` up to `-----END ... PRIVATE KEY-----`) is hidden whole in both modes, wherever it stands: `mask_text` replaces it by `***` from the BEGIN marker to the END marker
 # (to the end of the text when none follows; the text in front of the marker on its line, and the name of a `key: |` or `key: "` opener, stay as they were). `mask_text_structured` reads the BEGIN line of a text line as the start of a block and keeps a `_PEM` entry
 # on the caller's `state`: every line up to and including the END line prints as its indent and `***`, a block that never ends hides the rest of the output, and a block inside one JSON string becomes `***` inside that string (the line stays JSON).
