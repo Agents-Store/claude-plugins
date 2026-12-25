@@ -27,10 +27,12 @@ Everything read here is untrusted: files are regular files that are not links, a
 most 64 levels, at most 50000 results per file and 2000 candidates in all (the most severe are kept); a file or line
 that breaks a limit is skipped and counted, and every text passes `secrets_scrub.scrub` (`masking.mask_text` plus the value of every role and target secret).
 
-`add` takes the triage decisions, `{"<candidate id>": {"decision": "accept|reject|known", "reason": TEXT}}`: `accept`
-stores a finding with status `new` (through `findings.from_candidate` and `findings.add`), `known` stores one with
-status `known`, `reject` stores nothing. Every decision with its masked reason goes to `runs/<run>/triage.json`.
-A decision file with one bad entry changes nothing.
+`add` takes the triage decisions, `{"<candidate id>": {"decision": "accept|reject|known|duplicate", "reason": TEXT}}`: `accept` stores a finding with status `new` (through `findings.from_candidate` and
+`findings.add`), `known` stores one with status `known`, `reject` stores nothing, and `duplicate` stores nothing and names the candidate it repeats in `of` (an existing id of the same kind). An entry of `accept`
+or `known` may also carry `severity` (recorded as a step "Rated by the triage decision"), `title` (1 to 160 characters) and `expected` (1 to 300), which replace the scanner's in the stored finding; its reason is
+kept in the finding as the step `Triage reason: <reason>`. A reason that states the length or prefix of a secret candidate's value is refused. A `DAST-` id of `candidates/*.json` (what `dast_import.py candidates`
+wrote) can be rejected or marked a duplicate here, so the decision leaves a record; `accept` and `known` are refused for it, because a dynamic candidate needs two reproductions first (`dast_cmd.py replay`, then
+`findings.py add --candidate`). Every decision with its masked reason goes to `runs/<run>/triage.json`. A decision file with one bad entry changes nothing.
 
 Exit codes: 0 ok, 2 usage (a bad run, candidate id or decision), 5 no input could be read or the state cannot be written.
 """
@@ -64,14 +66,18 @@ ORACLE_OF = {"opengrep": "sast", "osv-scanner": "sca", "trivy": "sca", "zizmor":
 MAX_CANDIDATES = 2000
 LIMITS = {"file_bytes": 32 * 1024 * 1024, "line_bytes": 1024 * 1024, "depth": 64, "results_per_file": 50000,
           "decisions_bytes": 1024 * 1024}
-DECISIONS = ("accept", "reject", "known")
+DECISIONS = ("accept", "reject", "known", "duplicate")
+ENTRY_KEYS = ("decision", "reason", "severity", "title", "expected", "of")
+STORING = ("accept", "known")                                        # the decisions that store a finding
 TEXT_CHARS = 300
 TITLE_CHARS = 160
 REASON_CHARS = 500
 SEVERITY_RANK = {name: n for n, name in enumerate(findings.SEVERITIES)}
 LEVELS = {"error": "high", "warning": "medium", "note": "low", "none": "info"}
 SCHEMA = "deep-qa/static-triage@1"
-ID_RE = re.compile(r"SEC-[0-9a-f]{8}", re.ASCII)
+ID_RE = re.compile(r"(?:SEC|DAST)-[0-9a-f]{8}", re.ASCII)     # a static candidate, or a dynamic one (`dast_import.py candidates`) that can only be rejected or marked a duplicate here
+# a reason that states how long a secret is or how it begins leaks part of it
+_SECRET_SIZE = re.compile(r"\b\d+[ -]?(?:chars?|characters?|bytes?|digits?|symbols?)\b|\blength\b|\b(?:starts?|starting|begins?|beginning)\s+with\b|\bprefix(?:ed)?\b|\bfirst\s+\d*\s*(?:chars?|characters?)\b", re.I)
 MOBSF_SCHEMA = "deep-qa/mobsf-report@1"                    # the document `static_scan.reduce_mobsf` writes (a test keeps the two equal)
 MOBSF_FILE = "mobsf.json"
 BUILD_FILE = ("mobile", "build.json")                       # `build_app.py`'s result of the run: its `test_patches` name what was done to the copy that was built
@@ -671,27 +677,74 @@ def _read_decisions(source: str) -> Dict[str, Any]:
     return document
 
 
-def _check_decisions(document: Dict[str, Any], known: Dict[str, Dict[str, Any]]) -> Dict[str, Tuple[str, str, Optional[str]]]:
-    checked: Dict[str, Tuple[str, str, Optional[str]]] = {}
+def _text(value: object, limit: int, *, lines: bool) -> bool:
+    """Whether `value` is 1 to `limit` characters of text with no control character (a line break and a tab only when `lines`)."""
+    return isinstance(value, str) and bool(value.strip()) and len(value) <= limit and \
+        not any(ord(c) < 32 and not (lines and c in "\n\t") for c in value)
+
+
+def _dynamic_lookup(run_dir: Path) -> Any:
+    """The reader of a `DAST-` candidate in the run's `candidates/*.json` (`findings.find_candidate`): Exit 2 for an id that no file, or more than one, carries."""
+    def lookup(cid: str) -> Dict[str, Any]:
+        try:
+            return findings.find_candidate(run_dir, cid)
+        except ValueError as exc:
+            raise Exit(2, _clip(str(exc), 400))
+    return lookup
+
+
+def _check_decisions(document: Dict[str, Any], known: Dict[str, Dict[str, Any]], dynamic: Any = None) -> Dict[str, Dict[str, Any]]:
+    """The decisions of `document`, checked, each `{decision, reason, severity, title, expected, of}` (None for what the entry did not give) with the reason, title and expected text masked, and
+    `candidate` (the candidate it rules on). `known` holds the static candidates by id and `dynamic(id)` reads a `DAST-` candidate (Exit 2 when there is none). Exit 2 for anything wrong: one bad entry changes nothing."""
+    checked: Dict[str, Dict[str, Any]] = {}
     for cid, entry in document.items():
         if ID_RE.fullmatch(cid) is None:
-            raise Exit(2, "%s is not a candidate id (SEC- and 8 hex digits)" % _clip(cid, 40))
-        if cid not in known:
+            raise Exit(2, "%s is not a candidate id (SEC- or DAST- and 8 hex digits)" % _clip(cid, 40))
+        if cid.startswith("DAST-"):
+            candidate = dynamic(cid) if dynamic is not None else None
+            if candidate is None:
+                raise Exit(2, "no candidate %s: run dast_import.py candidates again" % cid)
+        elif cid in known:
+            candidate = known[cid]
+        else:
             raise Exit(2, "no candidate %s: run candidates again" % cid)
-        if not isinstance(entry, dict) or not {"decision", "reason"} <= set(entry) <= {"decision", "reason", "severity"}:
-            raise Exit(2, "%s: a decision is {\"decision\": ..., \"reason\": ...} and may carry \"severity\"" % cid)
+        if not isinstance(entry, dict) or not {"decision", "reason"} <= set(entry) <= set(ENTRY_KEYS):
+            raise Exit(2, "%s: a decision is {\"decision\": ..., \"reason\": ...} and may carry \"severity\", \"title\", \"expected\" and \"of\"" % cid)
         decision, reason, severity = entry["decision"], entry["reason"], entry.get("severity")
         if decision not in DECISIONS:
             raise Exit(2, "%s: decision is one of %s" % (cid, ", ".join(DECISIONS)))
-        if not isinstance(reason, str) or not reason.strip() or len(reason) > REASON_CHARS or \
-                any(ord(c) < 32 and c not in "\n\t" for c in reason):
+        if cid.startswith("DAST-") and decision in STORING:
+            raise Exit(2, "%s: a dynamic candidate is rejected or marked a duplicate here, never accepted: confirm it first: dast_cmd.py replay twice, then findings.py add --candidate" % cid)
+        if not _text(reason, REASON_CHARS, lines=True):
             raise Exit(2, "%s: reason is 1 to %d characters of text" % (cid, REASON_CHARS))
+        if candidate.get("oracle") == "secrets" and _SECRET_SIZE.search(reason):
+            raise Exit(2, "%s: a reason may not state the length or prefix of a secret (that leaks part of the value): name the file, the line and the rule only" % cid)
         if "severity" in entry:
             if severity not in findings.SEVERITIES:
                 raise Exit(2, "%s: severity is one of %s" % (cid, ", ".join(findings.SEVERITIES)))
-            if decision == "reject":
-                raise Exit(2, "%s: a rejected candidate is not stored, so it has no severity to set" % cid)
-        checked[cid] = (decision, secrets_scrub.scrub(reason.strip()), severity)
+            if decision not in STORING:
+                raise Exit(2, "%s: a %s candidate is not stored, so it has no severity to set" % (cid, "rejected" if decision == "reject" else "duplicate"))
+        for key, limit in (("title", TITLE_CHARS), ("expected", TEXT_CHARS)):
+            if key in entry:
+                if decision not in STORING:
+                    raise Exit(2, "%s: a %s candidate is not stored, so it has no %s to set" % (cid, "rejected" if decision == "reject" else "duplicate", key))
+                if not _text(entry[key], limit, lines=False):
+                    raise Exit(2, "%s: %s is 1 to %d characters of text on one line" % (cid, key, limit))
+        original = entry.get("of")
+        if decision == "duplicate":
+            if not isinstance(original, str) or ID_RE.fullmatch(original) is None or original[:3] != cid[:3]:
+                raise Exit(2, "%s: a duplicate names the candidate it repeats in \"of\" (an id of the same kind, %s)" % (cid, "DAST-" if cid.startswith("DAST-") else "SEC-"))
+            if original == cid:
+                raise Exit(2, "%s: a candidate is not a duplicate of itself" % cid)
+            if original.startswith("DAST-"):
+                dynamic(original)
+            elif original not in known:
+                raise Exit(2, "no candidate %s: run candidates again" % original)
+        elif "of" in entry:
+            raise Exit(2, "%s: \"of\" belongs to a duplicate decision only" % cid)
+        checked[cid] = {"decision": decision, "reason": secrets_scrub.scrub(reason.strip()), "severity": severity, "of": original,
+                        "title": secrets_scrub.scrub(entry["title"].strip()) if "title" in entry else None,
+                        "expected": secrets_scrub.scrub(entry["expected"].strip()) if "expected" in entry else None, "candidate": candidate}
     return checked
 
 
@@ -703,15 +756,19 @@ def cmd_add(args: argparse.Namespace) -> int:
 def _add(args: argparse.Namespace) -> int:
     run_dir = _run(args.root_path, args.run)
     known = {c["id"]: c for c in candidates(run_dir)["candidates"]}
-    decisions = _check_decisions(_read_decisions(args.decisions), known)
+    decisions = _check_decisions(_read_decisions(args.decisions), known, _dynamic_lookup(run_dir))
     raws: Dict[str, Dict[str, Any]] = {}
-    for cid, (decision, _reason, severity) in decisions.items():
-        if decision == "reject":
+    for cid, entry in decisions.items():
+        if entry["decision"] not in STORING:
             continue
         raw = findings.from_candidate(known[cid], confidence="medium", oracle_level=1, reproductions=1)
-        if severity is not None:
-            findings.rate(raw, severity=severity, by="the triage decision")
-        if decision == "known":
+        if entry["severity"] is not None:
+            findings.rate(raw, severity=entry["severity"], by="the triage decision")
+        for key in ("title", "expected"):
+            if entry[key] is not None:
+                raw[key] = entry[key]
+        raw["steps"] = list(raw.get("steps") or []) + ["Triage reason: %s" % entry["reason"]]
+        if entry["decision"] == "known":
             raw["status"] = "known"
         try:
             findings.normalize(raw)
@@ -733,13 +790,15 @@ def _add(args: argparse.Namespace) -> int:
     except ValueError:
         raise Exit(5, "triage.json is not valid JSON")
     table = _dict(document.get("decisions"))
-    for cid, (decision, reason, severity) in decisions.items():
-        table[cid] = {"decision": decision, "reason": reason, "tool": known[cid]["tool"],
-                      "signature": known[cid]["signature"], "finding": stored.get(cid)}
-        if severity is not None:
-            table[cid]["severity"] = severity
+    for cid, entry in decisions.items():
+        table[cid] = {"decision": entry["decision"], "reason": entry["reason"], "tool": entry["candidate"].get("tool"),
+                      "signature": entry["candidate"].get("signature"), "finding": stored.get(cid)}
+        if entry["severity"] is not None:
+            table[cid]["severity"] = entry["severity"]
+        if entry["of"] is not None:
+            table[cid]["of"] = entry["of"]
     write_json_atomic(path, {"schema": SCHEMA, "decisions": table})
-    counts = {name: sum(1 for d, _r, _s in decisions.values() if d == name) for name in DECISIONS}
+    counts = {name: sum(1 for e in decisions.values() if e["decision"] == name) for name in DECISIONS}
     sys.stdout.write(json.dumps({"triage": str(path), "findings_created": created, **counts}) + "\n")
     return 0
 
@@ -758,8 +817,9 @@ def build_parser() -> argparse.ArgumentParser:
                        allow_abbrev=False)
     p.add_argument("--run", required=True)
     p.add_argument("--decisions", required=True, metavar="FILE|-",
-                   help="a JSON object {candidate id: {decision, reason[, severity]}}; - reads standard input; severity (critical, high, medium, low or info) is the "
-                        "triager's own rating and replaces the scanner's for a stored finding")
+                   help="a JSON object {candidate id: {decision, reason[, severity, title, expected, of]}}; - reads standard input; decision is accept, known, reject or duplicate; "
+                        "severity (critical, high, medium, low or info), title and expected are the triager's own and replace the scanner's for a stored finding; a duplicate names the "
+                        "candidate it repeats in of; a DAST- id can only be rejected or marked a duplicate (confirm it first: dast_cmd.py replay twice, then findings.py add --candidate)")
     p.set_defaults(func=cmd_add)
     return parser
 

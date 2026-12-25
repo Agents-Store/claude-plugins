@@ -535,6 +535,116 @@ class PilotGaps(unittest.TestCase):
         (finding,) = self.stored()
         self.assertEqual(finding["severity"], "high")
 
+    def three(self):
+        """Three static candidates (two secrets and a dependency) of one run; returns their ids in order."""
+        self.put("opengrep", sarif([{"rule": "dq-python-pickle-load", "level": "error", "message": "pickle.loads on input", "uri": "app/jobs.py", "line": 4},
+                                    {"rule": "dq-python-yaml-unsafe-load", "level": "error", "message": "yaml.load on input", "uri": "app/jobs.py", "line": 9}]))
+        self.put("betterleaks", sarif([{"rule": "generic-api-key", "level": "error", "uri": "/src/src/app/config.py", "line": 7}]))
+        found = static_import.candidates(self.run_dir)["candidates"]
+        return [c["id"] for c in sorted(found, key=lambda c: (c["oracle"] == "secrets", c["signature"]))]         # the two code candidates, then the secret
+
+    def test_an_accepted_candidate_can_set_a_title_and_keeps_its_reason(self):
+        first, second, _third = self.three()
+        r = self.decide({first: {"decision": "accept", "reason": "input reaches the call", "title": "Demo title", "expected": "Use a constant"},
+                         second: {"decision": "known", "reason": "tracked in the backlog"}})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        by_sig = {f["signature"]: f for f in self.stored()}
+        accepted = next(f for f in by_sig.values() if f["title"] == "Demo title")
+        self.assertEqual(accepted["expected"], "Use a constant")
+        self.assertEqual(accepted["steps"], ["Triage reason: input reaches the call"])
+        known = next(f for f in by_sig.values() if f["title"] != "Demo title")
+        self.assertEqual((known["status"], known["steps"]), ("known", ["Triage reason: tracked in the backlog"]))
+        self.assertNotIn("expected", known)                                                         # nobody gave one: the scanner's finding has none
+        self.assertEqual(json.loads(r.stdout), {"triage": str(self.run_dir / "triage.json"), "findings_created": 2, "accept": 1, "reject": 0, "known": 1, "duplicate": 0})
+
+    def test_a_rated_and_titled_acceptance_keeps_the_rating_step_before_the_reason(self):
+        first = self.three()[0]
+        self.assertEqual(self.decide({first: {"decision": "accept", "reason": "it is real", "severity": "low"}}).returncode, 0)
+        (finding,) = self.stored()
+        self.assertEqual(finding["steps"], ["Rated by the triage decision: severity low, was high.", "Triage reason: it is real"])
+
+    def test_a_title_and_an_expected_text_are_masked_and_bounded(self):
+        first = self.three()[0]
+        masked = self.decide({first: {"decision": "accept", "reason": "real", "title": "key api_key=abcdef0123456789abcdef leaked", "expected": "rotate it"}})
+        self.assertEqual(masked.returncode, 0, masked.stderr)
+        self.assertNotIn("abcdef0123456789abcdef", (self.run_dir / "findings.jsonl").read_text())
+        for bad in ({"title": ""}, {"title": "x" * 161}, {"title": 5}, {"expected": ""}, {"expected": "x" * 301}, {"title": "a\nb"}):
+            r = self.decide({first: {"decision": "accept", "reason": "real", **bad}})
+            self.assertEqual(r.returncode, 2, (bad, r.stderr))
+
+    def test_a_duplicate_decision_stores_nothing_and_names_the_original(self):
+        first, second, _third = self.three()
+        r = self.decide({first: {"decision": "accept", "reason": "real"}, second: {"decision": "duplicate", "reason": "the same call, another line", "of": first}})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.stored()), 1)
+        self.assertEqual(json.loads(r.stdout)["duplicate"], 1)
+        self.assertEqual({k: self.triage()[second][k] for k in ("decision", "of", "reason")}, {"decision": "duplicate", "of": first, "reason": "the same call, another line"})
+        self.assertNotIn("of", self.triage()[first])
+
+    def test_a_duplicate_without_of_is_a_usage_error(self):
+        first, second, _third = self.three()
+        ghost = "SEC-00000000"
+        for entry in ({"decision": "duplicate", "reason": "same"}, {"decision": "duplicate", "reason": "same", "of": ghost},
+                      {"decision": "duplicate", "reason": "same", "of": second}, {"decision": "duplicate", "reason": "same", "of": "x"},
+                      {"decision": "duplicate", "reason": "same", "of": first, "title": "t"}, {"decision": "duplicate", "reason": "same", "of": first, "expected": "e"},
+                      {"decision": "duplicate", "reason": "same", "of": first, "severity": "low"}, {"decision": "accept", "reason": "same", "of": first},
+                      {"decision": "reject", "reason": "same", "of": first}, {"decision": "reject", "reason": "same", "title": "t"},
+                      {"decision": "reject", "reason": "same", "expected": "e"}, {"decision": "accept", "reason": "same", "colour": "red"}):
+            r = self.decide({second: entry})
+            self.assertEqual(r.returncode, 2, (entry, r.stderr))
+            self.assertFalse((self.run_dir / "findings.jsonl").exists() or (self.run_dir / "triage.json").exists(), entry)
+        self.assertEqual(self.decide({first: {"decision": "duplicate", "reason": "same", "of": first}}).returncode, 2)          # not a duplicate of itself
+
+    def put_dast(self, ids, name="dast-zap.json"):
+        folder = self.run_dir / "candidates"
+        folder.mkdir(exist_ok=True)
+        (folder / name).write_text(json.dumps({"candidates": [{"id": i, "tool": "zap", "signature": "zap|zap-10038|GET|/a|-", "title": "demo", "surface": "security"} for i in ids]}))
+
+    def test_a_dynamic_candidate_can_be_rejected_with_a_record(self):
+        self.put_dast(["DAST-0a1b2c3d", "DAST-1a1b2c3d"])
+        r = self.decide({"DAST-0a1b2c3d": {"decision": "reject", "reason": "a missing header on a static page"},
+                         "DAST-1a1b2c3d": {"decision": "duplicate", "reason": "same header, another route", "of": "DAST-0a1b2c3d"}})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        table = self.triage()
+        self.assertEqual((table["DAST-0a1b2c3d"]["decision"], table["DAST-0a1b2c3d"]["tool"], table["DAST-0a1b2c3d"]["signature"]), ("reject", "zap", "zap|zap-10038|GET|/a|-"))
+        self.assertEqual((table["DAST-1a1b2c3d"]["decision"], table["DAST-1a1b2c3d"]["of"]), ("duplicate", "DAST-0a1b2c3d"))
+        self.assertFalse((self.run_dir / "findings.jsonl").exists())
+        self.assertEqual(json.loads(r.stdout)["reject"], 1)
+
+    def test_a_dynamic_candidate_is_not_accepted_without_two_reproductions(self):
+        self.put_dast(["DAST-0a1b2c3d"])
+        for decision in ("accept", "known"):
+            r = self.decide({"DAST-0a1b2c3d": {"decision": decision, "reason": "real"}})
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("confirm it first: dast_cmd.py replay twice, then findings.py add --candidate", r.stderr)
+            self.assertIn("replay", r.stderr)
+        self.assertFalse((self.run_dir / "triage.json").exists())
+        r = self.decide({"DAST-ffffffff": {"decision": "reject", "reason": "noise"}})
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("no candidate DAST-ffffffff", r.stderr)
+        self.put_dast(["DAST-0a1b2c3d"], name="dast-copy.json")                                       # two files carry the id: the lookup refuses it
+        self.assertEqual(self.decide({"DAST-0a1b2c3d": {"decision": "reject", "reason": "noise"}}).returncode, 2)
+        self.assertFalse((self.run_dir / "triage.json").exists())
+
+    def test_a_static_duplicate_of_a_dynamic_candidate_is_refused(self):
+        first = self.three()[0]
+        self.put_dast(["DAST-0a1b2c3d"])
+        self.assertEqual(self.decide({first: {"decision": "duplicate", "reason": "same", "of": "DAST-0a1b2c3d"}}).returncode, 2)
+        self.assertEqual(self.decide({"DAST-0a1b2c3d": {"decision": "duplicate", "reason": "same", "of": first}}).returncode, 2)
+
+    def test_a_reason_may_not_state_a_secrets_length_or_prefix(self):
+        _first, _second, secret = self.three()
+        for reason in ("the value is 40 chars long", "it is 32 characters", "key starts with AKIA", "begins with ghp_", "a 20-char token", "prefix is sk-", "length 24", "40 bytes of base64"):
+            r = self.decide({secret: {"decision": "reject", "reason": reason}})
+            self.assertEqual(r.returncode, 2, (reason, r.stderr))
+            self.assertIn("length or prefix", r.stderr)
+            self.assertIn("leaks", r.stderr)
+        self.assertFalse((self.run_dir / "triage.json").exists())
+        for reason in ("a demo value in the sample config", "the file is under tests/ and never deployed"):
+            self.assertEqual(self.decide({secret: {"decision": "reject", "reason": reason}}).returncode, 0, reason)
+        first = self.three()[0]                                                                      # another oracle: a reason may say what it likes
+        self.assertEqual(self.decide({first: {"decision": "reject", "reason": "the call takes 40 chars of input and starts with a quote"}}).returncode, 0)
+
 
 class Mobile(unittest.TestCase):
     """Plan 4 task 12: mobsfscan's SARIF and MobSF's reduced report as `SEC-` candidates."""

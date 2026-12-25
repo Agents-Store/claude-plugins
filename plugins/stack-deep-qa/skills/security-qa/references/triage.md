@@ -10,9 +10,28 @@ decided to stand behind. Read the code at the candidate's `location` before deci
 | `accept` | the code is reachable in the shipped app and the weakness is real | a finding with status `new` |
 | `known` | real, and the team already tracks it | a finding with status `known` |
 | `reject` | not real or not shipped: a test fixture, a demo value, a rule that does not apply to this code | nothing; the reason goes to `triage.json` |
+| `duplicate` | the same weakness as another candidate you decided on | nothing; `triage.json` records `of`, the id of the candidate it repeats (an existing candidate of the same kind, never itself) |
 
 Write a reason of one sentence that names what you checked ("input reaches `subprocess.run` in app/jobs.py", "the file is
-under tests/ and never deployed"). A reason is masked before it is saved, but never put a secret value in one.
+under tests/ and never deployed"). A reason is masked before it is saved, but never put a secret value in one. The importer
+refuses a reason for a secret candidate that states its length or its first characters ("40 chars", "starts with ...").
+
+An `accept` or `known` entry may also carry:
+
+- `severity` (`critical`, `high`, `medium`, `low` or `info`): your rating, which replaces the scanner's and is recorded as the
+  step "Rated by the triage decision".
+- `title` (1 to 160 characters, one line) and `expected` (1 to 300 characters): a human title and a fix note for the stored
+  finding, in place of the scanner's raw title.
+
+The stored finding also keeps your reason as its last step, `Triage reason: <reason>`. Any other key in an entry is a usage error,
+and so are `severity`, `title` or `expected` on a `reject` or `duplicate`, and `of` on anything but a `duplicate`.
+
+### Dynamic candidates
+
+`static_import.py add` also takes a `DAST-` id that `dast_import.py candidates` wrote to `candidates/*.json`, so a scanner's
+noise (a missing header reported on thirteen routes) leaves a record. Only `reject` and `duplicate` are allowed for it; `accept`
+and `known` are a usage error: confirm it first (`dast_cmd.py replay` twice, then `findings.py add --candidate`), because a
+dynamic finding needs two reproductions. A `duplicate` of a `DAST-` id names another `DAST-` id in `of`.
 
 ## By oracle
 
