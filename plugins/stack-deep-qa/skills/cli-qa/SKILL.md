@@ -52,7 +52,7 @@ targets:
   limits on processes, CPUs (at most 4) and memory (at most 8 GB), the project read-only and `runs/<run>/cli/scratch` as the only writable mount. A program that is lax about `--help` and runs `delete` when it is given
   `delete --help` is **contained, not prevented**, and not detected either.
 - **A CLI whose work is talking to the project's server** has `network: sandbox` in its scope target (`none`, the default, or `sandbox`; `cli` targets only). The runner then joins the internal networks that the run's sandbox made
-  for the project (`sandbox.py up` records them in `runs/<run>/env.json`; they are the networks its publisher joins) instead of `--network none`, one `--network` each, and reaches the services by their Compose names (`http://app:8080`), not by `localhost`. Several networks on one `docker run` need Docker Engine 25 or later
+  for the project (`sandbox.py up` records them in `runs/<run>/env.json`; they are the networks its publisher joins) instead of `--network none`, one `--network` each, and reaches the services by their Compose names (`http://web:8080`), not by `localhost`. Several networks on one `docker run` need Docker Engine 25 or later
   (`docker version`). It never joins the publish
   network, a network with a route out (each is inspected before the run: internal, gateway-isolated, this run's label), another run's network, the default bridge or the host network, and nothing else about the hardened container changes.
   The wrappers (`cli_discover.py`, `cli_cmd.py`, `tui_cmd.py`) stop with exit 2 and the reason when the run's sandbox is not up or is stopped; `cli_fuzz.py` keeps `--network none`. A CLI that refuses plain http to anything but a loopback
@@ -91,7 +91,7 @@ python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/app_model.py" --root . import-cl
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . run --run "$RUN" --target cli:shopctl --input benign -- config get name
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . run --run "$RUN" --target cli:shopctl --expect-exit 0 --timeout 30 -- serve --help
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . run --run "$RUN" --target cli:shopctl --input malformed -- config get --no-such-flag
-python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . run --run "$RUN" --target cli:shopctl --env API_URL=http://app:8080 --workdir /project -- sync --dry-run
+python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . run --run "$RUN" --target cli:shopctl --env API_URL=http://web:8080 --workdir /project -- sync --dry-run
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . run --run "$RUN" --target cli:shopctl --expect-exit 2 -- config get --no-such-flag
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . batch --run "$RUN" --target cli:shopctl --plan plan.json
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . down --run "$RUN"

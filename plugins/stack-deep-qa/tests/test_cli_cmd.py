@@ -392,16 +392,16 @@ class EnvAndWorkdir(Base):
         return [c for c in self.seam.calls if c.get("words") is not None][index]["inner"]
 
     def test_env_and_workdir_reach_the_runner_command(self):
-        self.assertEqual(self.main("run", "--run", RUN, "--repeat", "1", "--env", "API_URL=http://app:8080", "--env", "LOG_LEVEL=debug", "--workdir", "/project", "--", "sync"), 0, self.err.getvalue())
+        self.assertEqual(self.main("run", "--run", RUN, "--repeat", "1", "--env", "API_URL=http://web:8080", "--env", "LOG_LEVEL=debug", "--workdir", "/project", "--", "sync"), 0, self.err.getvalue())
         inner = self.inner()
         pairs = [(inner[i], inner[i + 1]) for i in range(len(inner) - 1)]
-        self.assertIn(("-e", "API_URL=http://app:8080"), pairs)
+        self.assertIn(("-e", "API_URL=http://web:8080"), pairs)
         self.assertIn(("-e", "LOG_LEVEL=debug"), pairs)
         self.assertIn(("--workdir", "/project"), pairs)
         entry = next(i for i, a in enumerate(inner) if a.startswith("--entrypoint="))
         self.assertLess(inner.index("--workdir"), entry)                                                                     # an option of docker, before the image and the program
         record = self.records()[0]
-        self.assertEqual(record["env"], {"API_URL": "http://app:8080", "LOG_LEVEL": "debug"})
+        self.assertEqual(record["env"], {"API_URL": "http://web:8080", "LOG_LEVEL": "debug"})
         self.assertEqual(record["workdir"], "/project")
 
     def test_without_them_the_command_and_the_record_are_unchanged(self):
@@ -445,15 +445,15 @@ class EnvAndWorkdir(Base):
         (self.root / "plan.json").write_text(json.dumps({"schema": "deep-qa/cli-plan@1", "examples": examples}))
 
     def test_a_plan_example_takes_env_and_workdir(self):
-        self.plan([{"argv": ["sync"], "expect": 0, "env": {"API_URL": "http://app:8080"}, "workdir": "/project"}, {"argv": ["status"], "expect": 0}])
+        self.plan([{"argv": ["sync"], "expect": 0, "env": {"API_URL": "http://web:8080"}, "workdir": "/project"}, {"argv": ["status"], "expect": 0}])
         self.assertEqual(self.main("batch", "--run", RUN, "--plan", "plan.json", "--repeat", "1"), 0, self.err.getvalue())
         with_env, without = self.inner(-2), self.inner(-1)
-        self.assertIn("API_URL=http://app:8080", with_env)
+        self.assertIn("API_URL=http://web:8080", with_env)
         self.assertEqual(with_env[with_env.index("--workdir") + 1], "/project")
         self.assertNotIn("--workdir", without)
         self.assertFalse(any(a.startswith("API_URL") for a in without))
         records = {tuple(r["argv"]): r for r in self.records()}
-        self.assertEqual((records[("sync",)]["env"], records[("sync",)]["workdir"]), ({"API_URL": "http://app:8080"}, "/project"))
+        self.assertEqual((records[("sync",)]["env"], records[("sync",)]["workdir"]), ({"API_URL": "http://web:8080"}, "/project"))
         self.assertNotIn("env", records[("status",)])
         self.assertNotIn("workdir", records[("status",)])
 

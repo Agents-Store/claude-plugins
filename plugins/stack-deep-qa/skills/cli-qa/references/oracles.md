@@ -9,7 +9,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . run --run "$RUN" --tar
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . run --run "$RUN" --target cli:shopctl --expect-exit 0 --timeout 30 -- serve --help
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . run --run "$RUN" --target cli:shopctl --input malformed -- config get --no-such-flag
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . run --run "$RUN" --target cli:shopctl --expect-exit 2 -- config get --no-such-flag
-python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . run --run "$RUN" --target cli:shopctl --env API_URL=http://app:8080 --workdir /project -- sync --dry-run
+python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . run --run "$RUN" --target cli:shopctl --env API_URL=http://web:8080 --workdir /project -- sync --dry-run
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . batch --run "$RUN" --target cli:shopctl --plan plan.json
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_cmd.py" --root . down --run "$RUN"
 python3 "${CLAUDE_SKILL_DIR}/scripts/cli_results.py" --root . candidates --run "$RUN" --dir ".deep-qa/runs/$RUN/cli"
@@ -24,7 +24,7 @@ not `/`); a refusal is exit 2 before any container starts.
 `batch --plan FILE` runs `<command> --help` for every command of `runs/<run>/cli/tree.json` (expecting exit 0) and then the examples of the plan, a `deep-qa/cli-plan@1` file:
 
 ```json
-{"schema": "deep-qa/cli-plan@1", "examples": [{"argv": ["config", "get", "name"], "expect": 0}, {"argv": ["sync"], "expect": 0, "env": {"API_URL": "http://app:8080"}, "workdir": "/project"}]}
+{"schema": "deep-qa/cli-plan@1", "examples": [{"argv": ["config", "get", "name"], "expect": 0}, {"argv": ["sync"], "expect": 0, "env": {"API_URL": "http://web:8080"}, "workdir": "/project"}]}
 ```
 
 `env` (an object, at most 8 names) and `workdir` are optional and follow the rules of `--env` and `--workdir`.

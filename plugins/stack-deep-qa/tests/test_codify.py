@@ -1761,7 +1761,7 @@ class BatsCodify(unittest.TestCase):
         self.assertEqual(len(codify.plan(self.root, RUN)["bats"]["candidates"]), 2)
 
     def test_a_cli_run_made_with_env_or_workdir_is_not_a_regression_case(self):
-        self.records(run_record(1, ["sync"], 0, 0, "done\n", env={"API_URL": "http://app:8080"}), run_record(2, ["pull"], 0, 0, "done\n", workdir="/project"),
+        self.records(run_record(1, ["sync"], 0, 0, "done\n", env={"API_URL": "http://web:8080"}), run_record(2, ["pull"], 0, 0, "done\n", workdir="/project"),
                      run_record(3, ["status"], 0, 0, "ok\n"), run_record(4, ["sync", "--dry-run"], 0, 0, "ok\n"))
         plan = codify.plan(self.root, RUN)
         texts = [p.read_text() for p in self.staged().values()]

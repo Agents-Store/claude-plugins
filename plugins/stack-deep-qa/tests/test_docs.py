@@ -2062,8 +2062,8 @@ class TelegramCliLaneDocs(unittest.TestCase):                                  #
         self.assertIn("a secret never goes on a command line", text)
         oracles = flat(self.CLI / "references/oracles.md")
         self.assertIn("`env` and `workdir` (present only when the run was given them)", oracles)
-        self.assertIn('"env": {"API_URL": "http://app:8080"}, "workdir": "/project"', oracles)
-        lines = [line for where, _n, line in documented_commands() if where == "skills/cli-qa/SKILL.md" and "--env API_URL=http://app:8080 --workdir /project -- sync --dry-run" in line]
+        self.assertIn('"env": {"API_URL": "http://web:8080"}, "workdir": "/project"', oracles)
+        lines = [line for where, _n, line in documented_commands() if where == "skills/cli-qa/SKILL.md" and "--env API_URL=http://web:8080 --workdir /project -- sync --dry-run" in line]
         self.assertEqual(len(lines), 1)
         self.assertTrue(parses(lines[0]), lines[0])
 
