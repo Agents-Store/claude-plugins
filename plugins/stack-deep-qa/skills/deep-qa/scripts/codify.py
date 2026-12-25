@@ -734,6 +734,15 @@ def _origin_of(record: Optional[Mapping[str, Any]], env: Optional[Mapping[str, A
     return "http://%s:%d (%s)" % (sandbox.LOOPBACK, host, where) if host is not None else "%s (the run's env.json no longer says which loopback port)" % where
 
 
+_SCHEME_END_RE = re.compile(r"\b(?:bearer|basic)\Z", re.IGNORECASE)
+
+
+def _scheme_safe(word: str) -> str:
+    """`word` as it may end a word of a line of RUNNING.md: the log masker reads `Bearer` or `Basic` and the blanks after it as an authorization header and hides the next word (even on the next line), so a role, a class or a
+    field whose name ends in one of them (`bearer`, `a,bearer`) is put in single quotes: a quote stands between it and whatever follows."""
+    return "'%s'" % word if _SCHEME_END_RE.search(word) is not None else word
+
+
 def _login_line(recipe: Mapping[str, Any], role: str) -> Optional[str]:
     """The login the run made for `role`, as a command line of names: the recipe `api_cmd.py login` kept in `api/logins.json` (the path, the field names, the token field, the scheme, where). None when a part is not a plain word."""
     fields = recipe.get("fields")
@@ -748,7 +757,7 @@ def _login_line(recipe: Mapping[str, Any], role: str) -> Optional[str]:
     texts = [str(w) for w in words]
     if any(len(w) > 300 or any(ord(c) < 32 or ord(c) == 127 or c == "`" for c in w) for w in texts):
         return None
-    quoted = [("'%s'" % w if w in common.SCHEMES else shlex.quote(w)) for w in texts]          # `Bearer` and a space after it read as a header to the secret check, which would hide the next word: the quote ends the word
+    quoted = [("'%s'" % w if w in common.SCHEMES else _scheme_safe(shlex.quote(w))) for w in texts]          # `Bearer` and a space after it read as a header to the secret check, which would hide the next word: the quote ends the word
     return " ".join(quoted)
 
 
@@ -786,26 +795,32 @@ def _layer_of(item: Mapping[str, str], base: str) -> Optional[str]:
     return None
 
 
+def _named(name: object, name_limit: int, reason: object, reason_limit: int) -> str:
+    """One entry of a list of RUNNING.md: the name a run supplied in inline code, then its reason. A bare `name: reason` is read by the log masker as `key: value`, and it hides the reason when the name holds a sensitive stem
+    (`oauth-token.hurl`, `password-reset`): the branch's own file would then fail its own check. A name in inline code is not a key, whatever it holds."""
+    return "`%s`: %s" % (_t(name, name_limit), _t(reason, reason_limit))
+
+
 def _left_out(plan: Mapping[str, Any], base: str = "") -> Dict[str, List[str]]:
     """`{layer: ["name: reason", ...]}` of everything the plan names as left out, in the words the run gave. A `refused` row has one of two shapes: `{flow, reason}` for a Maestro flow (layer: its surface, `mobile`
     when the row does not say) and `{file, reason}` for any other file the secret check or an import turned down (layer: the one its destination belongs to, `web` for the fixture and the policy)."""
     left: Dict[str, List[str]] = {}
     for row in plan["web"]["not_passed"]:
-        left.setdefault("web", []).append("%s: %s" % (_t(row.get("flow"), 80), _t(row.get("reason"), 200)))
+        left.setdefault("web", []).append(_named(row.get("flow"), 80, row.get("reason"), 200))
     for row in plan["refused"]:
         if "file" in row:
             layer = _layer_of({"dst": str(row["file"])}, base) or "web"
-            left.setdefault(layer, []).append("%s: %s" % (_t(row["file"], 120), _t(row.get("reason"), 200)))
+            left.setdefault(layer, []).append(_named(row["file"], 120, row.get("reason"), 200))
         else:
-            left.setdefault("mobile", []).append("%s: %s" % (_t(row.get("flow"), 80), _t(row.get("reason"), 200)))
+            left.setdefault("mobile", []).append(_named(row.get("flow"), 80, row.get("reason"), 200))
     for row in plan["mcp"]["unsupported"]:
-        left.setdefault("mcp", []).append("%s: %s" % (_t(row.get("target"), 80), _t(row.get("reason"), 300)))
+        left.setdefault("mcp", []).append(_named(row.get("target"), 80, row.get("reason"), 300))
     for row in plan["bats"]["not_passed"]:
-        left.setdefault("cli", []).append("%s: %s" % (_t(row.get("name"), 80), _t(row.get("reason"), 200)))
+        left.setdefault("cli", []).append(_named(row.get("name"), 80, row.get("reason"), 200))
     for row in plan["bats"]["dropped"]:
-        left.setdefault("cli", []).append("%s: %s" % (_t(row.get("name") or row.get("case"), 80), _t(row.get("reason"), 200)))
+        left.setdefault("cli", []).append(_named(row.get("name") or row.get("case"), 80, row.get("reason"), 200))
     for row in plan["telegram"]["not_passed"]:
-        left.setdefault("telegram", []).append("%s: %s" % (_t(row.get("name"), 80), _t(row.get("reason"), 200)))
+        left.setdefault("telegram", []).append(_named(row.get("name"), 80, row.get("reason"), 200))
     return left
 
 
@@ -903,10 +918,10 @@ def _running_text(root: Path, run_dir: Path, run_id: str, document: Mapping[str,
             out += ["   npx playwright test -c %s %s" % (config_dst, " ".join(shlex.quote(s) for s in selected_specs))]
         for dst, name, record, inputs in selected_hurl:
             role = record.get("role") if record is not None else None
-            facts = ["origin in the run: %s" % _origin_of(record, env), "guard class: %s" % (_t(record.get("cls"), 40) if record is not None else "not recorded")]
+            facts = ["origin in the run: %s" % _origin_of(record, env), "guard class: %s" % (_scheme_safe(_t(record.get("cls"), 40)) if record is not None else "not recorded")]
             if role:
-                facts.append("role: %s" % _t(role, 63))
-            out += ["   # %s: %s" % (_t(name, 100), "; ".join(facts))]
+                facts.append("role: %s" % _scheme_safe(_t(role, 63)))
+            out += ["   # `%s`: %s" % (_t(name, 100), "; ".join(facts))]            # the name in inline code: `# <name>: ...` reads as a key and a value to the log masker
             if role and isinstance(role, str) and isinstance(logins.get(role), dict):
                 line = _login_line(logins[role], role)
                 out += ["   # its token comes from a login step the run made first: %s" % (line if line is not None else "see api/logins.json of the run")]
@@ -1566,9 +1581,19 @@ def _plan(root: Path, run_id: str, folder: Optional[str], mcp_framework: Optiona
     pins.update(bats_pins_found)
     pins.update(telegram_deps)
     warnings: List[str] = []
+
+    def companion(name: str, text: str, dst: str) -> None:
+        """Stage a generated file of the branch unless the secret check turns it down: it is then refused like any copied file (listed in `refused` with its reason, never a value; a warning says so) and the tests are still written."""
+        why = refusal(text, dst, project) if project is not None else None
+        if why is None:
+            _companion(run_dir, held, name, text, dst, add)
+        else:
+            refused.append({"file": dst, "reason": why})
+            warnings.append("%s is left out: it %s" % (dst, why))
+
     if any("%s/%s" % (base, spec) in listed for spec in specs):          # a spec that was refused leaves no config behind
         config_dst = "%s/%s" % (base, CONFIG_NAME)
-        _companion(run_dir, held, CONFIG_NAME, _playwright_config(config_dst, run_id), config_dst, add)
+        companion(CONFIG_NAME, _playwright_config(config_dst, run_id), config_dst)
     branch = BRANCH_PREFIX + run_id
     result = {"branch": branch, "worktree": str(root / STATE_FOLDER / run_id), "files": files,
               "dev_dependencies": pins, "skipped": skipped, "refused": refused, "web": {"not_passed": web_left, "smoke": _smoke_specs(run_dir, specs)}, "hurl": {"notes": hurl_notes}, "mcp": {"unsupported": unsupported, "notes": mcp_notes},
@@ -1576,7 +1601,7 @@ def _plan(root: Path, run_id: str, folder: Optional[str], mcp_framework: Optiona
     if pulled:
         result["pulled"] = _shown(root, run_dir)
     if files:
-        _companion(run_dir, held, "RUNNING.md", _running_text(root, run_dir, run_id, document, result, base), RUNNING_DST, add)
+        companion("RUNNING.md", _running_text(root, run_dir, run_id, document, result, base), RUNNING_DST)
     try:
         _keep_existing_companions(root, result["files"], warnings)         # the plan the human agrees to is the commit: a file the project already holds from an earlier codify is not listed
     except Exit:
@@ -2096,7 +2121,7 @@ def cmd_write(args: argparse.Namespace) -> int:
         if note.startswith(mcp_codify.NO_SERVER):
             sys.stderr.write("codify: warning: %s\n" % mask_text(note)[:2000])
     branch, worktree = result["branch"], Path(result["worktree"])
-    if not files:
+    if not [f for f in files if not _is_companion(f)]:                 # a generated companion alone is not something left to write
         reasons = "; ".join("%s: %s" % (u["target"], u["reason"]) for u in result["mcp"]["unsupported"])
         waiting = [c["name"] for c in result["bats"]["candidates"]]
         held_back = "; ".join("%s %s" % (r["file"], r["reason"]) for r in result["refused"] if "file" in r)

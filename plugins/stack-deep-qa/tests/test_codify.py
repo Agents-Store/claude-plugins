@@ -3263,14 +3263,14 @@ class RefusedFiles(unittest.TestCase):
         self.assertEqual(sorted(r["file"] for r in plan["refused"]), [self.BASE + "/specs/profile.spec.ts", "tests/hurl/deep-qa/orders.hurl"])
         left = codify._left_out(plan, self.BASE)
         self.assertEqual(sorted(left), ["api", "web"])
-        self.assertTrue(left["api"][0].startswith("tests/hurl/deep-qa/orders.hurl: "))
-        self.assertTrue(left["web"][0].startswith(self.BASE + "/specs/profile.spec.ts: "))
+        self.assertTrue(left["api"][0].startswith("`tests/hurl/deep-qa/orders.hurl`: "))
+        self.assertTrue(left["web"][0].startswith("`%s/specs/profile.spec.ts`: " % self.BASE))
         self.assertNotIn("None", " ".join(left["api"] + left["web"]))
         self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
         text = git(self.root, "show", "deep-qa/%s:deep-qa/RUNNING.md" % RUN)
         section = text.split("## What was not generated, and why")[1]
-        self.assertIn("`api`: nothing was generated: tests/hurl/deep-qa/orders.hurl: ", section)
-        self.assertIn("`web`: some files were left out: %s/specs/profile.spec.ts: " % self.BASE, section)
+        self.assertIn("`api`: nothing was generated: `tests/hurl/deep-qa/orders.hurl`: ", section)
+        self.assertIn("`web`: some files were left out: `%s/specs/profile.spec.ts`: " % self.BASE, section)
         self.assertNotIn("None:", section)
         for value in (DEMO_HEX, DEMO_ISSUED):
             self.assertNotIn(value, text)
@@ -3463,8 +3463,8 @@ class CodifyCompanions(unittest.TestCase):
     def test_running_md_names_every_hurl_origin_role_class_and_the_variables_it_was_run_with(self):
         text = self.write_rich()
         self.assertIn('hurl --test --variable base_url="${BASE_URL}" tests/hurl/deep-qa/orders.hurl', text)
-        self.assertIn("# orders.hurl: origin in the run: http://127.0.0.1:5000 (sandbox service web, port 3000); guard class: observe", text)
-        self.assertIn("# report.hurl: origin in the run: http://127.0.0.1:9000 (sandbox service api, port 8080); guard class: observe; role: viewer", text)
+        self.assertIn("# `orders.hurl`: origin in the run: http://127.0.0.1:5000 (sandbox service web, port 3000); guard class: observe", text)
+        self.assertIn("# `report.hurl`: origin in the run: http://127.0.0.1:9000 (sandbox service api, port 8080); guard class: observe; role: viewer", text)
         self.assertIn('hurl --test --variable base_url="${BASE_URL}" --variable token="${TOKEN}" tests/hurl/deep-qa/report.hurl', text)
         self.assertIn('hurl --test --variable base_url="${BASE_URL}" --variable token="${TOKEN}" --variable tenant="${TENANT}" tests/hurl/deep-qa/admin.hurl', text)
         self.assertIn("guard class: mutate; role: admin", text)
@@ -3526,7 +3526,7 @@ class CodifyCompanions(unittest.TestCase):
         text = git(self.root, "show", "deep-qa/%s:deep-qa/RUNNING.md" % RUN)
         section = text.split("## What was not generated, and why")[1]
         self.assertIn("`mobile`: nothing was generated: the run recorded no passing case", section)
-        self.assertIn("`telegram`: nothing was generated: tg-grammy-handler-smoke.test.ts: it did not pass", section)
+        self.assertIn("`telegram`: nothing was generated: `tg-grammy-handler-smoke.test.ts`: it did not pass", section)
 
     def test_running_md_says_the_specs_have_no_containment_and_lists_the_smoke_specs(self):
         text = self.write_rich()
@@ -3551,10 +3551,13 @@ class CodifyCompanions(unittest.TestCase):
         (self.run_dir / "api/hurl/4/invocation.json").write_text(json.dumps({"schema": "deep-qa/api-invocation@1", "tool": "hurl", "target": "http://u:%s@127.0.0.1:9000" % self.ADMIN_TOKEN,
                                                                            "spec": ["leak.hurl"], "paths": [], "peers": [], "role": None, "cls": "observe"}))
         with mock.patch.dict(os.environ, {"QA_ADMIN_TOKEN": self.ADMIN_TOKEN}):
-            self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+            self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)                # a refused companion is a refused file: the copied tests are still written
         self.assertIn("RUNNING.md", self.err)
         self.assertNotIn(self.ADMIN_TOKEN, self.err + self.out)
-        self.assertFalse(self.branch_exists())
+        self.assertNotIn("deep-qa/RUNNING.md", self.committed())
+        self.assertIn("tests/hurl/deep-qa/orders.hurl", self.committed())
+        self.assertEqual([r["file"] for r in json.loads(self.out)["refused"]], ["deep-qa/RUNNING.md"])
+        self.assertFalse((self.run_dir / "codify/RUNNING.md").exists())                              # and nothing with the value is left in the run folder
 
     def test_a_hurl_file_with_no_invocation_record_says_so_and_runs_last(self):
         text = self.write_rich()
@@ -3562,7 +3565,7 @@ class CodifyCompanions(unittest.TestCase):
         (self.run_dir / "api/hurl/1/invocation.json").unlink()
         self.assertEqual(self.main("plan", "--run", RUN), 0)
         staged = (self.run_dir / "codify/RUNNING.md").read_text()
-        self.assertIn("# orders.hurl: origin in the run: not recorded: the run kept no invocation record of this file; guard class: not recorded", staged)
+        self.assertIn("# `orders.hurl`: origin in the run: not recorded: the run kept no invocation record of this file; guard class: not recorded", staged)
         self.assertGreater(staged.index("orders.hurl"), staged.index("4. Run the mutate-class files"))
         self.assertIn("hurl --test --variable base_url=\"${BASE_URL}\"", text)
 
@@ -3583,7 +3586,7 @@ class CodifyCompanions(unittest.TestCase):
         self.assertEqual(len(lines), 48)
         for name in ["orders", "report", "admin"] + ["bulk%02d" % n for n in range(4, 49)]:
             self.assertEqual(len([l for l in lines if l.endswith("tests/hurl/deep-qa/%s.hurl" % name)]), 1, name)
-            self.assertIn("# %s.hurl: origin in the run:" % name, text)                       # its origin and guard class come with it
+            self.assertIn("# `%s.hurl`: origin in the run:" % name, text)                       # its origin and guard class come with it
         self.assertNotIn("more Hurl files", text)
         self.assertNotIn("... and", text.split("## Environment variables")[0])
         playwright = [line for line in text.splitlines() if line.strip().startswith("npx playwright test") and " specs/" in line]
@@ -3712,3 +3715,92 @@ class Codify6WebNote(unittest.TestCase):
         self.assertEqual(self.plan()[1], {})
         self.write_the_note()                                                                             # a second run writes a second note of the same files
         self.assertEqual(self.plan()[1], {})
+
+
+# ---------------------------------------------------------------- plan 6, pilot fix lane codify5: RUNNING.md passes its own check, and a data position refuses only a real secret
+
+SECRET_STEMS = ("auth", "oauth", "token", "secret", "password", "api_key", "session", "cookie", "bearer")      # the stems of `masking.SENSITIVE_NAME_RE` and the words around them
+
+
+class RunningNames(unittest.TestCase):
+    """R1: every name a run supplies (a Hurl file, a flow, a role, a Hurl variable, a left-out file) is written so that the log masker leaves the line of RUNNING.md unchanged, whatever stem the name holds; a companion that still
+    fails the check is refused like any other file and the copied tests are written."""
+    setUp = Codify.setUp
+    web_result = Codify.web_result
+    report = Codify.report
+    ran = Codify.ran
+    main = Codify.main
+    branch_exists = Codify.branch_exists
+    add_flow = CodifyCompanions.add_flow
+    committed = CodifyCompanions.committed
+    RUNNING = "deep-qa/RUNNING.md"
+
+    def stem_run(self):
+        """A run whose Hurl files, Hurl variables, roles, failed web flows and refused Hurl file carry every stem."""
+        import common
+        number = 10
+        for stem in SECRET_STEMS:
+            number += 1
+            name = "%s.hurl" % stem
+            self.ran(number, name, "GET {{base_url}}/%s\nAuthorization: Bearer {{token}}\nX-Case: {{%s}}\nHTTP 200\n" % (stem, stem), True)
+            (self.run_dir / "api/hurl" / str(number) / "invocation.json").write_text(json.dumps({"schema": "deep-qa/api-invocation@1", "tool": "hurl", "target": None, "spec": [name], "paths": [name], "peers": [],
+                                                                                                "service": "web", "port": 3000, "role": stem, "cls": "observe"}))
+            common.write_login(self.run_dir, stem, {"path": "/api/login", "fields": ["email", "password"], "token_field": "token", "scheme": "Bearer", "service": "api", "port": 8080, "target": None, "flow": None})
+            self.add_flow("%s-flow" % stem)                                                                    # passed, but no result of a run proves it: listed as left out
+        self.ran(40, "api_key-leak.hurl", "GET {{base_url}}/x\nX-Auth-Token: %s\nHTTP 200\n" % DEMO_HEX, True)
+
+    def running(self):
+        return git(self.root, "show", "deep-qa/%s:%s" % (RUN, self.RUNNING))
+
+    def test_every_stem_in_a_name_leaves_running_md_unchanged_and_write_goes_through(self):
+        self.stem_run()
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertIn(self.RUNNING, self.committed())
+        text = self.running()
+        self.assertEqual(codify.mask_text_keep_refs(text), text)
+        for stem in SECRET_STEMS:
+            for needle in ("%s.hurl" % stem, "%s-flow" % stem, "--variable %s=" % stem, "--role %s " % ("'bearer'" if stem == "bearer" else stem)):         # `bearer` and a blank would read as a header: it is quoted
+                self.assertIn(needle, text, needle)
+        refused = json.loads(self.out)["refused"]
+        self.assertEqual([r["file"] for r in refused], ["tests/hurl/deep-qa/api_key-leak.hurl"])           # the file with an issued-looking literal stays out, the rest is written
+
+    def test_a_refused_maestro_flow_and_a_refused_file_with_a_stem_in_the_name_leave_the_line_unchanged(self):
+        self.stem_run()
+        plan = codify.plan(self.root, RUN)
+        plan["refused"] += [{"flow": "%s-login" % stem, "reason": "edited since its run"} for stem in SECRET_STEMS]
+        plan["mcp"]["unsupported"].append({"target": "mcp:oauth-server", "reason": "a Go server has no in-process test client"})
+        document = codify.flows.load(self.run_dir)
+        text = codify._running_text(self.root, self.run_dir, RUN, document, plan, "tests/e2e/deep-qa")
+        self.assertEqual(codify.mask_text_keep_refs(text), text)
+        self.assertIsNone(codify.refusal(text, self.RUNNING, self.root))
+        for stem in SECRET_STEMS:
+            self.assertIn("%s-login" % stem, text)
+
+    def test_a_copied_file_with_a_token_literal_is_still_refused(self):
+        self.ran(5, "issued.hurl", "GET {{base_url}}/x\nHTTP 200\n", True)
+        (self.run_dir / "api/hurl/5/in/issued.hurl").write_text("GET {{base_url}}/x\nX-Auth-Token: %s\nHTTP 200\n" % DEMO_HEX)
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual([r["file"] for r in plan["refused"]], ["tests/hurl/deep-qa/issued.hurl"])
+        self.assertIn("a literal credential in a data position", plan["refused"][0]["reason"])
+        self.assertNotIn(DEMO_HEX, json.dumps(plan))
+
+    def test_a_companion_that_fails_the_check_is_refused_like_a_file_and_the_copied_tests_are_written(self):
+        with mock.patch.object(codify, "_running_text", lambda *a, **k: "# Running\n\npassword: hunter2-demo-value\n"):
+            plan = codify.plan(self.root, RUN)
+            self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertNotIn(self.RUNNING, [f["dst"] for f in plan["files"]])
+        self.assertEqual([r for r in plan["refused"] if r["file"] == self.RUNNING][0]["file"], self.RUNNING)
+        self.assertNotIn("hunter2", json.dumps(plan))
+        self.assertNotIn(self.RUNNING, self.committed())
+        self.assertIn("tests/hurl/deep-qa/orders.hurl", self.committed())
+        self.assertIn("tests/e2e/deep-qa/specs/checkout.spec.ts", self.committed())
+        self.assertIn(self.RUNNING, json.loads(self.out)["refused"][0]["file"])
+
+    def test_a_companion_alone_is_not_something_left_to_write(self):
+        plan = codify.plan(self.root, RUN)
+        only = dict(plan, files=[f for f in plan["files"] if codify._is_companion(f)])
+        self.assertEqual(sorted(f["dst"] for f in only["files"]), [self.RUNNING, "tests/e2e/deep-qa/playwright.deep-qa.config.ts"])
+        with mock.patch.object(codify, "_plan", return_value=(only, {}, self.run_dir, False)):
+            self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertIn("nothing to codify", self.err)
+        self.assertFalse(self.branch_exists())
