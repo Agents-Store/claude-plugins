@@ -1218,6 +1218,18 @@ class CallControls(Base):
         self.assertEqual(self.call(), 0)
         self.assertNotIn("expect", self.last_json())
 
+    def test_the_echoed_expect_text_is_masked_like_the_answers_text(self):                                      # mobile-mcp-cli-telegram-M4
+        self.endpoint("http")
+        shaped = "Bearer " + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4"                                                       # a credential in the shape the output masking knows, built from fragments
+        self.fake.replies["tools/call"] = [(5, json.dumps({"result": {"isError": True, "content": [{"type": "text", "text": "Path outside the root: ../etc"}]}}), '{"error":"tool_error","exit":5}')]
+        self.assertEqual(self.call("--expect-text", shaped), 4)                                                    # the answer never held it: the assertion fails
+        printed = self.last_json()
+        self.assertFalse(printed["expect"]["found"])
+        self.assertNotIn(shaped.split()[1], json.dumps(printed))                                                   # the pasted token is not echoed
+        self.assertNotIn(shaped.split()[1], self.err.getvalue())
+        self.assertEqual(self.call("--expect-text", "outside the root"), 0)                                        # a plain text is echoed as given
+        self.assertEqual(self.last_json()["expect"], {"text": "outside the root", "found": True})
+
     def test_two_concurrent_inspector_calls_of_one_run_never_hold_the_container_name_together(self):            # A5 (g102)
         import threading
         self.endpoint()

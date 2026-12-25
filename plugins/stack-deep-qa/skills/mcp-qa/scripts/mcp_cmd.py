@@ -1043,8 +1043,9 @@ def _call(args: argparse.Namespace, ctx: Ctx) -> int:
     if args.print_text:
         printed["text"] = text
     missing = args.expect_text is not None and args.expect_text not in text
+    expected = importkit.mask_string(args.expect_text, root) if args.expect_text is not None else ""         # the user's own text, masked as the answer's text is: a pasted token is never echoed
     if args.expect_text is not None:
-        printed["expect"] = {"text": args.expect_text, "found": not missing}
+        printed["expect"] = {"text": expected, "found": not missing}
     sys.stdout.write(json.dumps(printed) + "\n")
     if call.status in CALL_STEP_FAILED:                         # no answer to read: a failed step, never an empty result (as in `inventory`)
         warn("%s: %s" % (call.status, _hint(call.status, era, ctx)))
@@ -1052,7 +1053,7 @@ def _call(args: argparse.Namespace, ctx: Ctx) -> int:
     if call.status not in CALL_ANSWERS:                         # exit 0 means a call file was written, not that the call worked: its status is what the server did
         warn("%s: %s (exit 0 means the call file %d.json was written: read its status)" % (call.status, _hint(call.status, era, ctx), call.n))
     if missing:                                                 # the assertion failed; the call file is written all the same
-        warn("the answer's text does not contain %s (call file %d.json)" % (plain_text(args.expect_text, 80), call.n))
+        warn("the answer's text does not contain %s (call file %d.json)" % (plain_text(expected, 80), call.n))
         return 4
     return 0
 
