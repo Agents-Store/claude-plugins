@@ -779,6 +779,12 @@ class Sandbox(unittest.TestCase):
                       {"security_opt": ["no-new-privileges:true"]}, {"cap_add": []}, {"devices": []}, {"cgroup": "private"},
                       {"pid": "service:db"}, {"ipc": "shareable"}, {"ipc": "private"}, {"read_only": True}):
             self.assertEqual(self.refusals(patch), [], patch)
+        for patch, start in (({"cap_add": ["NET_ADMIN"]}, "service web sets cap_add"), ({"devices": ["/dev/sda:/dev/sda"]}, "service web sets devices"), ({"privileged": True}, "service web is privileged")):
+            found = " ".join(self.refusals(patch))                      # row 10: the start of the reason is as it was, and one clause says what a user can do
+            self.assertIn(start, found)
+            self.assertIn("(the sandbox adds no capability and no device: give up --compose a Compose file of your own without it, in .deep-qa/env/, or test that service outside the sandbox)", found)
+            self.assertIn("a Compose file of your own", found)
+        self.assertNotIn("a Compose file of your own", " ".join(self.refusals({"userns_mode": "host"})))        # the other reasons keep their wording
 
     def test_a_top_level_network_cannot_be_external_or_the_host_one(self):         # security review H2
         for networks in ({"n": {"external": True}}, {"host": {"name": "host", "external": True}},
@@ -2532,16 +2538,20 @@ class StateFolder(unittest.TestCase):
 
 class MailServer(BaseHTTPRequestHandler):
     messages = [{"ID": "m1", "Subject": "Your code"}]
+    totals = {}                                          # extra keys of the search answer (`total`, `messages_count`)
+    text = ("Hello Jane, your code is 482913. Confirm: "
+            "https://shop.example.test/confirm/abc and https://shop.example.test/help")
+    searches = []                                        # the search paths the server saw
 
     def log_message(self, *args):
         pass
 
     def do_GET(self):
         if self.path.startswith("/api/v1/search?"):
-            body = {"messages": self.messages}
+            type(self).searches.append(self.path)
+            body = {"messages": self.messages, **self.totals}
         elif self.path == "/api/v1/message/m1":
-            body = {"Subject": "Your code", "Text": "Hello Jane, your code is 482913. Confirm: "
-                    "https://shop.example.test/confirm/abc and https://shop.example.test/help"}
+            body = {"Subject": "Your code", "Text": self.text}
         else:
             self.send_response(404)
             self.end_headers()
@@ -2556,6 +2566,29 @@ class MailServer(BaseHTTPRequestHandler):
 
 class EmptyMailServer(MailServer):
     messages = []
+
+
+class ListedMailServer(MailServer):
+    messages = [{"ID": "m1", "Subject": "Your code", "Created": "2026-12-25T10:03:00Z"},
+                {"ID": "m0", "Subject": "Reset your password", "Created": "2026-12-25T10:02:00Z"},
+                {"ID": "mx", "Subject": "Welcome " + "w" * 300, "Created": "2026-12-25T10:01:00Z"}]
+    totals = {"total": 57, "messages_count": 3}
+    searches = []
+
+
+class SandboxLinkMailServer(MailServer):
+    text = "Reset your password: http://127.0.0.1:38080/reset?token=abc123def456ghi789 (or http://elsewhere.example.test/x)"
+    searches = []
+
+
+class ForeignLinkMailServer(MailServer):
+    text = "Reset your password: https://shop.example.test/reset?token=abc123def456ghi789 and http://127.0.0.1:38080/help"
+    searches = []
+
+
+class NoLinkMailServer(MailServer):
+    text = "Your code is 482913"
+    searches = []
 
 
 class MailFetch(unittest.TestCase):
@@ -2582,6 +2615,86 @@ class MailFetch(unittest.TestCase):
         with mock.patch("sys.stderr", io.StringIO()):
             rc = sandbox.main(["_mail-fetch", base, "--to", "jane@example.test"])
         self.assertEqual(rc, 4)
+
+    def fetch(self, handler, *extra):
+        base = self.serve(handler)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            rc = sandbox.main(["_mail-fetch", base, "--to", "jane@example.test", *extra])
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_mail_fetch_list_prints_the_count_and_the_messages(self):
+        rc, out, _err = self.fetch(ListedMailServer, "--list")
+        self.assertEqual(rc, 0)
+        lines = out.splitlines()
+        self.assertEqual(lines[:4], ["subject: Your code", "link: https://shop.example.test/confirm/abc", "link: https://shop.example.test/help", "code: 482913"])   # the default output, first
+        self.assertEqual(lines[4], "messages: 57")
+        found = [line for line in lines if line.startswith("message: ")]
+        self.assertEqual(found[:2], ["message: 2026-12-25T10:03:00Z | Your code", "message: 2026-12-25T10:02:00Z | Reset your password"])    # newest first
+        self.assertEqual(len(found), 3)
+        self.assertLess(len(found[2]), 260)                                                                                   # the subject is cut at 200
+        self.assertIn("limit=20", ListedMailServer.searches[-1])
+
+    def test_mail_fetch_without_list_prints_what_it_printed_before(self):
+        rc, out, _err = self.fetch(ListedMailServer)
+        self.assertEqual((rc, out.splitlines()), (0, ["subject: Your code", "link: https://shop.example.test/confirm/abc", "link: https://shop.example.test/help", "code: 482913"]))
+        self.assertIn("limit=1", ListedMailServer.searches[-1])
+
+    def test_mail_fetch_list_count_falls_back_to_messages_count_and_then_to_the_messages_returned(self):
+        class CountOnly(ListedMailServer):
+            totals = {"messages_count": 12}
+            searches = []
+
+        class Bare(ListedMailServer):
+            totals = {}
+            searches = []
+        self.assertIn("messages: 12", self.fetch(CountOnly, "--list")[1].splitlines())
+        self.assertIn("messages: 3", self.fetch(Bare, "--list")[1].splitlines())
+
+    def test_mail_fetch_list_shows_at_most_20_messages(self):
+        class Flood(ListedMailServer):
+            messages = [{"ID": "m1", "Subject": "Reset %d" % i, "Created": "t%d" % i} for i in range(25)]
+            totals = {"total": 25}
+            searches = []
+        out = self.fetch(Flood, "--list")[1]
+        self.assertEqual(len([line for line in out.splitlines() if line.startswith("message: ")]), 20)
+
+    def test_save_link_writes_the_first_link_of_the_newest_mail_as_one_private_line(self):
+        folder = make_project(self, {})
+        target = folder / "reset-link.txt"
+        rc, out, err = self.fetch(SandboxLinkMailServer, "--save-link", str(target), "--link-host", "127.0.0.1:38080")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(target.read_text(), "http://127.0.0.1:38080/reset?token=abc123def456ghi789\n")
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+        self.assertIn("saved link: %s" % target, out)
+        self.assertIn("subject: Your code", out)
+        self.assertNotIn("abc123def456ghi789", out + err)                                                    # the path is printed, never the token
+
+    def test_save_link_refuses_a_link_to_another_host_an_existing_file_and_a_mail_without_a_link(self):
+        folder = make_project(self, {})
+        target = folder / "reset-link.txt"
+        rc, _out, err = self.fetch(ForeignLinkMailServer, "--save-link", str(target), "--link-host", "127.0.0.1:38080")      # the FIRST link is the one that counts
+        self.assertEqual(rc, 4)
+        self.assertIn("not a host of this run's sandbox", err)
+        self.assertFalse(target.exists())
+        rc, _out, err = self.fetch(SandboxLinkMailServer, "--save-link", str(target), "--link-host", "127.0.0.1:38081")       # the right host, the wrong port
+        self.assertEqual(rc, 4)
+        self.assertFalse(target.exists())
+        rc, _out, _err = self.fetch(NoLinkMailServer, "--save-link", str(target), "--link-host", "127.0.0.1:38080")
+        self.assertEqual(rc, 4)
+        target.write_text("old\n")
+        rc, _out, err = self.fetch(SandboxLinkMailServer, "--save-link", str(target), "--link-host", "127.0.0.1:38080")
+        self.assertEqual(rc, 2)
+        self.assertEqual(target.read_text(), "old\n")
+
+    def test_save_link_accepts_a_service_name_as_the_host(self):
+        class ByName(MailServer):
+            text = "Open http://web:3000/verify?code=1 now"
+            searches = []
+        folder = make_project(self, {})
+        rc, _out, err = self.fetch(ByName, "--save-link", str(folder / "link.txt"), "--link-host", "web")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual((folder / "link.txt").read_text(), "http://web:3000/verify?code=1\n")
 
 
 class PrivateFiles(unittest.TestCase):
@@ -3091,6 +3204,54 @@ class Restart(LaneBase):
         rc, _out, err = self.run_cmd(Scripted(answers=[(" restart ", (1, "", "no such service: web"))]), "restart", "--run", RUN, "--service", "web")
         self.assertEqual(rc, 4)
         self.assertIn("no such service", err)
+
+
+class MailCommand(LaneBase):
+    """Rows 8 and A1: `mail --list` and `mail --save-link PATH` reach the guarded fetch; the path rule is checked before anything runs."""
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.up(FakeDocker(config=CONFIG_MAIL, host_port=49300))[0], 0)
+        self.fake = FakeDocker(compose_ps=compose_ps(("web", "example/shop"), ("mail", "axllent/mailpit:v1")), mail_out="subject: Welcome\n")
+
+    def fetch_call(self, fake):
+        return next(c for c in fake.calls if "_mail-fetch" in c)
+
+    def test_mail_list_is_passed_to_the_guarded_fetch(self):
+        rc, _out, err = self.run_cmd(self.fake, "mail", "--run", RUN, "--to", "jane@example.test", "--list")
+        self.assertEqual(rc, 0, err)
+        call = self.fetch_call(self.fake)
+        self.assertEqual(call[call.index("_mail-fetch"):][-1], "--list")
+        self.assertIn("qa_guard.py", " ".join(call))
+        self.assertIn("--class observe", " ".join(call))
+        fake = FakeDocker(compose_ps=compose_ps(("mail", "axllent/mailpit:v1")))
+        self.run_cmd(fake, "mail", "--run", RUN, "--to", "jane@example.test")
+        self.assertNotIn("--list", self.fetch_call(fake))                                           # without the flag the call is what it was
+
+    def test_save_link_is_passed_with_an_absolute_path_in_the_run_folder_and_the_hosts_of_the_sandbox(self):
+        run_dir = self.root / ".deep-qa/runs" / RUN
+        rc, out, err = self.run_cmd(self.fake, "mail", "--run", RUN, "--to", "jane@example.test", "--save-link", "reset-link.txt")
+        self.assertEqual(rc, 0, err)
+        call = self.fetch_call(self.fake)
+        self.assertEqual(call[call.index("--save-link") + 1], str(run_dir.resolve() / "reset-link.txt"))
+        hosts = [call[i + 1] for i, word in enumerate(call) if word == "--link-host"]
+        self.assertIn("127.0.0.1:49300", hosts)
+        self.assertIn("web", hosts)
+        self.assertEqual(out, "subject: Welcome\n")
+
+    def test_save_link_refuses_a_path_outside_the_run_folder_and_an_existing_file(self):
+        run_dir = self.root / ".deep-qa/runs" / RUN
+        (run_dir / "taken.txt").write_text("x\n")
+        (run_dir / "sub").mkdir()
+        (self.root / "outside-link").symlink_to(run_dir / "nowhere")
+        (run_dir / "ln").symlink_to(self.root)
+        for path in (str(self.root / "elsewhere.txt"), "../elsewhere.txt", "/etc/deep-qa-link.txt", "taken.txt", str(run_dir / "env.json"), "missing-folder/x.txt", "ln/x.txt", "", str(run_dir)):
+            fake = FakeDocker(compose_ps=compose_ps(("mail", "axllent/mailpit:v1")))
+            rc, _out, err = self.run_cmd(fake, "mail", "--run", RUN, "--to", "jane@example.test", "--save-link", path)
+            self.assertEqual(rc, 2, path)
+            self.assertFalse(any("_mail-fetch" in " ".join(c) for c in fake.calls), path)
+        self.assertEqual((run_dir / "taken.txt").read_text(), "x\n")
+        fake = FakeDocker(compose_ps=compose_ps(("mail", "axllent/mailpit:v1")))
+        self.assertEqual(self.run_cmd(fake, "mail", "--run", RUN, "--to", "jane@example.test", "--save-link", "sub/ok.txt")[0], 0)
 
 
 @unittest.skipUnless(os.environ.get("DEEP_QA_LIVE") == "1", "set DEEP_QA_LIVE=1 to start real containers")

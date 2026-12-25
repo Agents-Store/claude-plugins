@@ -988,6 +988,10 @@ def _owned_network(name: str) -> Optional[str]:
     return provision.owned_network_suffix(name)
 
 
+NO_PRIVILEGE_HINT = ("(the sandbox adds no capability and no device: give up --compose a Compose file of your own without it, in .deep-qa/env/, "
+                     "or test that service outside the sandbox)")       # what a user can do about `privileged`, `cap_add` and `devices`
+
+
 def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
     """Why the project's Compose configuration may not run in the sandbox; an allow-list over `compose config`.
 
@@ -1036,10 +1040,10 @@ def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
                 why.append("bind-mounts %s, which is the guard's state folder (%s) or inside it: bind a folder of your own (or the project root, which the sandbox "
                            "covers)" % (_shown(root, source), STATE_NAME))
         if service.get("privileged") in (True, "true"):
-            why.append("is privileged")
+            why.append("is privileged " + NO_PRIVILEGE_HINT)
         for key in ("cap_add", "devices", "device_cgroup_rules", "userns_mode", "uts"):
             if _set(service.get(key)):
-                why.append("sets %s" % key)
+                why.append("sets %s%s" % (key, " " + NO_PRIVILEGE_HINT if key in ("cap_add", "devices") else ""))
         if _set(service.get("cgroup")) and service.get("cgroup") != "private":
             why.append("sets cgroup %s" % plain_text(service.get("cgroup"), 40))
         options = service.get("security_opt")
@@ -2118,17 +2122,49 @@ def _mail_port(root: Path, run_id: str, env: Mapping[str, Any]) -> int:
     raise Exit(4, "this sandbox has no mailpit service with a published port 8025")
 
 
+def _link_path(root: Path, run_id: str, given: str) -> Path:
+    """The absolute path for `mail --save-link GIVEN`: a NEW file directly in a folder that exists inside the run's own folder (a relative path is the run folder's; a link that leads out does not count), no `..` trick.
+    Exit 2 otherwise (checked before anything runs; the fetch creates the file with `O_EXCL`, so a file that appears meanwhile is refused too)."""
+    base = os.path.realpath(str(paths.run_dir(root, run_id)))
+    full = os.path.normpath(os.path.join(base, given)) if given.strip() else ""
+    name = os.path.basename(full)
+    parent = os.path.realpath(os.path.dirname(full)) if full else ""
+    if not full or name in ("", ".", "..") or os.path.commonpath([base, parent]) != base or not os.path.isdir(parent):
+        raise Exit(2, "--save-link is a path in a folder that exists inside this run's own folder (%s)" % plain_text(os.path.join(".deep-qa", "runs", run_id), 80))
+    target = os.path.join(parent, name)
+    if os.path.lexists(target):
+        raise Exit(2, "--save-link names a file that exists already: the link goes to a new file")
+    return Path(target)
+
+
+def _sandbox_hosts(env: Mapping[str, Any]) -> List[str]:
+    """The hosts that the run's own sandbox owns, as `mail --save-link` reads them: each service name (any port), and each published host port on the loopback address and `localhost`."""
+    found = set()
+    for service, by_target in env["services"].items():
+        found.add(str(service))
+        for port in by_target.values():
+            if isinstance(port, int):
+                found.update(("%s:%d" % (LOOPBACK, port), "localhost:%d" % port))
+    return sorted(found)
+
+
 def cmd_mail(args: argparse.Namespace) -> int:
     root = args.root_path
     _need_unbound_run(root, args.run)
     if _ADDRESS_RE.fullmatch(args.to) is None:
         raise Exit(2, "--to is an e-mail address")
+    saved = _link_path(root, args.run, args.save_link) if args.save_link is not None else None
     env = load_env(root, args.run)
     _use_recorded_env_file(root, env)
     base = "http://%s:%d/" % (LOOPBACK, _mail_port(root, args.run, env))
+    extra: List[str] = ["--list"] if args.list else []
+    if saved is not None:
+        extra += ["--save-link", str(saved)]
+        for host in _sandbox_hosts(env):
+            extra += ["--link-host", host]
     command = guard_argv("--root", str(root), "run", "--class", "observe", "--target", base, "--run", args.run,
                          "--surface", "web", "--", sys.executable, "-B", str(Path(__file__).resolve()),
-                         "_mail-fetch", base, "--to", args.to)
+                         "_mail-fetch", base, "--to", args.to, *extra)
     code, out, err = _run(root, command, 120.0)
     if out:
         sys.stdout.write(_relay(out))
@@ -2149,15 +2185,24 @@ def _get_json(opener: Any, url: str) -> Any:
         raise Exit(4, "the mail service did not answer with JSON")
 
 
-def fetch_mail(base: str, to: str) -> List[str]:
-    """Subject, links and digit codes of the newest message to `to`, as printable lines. Loopback only."""
+def _total_of(found: Mapping[str, Any], returned: int) -> int:
+    """The search answer's total count: `total`, else `messages_count`, else the number of messages returned."""
+    for key in ("total", "messages_count"):
+        value = found.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+    return returned
+
+
+def _read_mail(base: str, to: str, limit: int) -> Tuple[List[dict], int, dict]:
+    """`(messages, total, newest message)` for `to`: the search answer's messages (at most `limit`, newest first), its total count and the body of the newest one. Loopback only."""
     parsed = urllib.parse.urlparse(base)
     if parsed.scheme != "http" or parsed.hostname != LOOPBACK:
         raise Exit(2, "the mail service is read on %s only" % LOOPBACK)
     root_url = base if base.endswith("/") else base + "/"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        found = _get_json(opener, root_url + "api/v1/search?query=" + urllib.parse.quote("to:" + to) + "&limit=1")
+        found = _get_json(opener, root_url + "api/v1/search?query=" + urllib.parse.quote("to:" + to) + "&limit=%d" % limit)
         messages = found.get("messages") if isinstance(found, dict) else None
         if not isinstance(messages, list) or not messages or not isinstance(messages[0], dict) \
                 or not isinstance(messages[0].get("ID"), str):
@@ -2167,24 +2212,74 @@ def fetch_mail(base: str, to: str) -> List[str]:
         raise Exit(4, "the mail service is not reachable: %s" % type(exc).__name__)
     if not isinstance(message, dict):
         raise Exit(4, "the mail service did not answer with a message")
+    shown = [m for m in messages[:limit] if isinstance(m, dict)]
+    return shown, _total_of(found, len(messages)), message
+
+
+def _links_of(message: Mapping[str, Any]) -> List[str]:
     body = str(message.get("Text") or message.get("HTML") or "")
-    lines = ["subject: " + plain_text(message.get("Subject") or "", 200)]
     seen: List[str] = []
     for url in _URL_RE.findall(body):
         url = url.rstrip(".,;")
         if url not in seen:
             seen.append(url)
-    lines += ["link: " + plain_text(url, 500) for url in seen[:MAX_LINKS]]
+    return seen
+
+
+def fetch_mail(base: str, to: str, list_messages: bool = False) -> List[str]:
+    """Subject, links and digit codes of the newest message to `to`, as printable lines. Loopback only. With `list_messages` the lines end with `messages: N` (the search answer's total count) and one
+    `message: <created> | <subject>` line per message, newest first, at most `MAIL_LIST`."""
+    messages, total, message = _read_mail(base, to, MAIL_LIST if list_messages else 1)
+    body = str(message.get("Text") or message.get("HTML") or "")
+    lines = ["subject: " + plain_text(message.get("Subject") or "", 200)]
+    lines += ["link: " + plain_text(url, 500) for url in _links_of(message)[:MAX_LINKS]]
     codes: List[str] = []
     for code in _CODE_RE.findall(re.sub(r"https?://\S+", " ", body)):
         if code not in codes:
             codes.append(code)
     lines += ["code: " + code for code in codes[:MAX_CODES]]
+    if list_messages:
+        lines.append("messages: %d" % total)
+        lines += ["message: %s | %s" % (plain_text(m.get("Created") or "", 40), plain_text(m.get("Subject") or "", 200)) for m in messages[:MAIL_LIST]]
     return lines
 
 
+def _host_allowed(url: str, allowed: Sequence[str]) -> bool:
+    """Whether `url` goes to a host the run's sandbox owns (`_sandbox_hosts`: a service name, or `host:port` of a published port); http or https only."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+        host, port = (parsed.hostname or "").lower(), parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https") or not host:
+        return False
+    port = port or (443 if parsed.scheme == "https" else 80)
+    return any(entry.lower() == host or entry.lower() == "%s:%d" % (host, port) for entry in allowed)
+
+
+def _save_link(url: str, target: str) -> None:
+    """The one line `URL` in a NEW file `target`, mode 0600 (`O_EXCL`: an existing file or link is refused, exit 2)."""
+    try:
+        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        raise Exit(2, "--save-link names a file that exists already: the link goes to a new file")
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(url + "\n")
+    os.chmod(target, 0o600)
+
+
 def cmd_mail_fetch(args: argparse.Namespace) -> int:
-    for line in fetch_mail(args.url, args.to):
+    lines = fetch_mail(args.url, args.to, args.list)
+    if args.save_link is not None:
+        _messages, _total, message = _read_mail(args.url, args.to, 1)
+        links = _links_of(message)
+        if not links:
+            raise Exit(4, "the newest mail to %s has no link to save" % plain_text(args.to, 80))
+        if not _host_allowed(links[0], args.link_host or []):
+            raise Exit(4, "the first link of the newest mail goes to %s, which is not a host of this run's sandbox: nothing saved" % plain_text(urllib.parse.urlparse(links[0]).hostname or "?", 80))
+        _save_link(links[0], args.save_link)
+        lines = [mask_text(line) if line.startswith("link: ") else line for line in lines] + ["saved link: %s" % args.save_link]        # the path, and the link as before with its token hidden
+    for line in lines:
         _say(line)
     return 0
 
@@ -2254,11 +2349,17 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("mail", help="print subject, links and codes of the newest mail to an address (Mailpit)")
     p.add_argument("--run", required=True)
     p.add_argument("--to", required=True, metavar="ADDRESS")
+    p.add_argument("--list", action="store_true", help="also print `messages: N` (the search answer's total count) and one `message: <created> | <subject>` line per message, newest first, at most %d" % MAIL_LIST)
+    p.add_argument("--save-link", metavar="PATH", help="write the first link of the newest mail to a NEW file PATH inside the run's own folder (a relative path is the run folder's; mode 0600; one line, the URL), only when the link goes to a host of this run's "
+                                                       "sandbox (a service name, or a published loopback port); prints the path and the link with its token hidden, never the token; a path outside the run folder or an existing file is exit 2, a link to another host is exit 4")
     p.set_defaults(func=cmd_mail)
 
     p = sub.add_parser("_mail-fetch", help=argparse.SUPPRESS)
     p.add_argument("url")
     p.add_argument("--to", required=True)
+    p.add_argument("--list", action="store_true")
+    p.add_argument("--save-link", metavar="PATH")
+    p.add_argument("--link-host", action="append", default=[], metavar="HOST")
     p.set_defaults(func=cmd_mail_fetch)
     return parser
 
