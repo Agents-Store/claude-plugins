@@ -2870,6 +2870,10 @@ class FwMobileLane(unittest.TestCase):                                          
         for needle in ("Besides the one-origin rule above, **a value without a scheme that reads as a host is checked too.**", "`//host/path`", "a `host:port`", "a dotted name (`api.example.test`, `192.0.2.7`", "or it is exit 4",
                        "A version (`1.2.3`), a time (`12:30`), a plain word (`staging`)"):
             self.assertIn(needle, building, needle)
+        for needle in ("**Every host the value names is checked, not only the first:**", "the whole authority of a `//` value", "split on `,`, `;`, `&` and `@`", "`127.0.0.1:8080@evil.example.test` are exit 4",
+                       "A `//` value with a login in its authority (`//user@host`) or a second `//` after it is exit 2"):       # fix round 1: the docs say what the code checks
+            self.assertIn(needle, building, needle)
+        self.assertIn("every host a value names is checked, not only the first", flat(self.MOBILE / "SKILL.md"))
         self.assertNotIn("a value that does not start with a scheme is not checked", building)
         self.assertIn("a value that reads as a host (`host:port`, `//host/path`, a dotted name)", flat(self.MOBILE / "SKILL.md"))
         self.assertIn("so must the host of a value that reads as a host", build_app.BUILD_VAR_HELP)

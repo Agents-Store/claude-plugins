@@ -17,7 +17,7 @@ allow-list (`build_env`); the plugin's own secrets never reach it.
   its `release` file says 17 (read, never run), else the pinned JDK; the user's node and npm on `PATH`, else the pinned Node. A lease build uses the pinned tools.
   `build.json` records `sdk`, `jdk` and `node` as `user` or `pinned`. The preflight reads `compileSdk` and the Gradle wrapper from `HEAD`, the commit that is built.
 - `--build-var NAME=VALUE` (repeatable, `build-android-debug` and `build-ios-simulator`) gives an Expo or React Native build a public variable (`parse_build_vars`): `EXPO_PUBLIC_` and capitals, no `SECRET`, `TOKEN`, `PASSWORD`, `PRIVATE` or `KEY` in the
-  name, a short plain value that is no live credential, and a URL value, or a value that reads as a host (`host_in_value`), must be an origin or a host of the app target's `backends` in the scope (exit 4 otherwise). The variables are in the environment of the bundling steps only (`Step.env` of `expo prebuild`, Gradle,
+  name, a short plain value that is no live credential, and a URL value, or a value that reads as a host (`hosts_in_value`), must be an origin or a host of the app target's `backends` in the scope (exit 4 otherwise). The variables are in the environment of the bundling steps only (`Step.env` of `expo prebuild`, Gradle,
   `xcodebuild`), never of the install step; `build.json` and `ios-build.json` record the names (`build_vars`), never the values.
 - `--cleartext-sandbox` (`build-android-debug` only) is a test patch (`manifest_patch.py`): in the scratch copy, after `expo prebuild` and before Gradle, the application element gets
   `android:networkSecurityConfig` and `res/xml/deepqa_network_security_config.xml` allows cleartext for the loopback hosts among the scope's backends (exit 4 when there are none, or when the manifest
@@ -579,7 +579,11 @@ BUILD_VAR_SECRET_WORDS = ("SECRET", "TOKEN", "PASSWORD", "PRIVATE", "KEY")
 BUILD_VAR_VALUE = re.compile(r"[A-Za-z0-9:/._?=&%@+,;~-]{1,300}")
 _URL_START = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 # A value without a scheme that still names a host: `//host/path`, `host:port` and a dotted name or an IPv4 address (optionally with a port and a path). The same backend rule applies to it.
-_HOST_FORM = re.compile(r"(?P<host>[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.?)(?::(?P<port>[0-9]{1,5}))?(?:[/?].*)?")
+_HOST_PORT = r"(?P<host>[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.?)(?::(?P<port>[0-9]{1,5}))?"
+_HOST_FORM = re.compile(_HOST_PORT + r"(?:[/?].*)?")
+_AUTHORITY = re.compile(_HOST_PORT)
+_PIECE_SPLIT = re.compile(r"[,;&@]")                                                   # a value without `//` may hold several hosts (a list, `host:port@host`); every piece is read on its own
+_LOCAL_PART = re.compile(r"[A-Za-z0-9._%+-]+")                                         # the part of an email address before its `@`
 _IPV4 = re.compile(r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?:\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}")
 _DOTTED_NAME = re.compile(r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z](?:[A-Za-z0-9-]*[A-Za-z0-9])?")
 CLEARTEXT_PATCH = "cleartext-loopback"                  # the name in `build.json`'s `test_patches` of the loopback network security config (`--cleartext-sandbox`)
@@ -692,24 +696,17 @@ def _backend_key(parsed: Tuple[str, str, int]) -> Tuple[str, str, int]:
     return {"ws": "http", "wss": "https"}.get(parsed[0], parsed[0]), parsed[1], parsed[2]
 
 
-def host_in_value(value: str) -> Optional[Tuple[str, Optional[int]]]:
-    """`(host, port)` of a build-variable value that reads as a host without a scheme, else None. Reads as a host: a leading `//` (the host may be missing, then `("", None)`: nothing can match it), a
-    `host:port` whose host is a name with a letter or an IPv4 address, a dotted name whose last label starts with a letter (`api.example.test`), an IPv4 address, `localhost` and a bare IPv6 address, each
-    optionally followed by a path or a query. A version (`1.2.3`), a time (`12:30`), a word (`staging`), an email address and a path (`/api/v1`) are no host. The host is lower case, without a
-    trailing dot; the port is None when the value names none."""
-    if value.startswith("//"):
-        found = _HOST_FORM.match(value[2:])
-        if found is None:
-            return "", None
-        return found.group("host").rstrip(".").lower(), (int(found.group("port")) if found.group("port") else None)
-    if ":" in value and "." not in value and "/" not in value:
+def _one_host(piece: str) -> Optional[Tuple[str, Optional[int]]]:
+    """`(host, port)` when one piece (no `,`, `;`, `&` or `@` in it) reads as a host without a scheme: a `host:port` whose host is a name with a letter or an IPv4 address, a dotted name whose last label
+    starts with a letter (`api.example.test`), an IPv4 address, `localhost` or a bare IPv6 address, each optionally followed by a path or a query; else None. The host is lower case, without a trailing dot."""
+    if ":" in piece and "." not in piece and "/" not in piece:
         try:
-            ipaddress.IPv6Address(value)
+            ipaddress.IPv6Address(piece)
         except ValueError:
             pass
         else:
-            return value.lower(), None
-    found = _HOST_FORM.fullmatch(value)
+            return piece.lower(), None
+    found = _HOST_FORM.fullmatch(piece)
     if found is None:
         return None
     host = found.group("host").rstrip(".")
@@ -720,12 +717,39 @@ def host_in_value(value: str) -> Optional[Tuple[str, Optional[int]]]:
     return host.lower(), (int(port) if port else None)
 
 
+def hosts_in_value(value: str) -> List[Tuple[str, Optional[int]]]:
+    """Every `(host, port)` that a build-variable value without a scheme names; the list is empty when the value reads as no host. A value that starts with `//` names the host of its whole authority (the text
+    up to the first `/` or `?`): a list in it (`,`, `;` or `&`) holds one host per piece, a host that is missing or malformed is `("", None)` (nothing can match it), a login (`@`) is a ValueError (the caller stops 2, as it does for a URL),
+    and a second `//` after the authority is a ValueError too (a second host). Any other value is read piece by piece, split on `,`, `;`, `&` and `@`: each piece that reads as a host (`_one_host`) is listed, so
+    `127.0.0.1:8080@evil.example.test` and `evil.example.test,x` name `evil.example.test` too. An email address (`jane@example.test`: a local part that is no IPv4 address and no `localhost`, one `@`) is no host.
+    A version (`1.2.3`), a time (`12:30`), a word (`staging`) and a path (`/api/v1`) are no host. Ports are None when a piece names none."""
+    if value.startswith("//"):
+        rest = value[2:]
+        cut = re.search(r"[/?]", rest)
+        authority, tail = (rest[:cut.start()], rest[cut.start():]) if cut else (rest, "")
+        if "@" in authority:
+            raise ValueError("the value holds a login (`@` in the authority of a `//host` value): a build variable ends in the bundle that every user of the app receives")
+        if "//" in tail:
+            raise ValueError("the value holds a second host (a `//` after the authority): one variable names one host, and only that one is checked against the scope's backends")
+        found: List[Tuple[str, Optional[int]]] = []
+        for piece in re.split(r"[,;&]", authority):
+            named = _AUTHORITY.fullmatch(piece)
+            found.append((named.group("host").rstrip(".").lower(), int(named.group("port")) if named.group("port") else None) if named else ("", None))
+        return found
+    if value.count("@") == 1 and "," not in value and ";" not in value and "&" not in value:
+        local = value.partition("@")[0]
+        if _LOCAL_PART.fullmatch(local) and _IPV4.fullmatch(local) is None and local.lower() != "localhost":
+            return []
+    hosts = (_one_host(piece) for piece in _PIECE_SPLIT.split(value) if piece)
+    return [host for host in hosts if host is not None]
+
+
 def parse_build_vars(items: Optional[Sequence[str]], root: Path, app: str) -> Tuple[Tuple[str, str], ...]:
     """The `--build-var NAME=VALUE` options as `((name, value), ...)` in the order given. Stop 2 for bad input: no `=`, a name that is not `EXPO_PUBLIC_` and capitals, digits and underscores (at most 60 after
     the prefix) or that holds `SECRET`, `TOKEN`, `PASSWORD`, `PRIVATE` or `KEY`, the same name twice, a value that is empty, longer than 300 characters or outside `BUILD_VAR_VALUE`, that has the shape of a live
     credential (`secrets_scrub.production_shaped`) or is a URL with a login in it. Stop 4 for a value that is a URL whose origin (scheme, host and port) is not one of the `backends` of the scope's target of
-    `app` (read as `traffic_cmd.backend_origins` reads them), and for a value without a scheme that reads as a host (`host_in_value`: a `//host/path`, a `host:port`, a dotted name or an address) whose host,
-    and port when it names one, is not that of a backend. The message names the variable and never its value."""
+    `app` (read as `traffic_cmd.backend_origins` reads them), and for a value without a scheme that reads as a host (`hosts_in_value`: a `//host/path`, a `host:port`, a dotted name or an address) when any host it names (the whole authority of a
+    `//` value, every piece of a list split on `,`, `;`, `&` and `@`), with its port when it names one, is not that of a backend. A login (`@`) in the authority of a `//` value, and a second `//` after it, are stop 2. The message names the variable and never its value."""
     found: Dict[str, str] = {}
     for item in items or ():
         name, equals, value = item.partition("=")
@@ -743,13 +767,18 @@ def parse_build_vars(items: Optional[Sequence[str]], root: Path, app: str) -> Tu
         if "://" in value[lead.end() if lead else 0:]:
             raise Stop(2, "--build-var %s: the value holds a second URL (a `://` after its scheme, or one in a value that does not start with a scheme): one variable names one origin, and only that one is checked against the scope's backends" % name)
         found[name] = value
-    if any(_URL_START.match(value) or host_in_value(value) is not None for value in found.values()):
+    hosts_of: Dict[str, List[Tuple[str, Optional[int]]]] = {}
+    for name, value in found.items():
+        try:
+            hosts_of[name] = [] if _URL_START.match(value) else hosts_in_value(value)
+        except ValueError as error:
+            raise Stop(2, "--build-var %s: %s" % (name, error))
+    if any(_URL_START.match(value) or hosts_of[name] for name, value in found.items()):
         import traffic_cmd                                                             # not at the top: traffic_cmd imports maestro_cmd, which imports this module
         backends = {_backend_key(parsed) for parsed, _text in traffic_cmd.backend_origins(cmdkit.need_scope(root), app)}
         for name, value in found.items():
             if _URL_START.match(value) is None:
-                named = host_in_value(value)
-                if named is not None and not any(host == named[0] and (named[1] is None or named[1] == port) for _scheme, host, port in backends):
+                if any(not any(host == named[0] and (named[1] is None or named[1] == port) for _scheme, host, port in backends) for named in hosts_of[name]):
                     raise Stop(4, "--build-var %s: the variable points outside the scope's backends: the app would talk to a host this run may not touch (a value that reads as a host, host:port or //host/path must name a host of the `backends` of the app target)" % name)
                 continue
             parsed = origins.parse_origin(value)

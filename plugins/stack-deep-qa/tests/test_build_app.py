@@ -1955,6 +1955,37 @@ class BuildVariables(Base):
             self.build("--build-var", "EXPO_PUBLIC_API_HOST=" + value)
             self.assertEqual(self.result()["build_vars"], ["EXPO_PUBLIC_API_HOST"])
 
+    def test_every_host_a_value_names_is_checked_not_only_the_first(self):                               # fix round 1: `//127.0.0.1:8080@evil.example.test` and the lists
+        text = "points outside the scope's backends: the app would talk to a host this run may not touch"
+        for value in ("127.0.0.1:8080@evil.example.test", "127.0.0.1:8080,evil.example.test", "127.0.0.1:8080;evil.example.test", "127.0.0.1:8080&evil.example.test", "evil.example.test,x", "x,evil.example.test",
+                      "evil.example.test&a=1", "evil.example.test;127.0.0.1:8080", "127.0.0.1@evil.example.test", "a@b.example.test@127.0.0.1:8080", "//127.0.0.1:8080;evil.example.test",
+                      "//127.0.0.1:8080,evil.example.test", "//127.0.0.1:8080&evil.example.test:8080", "//evil.example.test,127.0.0.1:8080", "//127.0.0.1:8080,", "//,127.0.0.1:8080",
+                      "//127.0.0.1:8080;evil.example.test/api", "127.0.0.1:8080,127.0.0.1:8000", "//127.0.0.1:8080,127.0.0.1:8000/x"):
+            err = self.refused("EXPO_PUBLIC_API_HOST=" + value, code=4, text=text)
+            self.assertIn("EXPO_PUBLIC_API_HOST", err)
+            self.assertNotIn("evil.example.test", err)                                                  # the message names the variable and never its value
+        for value, text in (("//127.0.0.1:8080@evil.example.test", "holds a login"), ("//evil.example.test@127.0.0.1:8080", "holds a login"), ("//user:pass@127.0.0.1:8080", "holds a login"),
+                            ("//127.0.0.1:8080,//evil.example.test", "second host"), ("//127.0.0.1:8080/x//evil.example.test", "second host"), ("//127.0.0.1:8080;//evil.example.test/api", "second host")):
+            err = self.refused("EXPO_PUBLIC_API_HOST=" + value, code=2, text=text)
+            self.assertIn("EXPO_PUBLIC_API_HOST", err)
+            self.assertNotIn("evil.example.test", err)
+        for value in ("127.0.0.1:8080,127.0.0.1", "127.0.0.1;127.0.0.1:8080", "//127.0.0.1:8080;127.0.0.1", "//127.0.0.1:8080/api?a=1&b=2", "127.0.0.1:8080/p?a=1&b=2", "//127.0.0.1:8080/a,b;c@d", "jane@example.test",
+                      "first.last@example.test", "1.2.3,4.5.6", "a,b;c&d"):
+            self.reset()
+            self.build("--build-var", "EXPO_PUBLIC_API_HOST=" + value)
+            self.assertEqual(self.result()["build_vars"], ["EXPO_PUBLIC_API_HOST"])
+
+    def test_hosts_in_value_lists_every_host_a_value_names(self):                                        # the unit under the command-level test above
+        import build_app
+        self.assertEqual(build_app.hosts_in_value("127.0.0.1:8080@evil.example.test"), [("127.0.0.1", 8080), ("evil.example.test", None)])
+        self.assertEqual(build_app.hosts_in_value("//A.Example.test.:80;b.example.test/p"), [("a.example.test", 80), ("b.example.test", None)])
+        self.assertEqual(build_app.hosts_in_value("//127.0.0.1:8080,"), [("127.0.0.1", 8080), ("", None)])
+        self.assertEqual(build_app.hosts_in_value("jane@example.test"), [])
+        self.assertEqual(build_app.hosts_in_value("1.2.3,12:30,staging"), [])
+        for bad in ("//user@host.example.test", "//a.example.test/x//b.example.test"):
+            with self.assertRaises(ValueError):
+                build_app.hosts_in_value(bad)
+
     def test_values_that_are_no_host_need_no_backend(self):                                              # sec-mobile-mcp-cli-telegram-I2: the check must not break plain settings
         self.put(".deep-qa/scope.yml", SCOPE)                                                          # a scope whose app lists no backend: only a host-like value needs one
         for value in ("staging", "qa-sandbox-demo-7", "1.2.3", "1.0", "v1.2", "12:30", "en-US", "1", "true", "/api/v1", "a%3A%2F%2Fb", "jane@example.test", "a:/b//c"):
