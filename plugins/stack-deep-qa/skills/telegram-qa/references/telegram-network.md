@@ -28,13 +28,14 @@ not run ("record mode: not run, the bot hard-codes the Bot API root") and never 
 ```bash
 RUN=<run id>
 python3 skills/telegram-qa/scripts/tg_relay.py up --run "$RUN" --mode forward --service bot --env-name TG_API_ROOT
-python3 skills/deep-qa/scripts/sandbox.py up --run "$RUN" --compose .deep-qa/runs/"$RUN"/telegram/relay.override.yml
+python3 skills/deep-qa/scripts/sandbox.py up --run "$RUN" --compose compose.yaml --compose .deep-qa/runs/"$RUN"/telegram/relay.override.yml
 python3 skills/telegram-qa/scripts/tg_relay.py allow-bot --run "$RUN" --token-env TG_TEST_BOT_TOKEN
 python3 skills/telegram-qa/scripts/tg_relay.py attach --run "$RUN"
 python3 skills/telegram-qa/scripts/tg_relay.py status --run "$RUN"
 python3 skills/telegram-qa/scripts/tg_relay.py down --run "$RUN"
 ```
 
+- Name the project's own compose file first (`compose.yaml` above; use the project's real file name): `--compose` replaces the default compose file, and the override sets one variable of one service and defines nothing else.
 - `up` creates the networks, starts the relay and writes `runs/<run>/telegram/relay.json`. With `--service` it also writes `relay.override.yml`, which sets exactly one variable of that Compose
   service, `NAME=http://tgrelay:8081` (`--env-name`, default `TG_API_ROOT`; a name that is not a valid variable name, or that changes how a process starts or reaches the network, is refused).
   `--mode record` starts a fake Bot API instead: no outbound network, no SOCKS, every call the bot makes is appended to `recorded.jsonl`. `--dry-run` prints the docker commands and changes nothing.

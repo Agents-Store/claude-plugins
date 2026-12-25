@@ -2823,6 +2823,34 @@ class FwWebLane(unittest.TestCase):                                             
             self.has(refs, "`%s/`" % name)
 
 
+class FwMobileLane(unittest.TestCase):                                            # plan 6, final-review fix lane fw-mobile: mobile, MCP, CLI and Telegram docs
+    TG = PLUGIN / "skills/telegram-qa"
+
+    def test_every_documented_relay_sandbox_line_names_the_project_compose_file_first(self):          # mobile-mcp-cli-telegram-I2
+        lines = [(where, line) for where, _n, line in documented_commands() if "sandbox.py" in line and " up " in line and "relay.override.yml" in line]
+        lines += [(where, line) for where, line in console_lines() if "sandbox.py" in line and " up " in line and "relay.override.yml" in line]
+        self.assertEqual(sorted(where for where, _line in lines), ["skills/telegram-qa/SKILL.md", "skills/telegram-qa/references/telegram-network.md"])
+        for where, line in lines:
+            tokens = shlex.split(line)
+            compose = [tokens[i + 1] for i, token in enumerate(tokens[:-1]) if token == "--compose"]
+            self.assertEqual(len(compose), 2, "%s: %s" % (where, line))
+            self.assertNotIn("relay.override.yml", compose[0], "the project's own file comes first: %s" % where)
+            self.assertTrue(compose[1].endswith("relay.override.yml"), where)
+            self.assertTrue(parses(line), line)
+        for path in ("SKILL.md", "references/telegram-network.md"):
+            self.assertIn("`--compose` replaces the default compose file", flat(self.TG / path), path)
+
+    def test_the_telegram_skill_explains_the_attempt_number_and_the_reserved_headers(self):           # mobile-mcp-cli-telegram-M1 and M2
+        text = flat(self.TG / "SKILL.md")
+        for needle in ("`--attempt N` numbers the reruns of one flow, from 1 to 99", "uses 2, then 3",
+                       "never names a header the plugin sets itself", "refuses it with exit 2 and lists the names", "\"Reserved header names\" paragraph of [security-cases](references/security-cases.md)"):
+            self.assertIn(needle, text, needle)
+        security = flat(self.TG / "references/security-cases.md")
+        self.assertIn("**Reserved header names.**", security)
+        for name in tg_http.RESERVED_HEADER_NAMES:
+            self.assertIn("`%s`" % name, security)
+
+
 if __name__ == "__main__":
     unittest.main()
 
