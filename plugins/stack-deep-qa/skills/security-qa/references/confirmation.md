@@ -37,6 +37,7 @@ scan, because a printed command would skip the egress proxy's life cycle and the
 | `reproduced_by` | the oracle that fired again (`dalfox-xss` for a ZAP candidate that dalfox confirmed); pass it to `findings.py add --reproduced-by`, and the finding records it as the step `Reproduced by the oracle ...` |
 | `candidates_file` | the new output read by `dast_import.py`, `runs/<run>/verify/<candidate>-<n>.json`, where `<n>` is the **attempt number** of that candidate (1 for its first completed replay, 2 for the next; it is not the number of the `dast/<tool>/<n>/` folder, which counts every run of the tool). An attempt that did not complete writes no file and takes no number. For ZAP the file also has `attempt`: `{"plan": "passive" or "active", "zap_exit", "plan_notes"}` |
 | `plan` | ZAP only: `passive` (no active scan job) or `active` |
+| `evidence_strength`, `note` | only for a ZAP replay of a **passive** rule that reproduced: `evidence_strength` is `weak` and `note` says `a passive rule reads one response: reproducing it shows the response again, not an impact; judge the finding from its evidence and rate it down if it is only a header`. An active replay never carries them |
 | `attempt_dir`, `status`, `exit`, `results`, `seconds` | the folder `runs/<run>/dast/<tool>/<n>/` (its `invocation.json` says `"mode": "replay"` and names the candidate), and what the ledger note says |
 
 Every attempt is a ledger note `{"scanner", "status", "exit", "results", "seconds", "replay": true, "candidate"}`, whatever its
@@ -70,6 +71,14 @@ Nuclei replays are `active-scan`. The guard is asked about the candidate's URL w
 and no host), once, for its origin; a loopback address is reached only when it is one of the run's sandbox ports (the forwarder's
 network, no proxy), any other host only through the run's egress proxy for the pairs the guard allows, and a replay never gets
 `bridge`.
+
+## A rule that fires on a constant answer
+
+A scanner rule can fire on a route that answers the same thing whatever it is sent: a feature-gated route that always says 501, a 404 page, a fixed
+error body. The injection rule of a DAST engine once reported a SQL injection on such a route. Before a second reproduction, request the route once with a
+harmless value in the parameter (a plain word or number, no payload). If its status and body are the same as the injected request's (a 501, 404 or fixed
+error), the rule matched the answer and not the input: record the candidate as rejected with that reason, and do not spend a second reproduction on it. A
+passive replay that reproduced is weak evidence for the same reason: it shows the response again (the `evidence_strength` row above).
 
 ## Before and after the run: three refusals
 

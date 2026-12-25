@@ -194,7 +194,11 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/dast_import.py" --root "$ROOT" candidates -
    verifier agent does that. One `replay` is one attempt on the candidate's own URL with the one rule or template that raised it
    (dalfox for a reflected XSS). Replay at least twice and at most three times, count only the attempts that `completed`, and store
    the candidate with the real numbers; below the bar it stays unconfirmed. There is no sqlmap: a SQL injection is confirmed
-   by the scanner that found it, run again on the single URL. Note that a replay is a GET: a candidate whose request is another
+   by the scanner that found it, run again on the single URL. A passive ZAP candidate (one raised by a passive rule, such as a header or cookie rule) is replayed with a
+   passive-only plan and reproduces when the same rule fires on the replayed request; that shows the response again, not an impact, so
+   the answer carries `evidence_strength` `weak` and a `note`: rate such a finding down if it is only a header. Before a second
+   reproduction of an injection candidate, request the route once with a harmless value: a constant answer means the rule matched the
+   answer and the candidate is rejected. Note that a replay is a GET: a candidate whose request is another
    method stays a candidate. Details: [confirmation](references/confirmation.md).
 
 ```bash

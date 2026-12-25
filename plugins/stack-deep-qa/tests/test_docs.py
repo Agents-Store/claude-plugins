@@ -2194,5 +2194,32 @@ class GuardLaneDocs(unittest.TestCase):                                         
         self.assertIn("Access-Control-Allow-Origin", security)
 
 
+class SecurityDastLane(unittest.TestCase):
+    """Plan 6, lane security-dast: what the verifier is told about a passive replay, a rule that fires on a constant answer, and the replay of
+    a passive ZAP candidate."""
+    SECQA = PLUGIN / "skills/security-qa"
+
+    def test_confirmation_doc_names_the_constant_answer_check(self):                      # F14
+        text = " ".join((self.SECQA / "references/confirmation.md").read_text(encoding="utf-8").split())
+        self.assertIn("A rule that fires on a constant answer", text)
+        self.assertIn("constant answer", text)
+        for needle in ("harmless value", "a 501, 404 or fixed error", "rejected"):
+            self.assertIn(needle, text)
+
+    def test_confirmation_doc_says_a_passive_replay_is_weak(self):                        # F13
+        text = " ".join((self.SECQA / "references/confirmation.md").read_text(encoding="utf-8").split())
+        self.assertIn("`evidence_strength`", text)
+        self.assertIn("a passive rule reads one response", text)
+        self.assertIn("rate it down if it is only a header", text)
+
+    def test_the_skill_documents_the_replay_of_a_passive_zap_candidate_next_to_dalfox(self):      # A3
+        text = " ".join((self.SECQA / "SKILL.md").read_text(encoding="utf-8").split())
+        step = text.split("6. **Confirm.**")[1].split("## ")[0]
+        self.assertIn("dalfox for a reflected XSS", step)
+        self.assertIn("passive ZAP", step)
+        self.assertIn("`evidence_strength`", step)
+        self.assertIn("passive rule", step)
+
+
 if __name__ == "__main__":
     unittest.main()

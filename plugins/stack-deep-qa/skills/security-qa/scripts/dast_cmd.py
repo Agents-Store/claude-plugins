@@ -546,12 +546,17 @@ def _active_scan_cut(log: str, minutes: int, code: int) -> bool:
     return any(item["phase"] == "active" for item in state["cut"])                   # type: ignore[union-attr]
 
 
+PASSIVE_NOTE = ("a passive rule reads one response: reproducing it shows the response again, not an impact; "
+                "judge the finding from its evidence and rate it down if it is only a header")
+
+
 def _outcome(run_dir: Path, original: Mapping[str, Any], plan: Plan, folder: Path, ran: bool, code: int, *, log: str,
              minutes: int) -> Dict[str, object]:
     """`completed`, `reproduced` and `candidates_file` of one attempt: the new output read by `dast_import` (the folder is clean
     by now), written to `verify/<candidate>-<n>.json` (`n` is the attempt number, see `_attempt_file`), and compared with the candidate.
     A ZAP attempt counts only when ZAP ended normally (exit 0) and, for an active plan, its active scan was not cut by the time cap
-    (`log` is what the run printed): its exit code and plan notes are in the answer and in the file's `attempt`."""
+    (`log` is what the run printed): its exit code and plan notes are in the answer and in the file's `attempt`. A passive plan that reproduced
+    also says `evidence_strength: "weak"` and a `note`: a passive rule reads one response, so seeing it again adds no confidence about impact."""
     kind = ("passive" if plan.passive else "active") if plan.tool == "zap" else None
     if not ran:
         return {"completed": False, "reproduced": False}
@@ -582,6 +587,9 @@ def _outcome(run_dir: Path, original: Mapping[str, Any], plan: Plan, folder: Pat
     answer: Dict[str, object] = {"completed": True, "reproduced": reproduced, "candidates_file": str(out), **shown}
     if reproduced:
         answer["reproduced_by"] = matching[0]["oracle"]               # the oracle that fired again: the finding records it (findings.py add --reproduced-by)
+        if kind == "passive":
+            answer["evidence_strength"] = "weak"
+            answer["note"] = PASSIVE_NOTE
     return answer
 
 

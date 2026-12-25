@@ -751,6 +751,28 @@ class Outcome(Replay):
         result = self.result(cid)
         self.assertEqual((result["status"], result["completed"], result["reproduced"], result["plan"]), ("ran", True, False, "passive"))
 
+    def test_a_passive_replay_is_marked_weak(self):                                          # plan 6, lane security-dast, F13
+        cid = self.zap_candidate(oracle="zap-10096", uri=BASE + "/rest/products/1", param=None)           # a passive rule
+        self.assertIn(10096, dast_cmd.zap_cmd.PASSIVE_RULES)
+        self.output["zap"] = self.zap_report()
+        result = self.result(cid)
+        self.assertEqual((result["reproduced"], result["plan"], result["evidence_strength"]), (True, "passive", "weak"))
+        self.assertIn("a passive rule reads one response", result["note"])
+        self.assertIn("rate it down if it is only a header", result["note"])
+        # a passive replay that did not reproduce says nothing of strength
+        self.output["zap"] = self.zap_report().replace('"10096"', '"10097"')
+        result = self.result(cid)
+        self.assertEqual(result["reproduced"], False)
+        self.assertNotIn("evidence_strength", result)
+        self.assertNotIn("note", result)
+        # an active candidate's answer has no such key, reproduced or not
+        active = self.zap_candidate(oracle="zap-40014", uri=BASE + "/search?q=zapprobe", param="q")
+        self.output["zap"] = self.zap_report().replace('"40012"', '"40014"')
+        result = self.result(active)
+        self.assertEqual((result["plan"], result["completed"]), ("active", True))
+        self.assertNotIn("evidence_strength", result)
+        self.assertNotIn("note", result)
+
     def test_an_active_rule_keeps_its_active_plan_and_records_its_exit(self):
         cid = self.zap_candidate(oracle="zap-40012", uri=BASE + "/search?q=zapprobe", param="q")           # reflected XSS goes to dalfox: use the persistent one
         cid = self.zap_candidate(oracle="zap-40014", uri=BASE + "/search?q=zapprobe", param="q")
