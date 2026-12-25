@@ -177,6 +177,72 @@ class Results(unittest.TestCase):
         fixture = (PLUGIN / "skills/web-qa/assets/deep-qa-fixture.ts").read_text()
         self.assertIn("isNavigationRequest()", fixture)                                          # the fixture says which requests were navigations
 
+    def pass_result(self, attachments):
+        doc = json.loads((FIX / "report-pass.json").read_text())
+        doc["suites"][0]["specs"][0]["tests"][0]["results"][0]["attachments"] = attachments
+        return json.dumps(doc)
+
+    def read(self, attachments, name="a.json"):
+        return pw_results.candidates([self.report(name, self.pass_result(attachments))], run_dir=self.run_dir, flow="checkout")
+
+    def test_every_attachment_of_a_test_is_read(self):                                  # W1: the importer kept only the last one
+        def rule(name):
+            return {"id": name, "impact": "serious", "help": "h", "nodes": []}
+        attachments = [
+            {"name": "deep-qa-axe", "contentType": "application/json", "body": body({"violations": [rule("label")]})},
+            {"name": "deep-qa-oracles", "contentType": "application/json",
+             "body": body({"oracles": [{"oracle": "pageerror", "message": "first page broke"}], "blocked": []})},
+            {"name": "deep-qa-axe", "contentType": "application/json", "body": body({"violations": [rule("color-contrast")]})},
+            {"name": "deep-qa-oracles", "contentType": "application/json",
+             "body": body({"oracles": [{"oracle": "pageerror", "message": "second page broke"}], "blocked": [{"origin": "https://t.example.test", "method": "GET"}]})}]
+        out = self.read(attachments)
+        self.assertEqual(sorted(c["rule_id"] for c in out["candidates"] if c["oracle"] == "axe"), ["color-contrast", "label"])
+        self.assertEqual(sorted(c["actual"] for c in out["candidates"] if c["oracle"] == "pageerror"),
+                         ["first page broke", "second page broke"])
+        self.assertEqual(out["blocked"], [{"origin": "https://t.example.test", "method": "GET"}])
+        junk = {"name": "deep-qa-axe", "contentType": "application/json", "body": base64.b64encode(b"not json").decode()}
+        again = self.read(attachments + [junk, dict(junk, name="deep-qa-oracles")], name="b.json")
+        self.assertEqual([c["id"] for c in again["candidates"]], [c["id"] for c in out["candidates"]])     # an unreadable one changes nothing
+        self.assertEqual(again["refused_paths"], 0)
+        outside = {"name": "deep-qa-axe", "contentType": "application/json", "path": "/etc/hostname"}      # a refused path still counts as before
+        refused = self.read(attachments + [outside], name="c.json")
+        self.assertEqual((refused["refused_paths"], len(refused["candidates"])), (1, len(out["candidates"])))
+
+    def test_the_entries_of_all_attachments_together_are_capped(self):                  # W1
+        many = [{"id": "r%d" % n, "impact": "minor", "help": "h", "nodes": []} for n in range(2000)]
+        attachments = [{"name": "deep-qa-axe", "contentType": "application/json", "body": body({"violations": many[:1000]})},
+                       {"name": "deep-qa-axe", "contentType": "application/json", "body": body({"violations": many[1000:]})}]
+        out = self.read(attachments)
+        self.assertEqual(len([c for c in out["candidates"] if c["oracle"] == "axe"]), 1000)
+        saved = pw_results.MAX_ENTRIES, pw_results.MAX_CANDIDATES
+        self.addCleanup(lambda: (setattr(pw_results, "MAX_ENTRIES", saved[0]), setattr(pw_results, "MAX_CANDIDATES", saved[1])))
+        pw_results.MAX_ENTRIES = 5                                                      # the cap is on the total, whatever the candidate cap says
+        small = [{"name": "deep-qa-axe", "contentType": "application/json", "body": body({"violations": many[n * 4:n * 4 + 4]})}
+                 for n in range(3)]
+        self.assertEqual(len([c for c in self.read(small, name="s.json")["candidates"] if c["oracle"] == "axe"]), 5)
+        noisy = [{"name": "deep-qa-oracles", "contentType": "application/json",
+                  "body": body({"oracles": [{"oracle": "pageerror", "message": "boom %s%s" % ("abc"[n], "wxyz"[k])} for k in range(4)],
+                                "blocked": [{"origin": "https://b%d-%d.example.test" % (n, k), "method": "GET"} for k in range(4)]})}
+                 for n in range(3)]
+        out = self.read(noisy, name="n.json")
+        self.assertEqual(len([c for c in out["candidates"] if c["oracle"] == "pageerror"]), 5)
+        self.assertEqual(len(out["blocked"]), 5)
+
+    def test_an_axe_candidate_names_its_page(self):                                     # W2
+        rule = {"id": "label", "impact": "serious", "help": "Form elements must have labels", "nodes": [{"target": ["#email"]}]}
+        axe = lambda **doc: {"name": "deep-qa-axe", "contentType": "application/json", "body": body(dict(doc, violations=[rule]))}
+        out = self.read([axe(url="/admin/users?x=1"), axe(url="/admin/stats"), axe(url="/admin/users/48213#top")])
+        found = sorted((c["route"], c["actual"]) for c in out["candidates"])
+        self.assertEqual([route for route, _ in found], ["/admin/stats", "/admin/users", "/admin/users/{id}"])   # one candidate per page, no query, ids as {id}
+        self.assertTrue(all(actual.startswith("on %s: " % route) for route, actual in found), found)
+        self.assertEqual(len({c["id"] for c in out["candidates"]}), 3)                  # the page is part of the identity
+        old = self.read([axe()], name="old.json")                                       # a report of an older fixture: the test title, as before
+        self.assertEqual(len(old["candidates"]), 1)
+        self.assertNotIn("on /", old["candidates"][0]["actual"])
+        self.assertFalse(old["candidates"][0]["route"].startswith("/"))
+        for odd in ("https://elsewhere.example.test/x", 7, None, ""):                  # not a path: no page, the title again
+            self.assertFalse(self.read([axe(url=odd)], name="odd.json")["candidates"][0]["route"].startswith("/"))
+
     def test_other_failures_are_listed_not_dropped(self):
         doc = self.fail_doc()
         result = doc["suites"][0]["specs"][1]["tests"][0]["results"][0]

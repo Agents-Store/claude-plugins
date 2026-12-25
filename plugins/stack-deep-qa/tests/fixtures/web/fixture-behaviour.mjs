@@ -117,7 +117,7 @@ if (input.axe) {
     };
     const before = attachments.length;
     try {
-      const violations = await checkA11y({});
+      const violations = await checkA11y({ url: () => 'https://shop.example.test/admin/users?x=1#top' });
       out.axe.push({ mode, violations: violations.length, attached: attachments.slice(before).map((a) => a.name) });
     } catch (error) {
       out.axe.push({ mode, error: String(error.message) });

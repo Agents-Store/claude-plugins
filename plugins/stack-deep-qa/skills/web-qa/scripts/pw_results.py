@@ -6,6 +6,8 @@ attempt) and returns `{candidates, heal, blocked, skipped, refused_paths, other}
 - `candidates`: finding candidates at oracle level 1, one per distinct (oracle, route, signature): a failed
   `expect` (`assertion`, high), the fixture's `deep-qa-oracles` (`pageerror` medium, `http-5xx` high,
   `request-failed` low) and `deep-qa-axe` violations (critical/high, serious/medium, moderate/low, minor/info).
+  A test may attach several `deep-qa-axe` and `deep-qa-oracles` (one per `checkA11y` call or recorded page): all are read, their
+  entries together capped at `MAX_ENTRIES` a test. An axe candidate is per rule and page (the attachment's `url`, a path).
   `reproductions` is `{"passed": reports in which the signature appears, "attempts": reports read}`. Every candidate has an
   `id`, `WEB-` and 8 hex digits of the sha256 of flow, oracle, route and signature, so the verifier stores it by id
   (`findings.py add --candidate WEB-...`) and no text of the page is ever put on a command line.
@@ -139,6 +141,23 @@ def signature(oracle: str, text: str) -> str:
 
 def _clip(text: object, limit: int = TEXT_CHARS) -> str:
     return importkit.clip(text, limit)
+
+
+def _joined(documents: List[Dict[str, Any]], key: str) -> List[Any]:
+    """The `key` lists of the attachments of one result, one after the other, `MAX_ENTRIES` entries in all."""
+    out: List[Any] = []
+    for document in documents:
+        out.extend(_list(document.get(key))[:MAX_ENTRIES - len(out)])
+    return out
+
+
+def _page_path(raw: object) -> str:
+    """The path of the page an axe scan ran on: the `url` of the attachment (a path, as the fixture writes it), without a query or
+    a fragment, id segments written `{id}`, masked; "" when the attachment names none (a report of an older fixture)."""
+    if not isinstance(raw, str) or not raw.startswith("/"):
+        return ""
+    path = re.split(r"[?#]", raw[:500], 1)[0]
+    return secrets_scrub.scrub("/".join("{id}" if _ID_SEGMENT.fullmatch(seg) else seg for seg in path.split("/")))[:200]
 
 
 # ---------------------------------------------------------------- small readers of untrusted JSON
@@ -367,30 +386,38 @@ class _Collector:
         self.reports += 1
 
     def result(self, result: Dict[str, Any], spec: Dict[str, Any], title: str, here: Set) -> None:
-        oracles: Dict[str, Any] = {}
-        axe: Dict[str, Any] = {}
+        oracle_docs: List[Dict[str, Any]] = []
+        axe_docs: List[Dict[str, Any]] = []
         files: List[Path] = []
         for attachment in _list(result.get("attachments"))[:LIMITS["attachments"]]:
             attachment = _dict(attachment)
             name = _str(attachment.get("name"))
-            if name == ORACLE_ATTACHMENT:
-                oracles = _attachment_json(self.project, attachment, self.refused) or oracles
+            if name == ORACLE_ATTACHMENT:                      # a test may attach one of each per call: every one is read
+                found = _attachment_json(self.project, attachment, self.refused)
+                if found:
+                    oracle_docs.append(found)
             elif name == AXE_ATTACHMENT:
-                axe = _attachment_json(self.project, attachment, self.refused) or axe
+                found = _attachment_json(self.project, attachment, self.refused)
+                if found:
+                    axe_docs.append(found)
             elif isinstance(attachment.get("path"), str) and attachment["path"].lower().endswith(EVIDENCE_SUFFIXES):
                 verdict, path = _file_in_project(self.project, attachment["path"])
                 if verdict == "refused":
                     self.refused.add(attachment["path"])
                 elif path is not None and path not in files:
                     files.append(path)
-        for blocked in _list(oracles.get("blocked"))[:MAX_ENTRIES]:
+        for blocked in _joined(oracle_docs, "blocked"):
             blocked = _dict(blocked)
             if isinstance(blocked.get("origin"), str) and isinstance(blocked.get("method"), str):
                 self.blocked.add((_clip(blocked["origin"], 200), _clip(blocked["method"], 20)))
-        for entry in _list(oracles.get("oracles"))[:MAX_ENTRIES]:
+        for entry in _joined(oracle_docs, "oracles"):
             self.oracle(_dict(entry), title, files, here)
-        for violation in _list(axe.get("violations"))[:MAX_ENTRIES]:
-            self.violation(_dict(violation), title, files, here)
+        taken = 0
+        for document in axe_docs:                              # the page of each scan comes from its own attachment
+            page = _page_path(document.get("url"))
+            for violation in _list(document.get("violations"))[:MAX_ENTRIES - taken]:
+                taken += 1
+                self.violation(_dict(violation), title, files, here, page)
         if result.get("status") in FAILED:
             errors = _list(result.get("errors")) or [result.get("error")]
             for error in errors[:20]:
@@ -424,14 +451,15 @@ class _Collector:
                            SEVERITY[kind], expected="every request completes",
                            actual=_clip("%s %s%s failed: %s" % (method, origin, path, error)))
 
-    def violation(self, violation: Dict[str, Any], title: str, files: List[Path], here: Set) -> None:
+    def violation(self, violation: Dict[str, Any], title: str, files: List[Path], here: Set, page: str = "") -> None:
         rule = _FILE_NAME.sub("-", _str(violation.get("id")))[:60] or "unknown-rule"
         severity = AXE_SEVERITY.get(_str(violation.get("impact")), "low")
         nodes = [_dict(n) for n in _list(violation.get("nodes"))[:10]]
         targets = ", ".join(_clip(" ".join(str(t) for t in _list(n.get("target"))), 60) for n in nodes)
-        self.candidate("axe", signature("axe", rule), _clip(title, 200), files, here, severity, rule_id=rule,
+        where = ("on %s: " % page) if page else ""
+        self.candidate("axe", signature("axe", rule), page or _clip(title, 200), files, here, severity, rule_id=rule,
                        expected="no accessibility violation of rule %s" % rule,
-                       actual=_clip("%s: %s" % (violation.get("help", ""), targets)))
+                       actual=_clip("%s%s: %s" % (where, violation.get("help", ""), targets)))
 
     def failure(self, error: Dict[str, Any], result: Dict[str, Any], spec: Dict[str, Any], title: str,
                 files: List[Path], here: Set) -> None:

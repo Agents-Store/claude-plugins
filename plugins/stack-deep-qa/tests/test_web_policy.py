@@ -299,7 +299,9 @@ class FixtureBehaviour(unittest.TestCase):
         axe = [a for a in out["attachments"] if a["name"] == "deep-qa-axe"]
         self.assertEqual(len(axe), 1)
         self.assertNotIn("SECRET-HTML", axe[0]["body"])
-        violation = json.loads(axe[0]["body"])["violations"][0]
+        document = json.loads(axe[0]["body"])
+        self.assertEqual(document["url"], "/admin/users")                  # W2: the page's path only, no query: the importer reads the route from it
+        violation = document["violations"][0]
         self.assertEqual(violation["nodes"], [{"target": ["#a"], "failureSummary": "Fix it"}])
         self.assertEqual((violation["id"], violation["impact"], violation["helpUrl"]),
                          ("color-contrast", "serious", "https://axe.example.test/c"))

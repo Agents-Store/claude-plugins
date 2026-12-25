@@ -13,7 +13,11 @@ oracle (a model's reading of text or layout) may only report an observation.
 | `axe` | `deep-qa-axe`: a WCAG violation found by axe | bug | critical to high, serious to medium, moderate to low, minor to info |
 
 An attachment of the failed or passed test carries `deep-qa-oracles` (`{"oracles": [...], "blocked": [...]}`) and, after
-`checkA11y`, `deep-qa-axe` (`{"violations": [...]}`). Oracles of a passing test are candidates too: a page error that
+`checkA11y`, `deep-qa-axe` (`{"url": "/path", "violations": [...]}`). A test that calls `checkA11y` on several pages attaches one
+`deep-qa-axe` for each, and every attachment of both names is read (their entries together are capped at 1000 a test; an
+attachment that is not valid JSON is skipped and the others still count). An accessibility candidate is one per rule and page:
+its `route` is the page's path (no query, id segments written `{id}`) and `actual` starts `on <path>`; a report written by an
+older fixture has no `url`, and the route is then the test title as before. Oracles of a passing test are candidates too: a page error that
 the spec did not assert on is still a bug. A candidate has every finding text field plus `oracle_level`, `reproductions`,
 `flow`, `evidence` and `env`, and it passes `findings.normalize`, so it can be stored as it is.
 

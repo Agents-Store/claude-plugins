@@ -178,7 +178,8 @@ export const test = base.extend<{ _deepQa: State }>({
 
 export { expect };
 
-// Runs axe against the page and attaches the violations as `deep-qa-axe`; the page HTML is never attached.
+// Runs axe against the page and attaches the page's path and the violations as `deep-qa-axe`; the page HTML is never attached.
+// A test that calls it several times attaches several; the importer reads every one.
 // A scan that cannot run, or that evaluated no rule at all, throws 'axe canary failed': silence is not a pass.
 export async function checkA11y(page: Page): Promise<Entry[]> {
   let results: any;
@@ -203,6 +204,10 @@ export async function checkA11y(page: Page): Promise<Entry[]> {
       failureSummary: clip(node.failureSummary),
     })),
   }));
-  await base.info().attach('deep-qa-axe', { body: JSON.stringify({ violations }), contentType: 'application/json' });
+  // `url` is the page's path only (no query, no host): the importer files the same rule on two pages as two candidates
+  await base.info().attach('deep-qa-axe', {
+    body: JSON.stringify({ url: pathOf(page.url()), violations }),
+    contentType: 'application/json',
+  });
   return violations;
 }
