@@ -1968,7 +1968,7 @@ class MobileLaneDocs(unittest.TestCase):                                        
 
     def test_maestro_md_names_the_failures_field_and_points_at_the_ios_quirks(self):
         text = self.doc("maestro.md")
-        for needle in ("`\"failures\": [{\"flow\": NAME, \"why\": TEXT}]`", "cut to 200 characters", "\"Flow quirks on iOS\""):
+        for needle in ("`\"failures\": [{\"flow\": NAME, \"why\": TEXT}]`", "cut to 200 characters", "\"Flow quirks on iOS\"", "the guard refused it: class-too-low"):
             self.assertIn(needle, text)
 
     def test_traffic_md_documents_the_role_option_and_what_the_har_keeps(self):

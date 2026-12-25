@@ -361,7 +361,7 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         cmdkit.warn(FAILURES[failure])
         extra["failure"] = failure
     return scanrun.finish(
-        root, args.run, tool=TOOL, label="Monkey", surface=SURFACE, folder=out, code=code, out=text, err="", seconds=seconds, ok_codes=tuple(range(0, 123)),
+        root, args.run, tool=TOOL, label="Monkey", surface=SURFACE, folder=out, code=code, out=text, err=adbtool.guard_reason(code, text), seconds=seconds, ok_codes=tuple(range(0, 123)),
         count=lambda: len(found), reported=lambda folder, log_text: failure is None and stuck is None,
         missing_text=stuck or FAILURES.get(failure or "", "Monkey left no result"),
         timeout_note="monkey timed out (exit 124, the budget was %d seconds)" % int(timeout), summary_extra=extra,

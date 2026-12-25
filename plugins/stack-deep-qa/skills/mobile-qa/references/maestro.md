@@ -89,6 +89,9 @@ hint in its own language); it is never a finding.
 When a flow fails, the printed JSON of `test` also holds `"failures": [{"flow": NAME, "why": TEXT}]`: the failed cases of the report (at most 10, in the report's order), each with the flow's name and its failure message, masked by value and cut
 to 200 characters. The field is absent when nothing failed and when the report was not written or cannot be read (the failed note says so then). It names the flows; the report and `candidates` stay the evidence.
 
+When the guard ends the command with one of its own codes (125 a refusal, 124, 126, 127), `test` (and Monkey) print the guard's reason and detail instead of an empty reason: `maestro did not run (exit 125): the guard refused it: class-too-low: tool=maestro;
+required_class=mutate; detail=...`, read from the guard's JSON answer (or, without one, the last words it wrote), masked, and the ledger note's `error` holds the same text.
+
 ## Results
 
 `mobile_results.py candidates` reads one output folder and writes `candidates/mobile-<n>.json` (`{candidates, skipped, files, over_limit, other}`). A candidate id is `MOB-`

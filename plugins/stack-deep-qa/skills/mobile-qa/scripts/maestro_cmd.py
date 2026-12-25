@@ -909,7 +909,7 @@ def cmd_test(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     if lost:
         cmdkit.warn("the device was lost during the run: %s" % LOST_HINT)
     return scanrun.finish(
-        root, args.run, tool=TOOL, label="Maestro", surface=SURFACE, folder=out, code=code, out=text, err="", seconds=seconds, ok_codes=(0, 1),
+        root, args.run, tool=TOOL, label="Maestro", surface=SURFACE, folder=out, code=code, out=text, err=adbtool.guard_reason(code, text), seconds=seconds, ok_codes=(0, 1),
         count=lambda: mobile_results.failed_count(report), reported=lambda folder, log: report.is_file() and not lost,
         missing_text=(fact if driver else "the device was lost during the run (adb offline, or the driver's connection died)" if lost
                       else "no %s: Maestro did not reach its report" % mobile_results.REPORT_FILE),
@@ -1072,7 +1072,7 @@ def _test_on_mac(args: argparse.Namespace, root: Path, environ: Mapping[str, str
     if _every_flow_failed(report):
         cmdkit.warn(ALL_FAILED_HINT)
     return scanrun.finish(
-        root, args.run, tool=TOOL, label="Maestro", surface=IOS_SURFACE, folder=out, code=code, out=text, err="", seconds=seconds, ok_codes=(0, 1),
+        root, args.run, tool=TOOL, label="Maestro", surface=IOS_SURFACE, folder=out, code=code, out=text, err=adbtool.guard_reason(code, text), seconds=seconds, ok_codes=(0, 1),
         count=lambda: mobile_results.failed_count(report), reported=lambda folder, log: report.is_file(),
         missing_text=(fact if driver else "no %s: Maestro did not reach its report%s" % (mobile_results.REPORT_FILE, "" if fetched else " (and nothing could be fetched from the Mac)")),
         timeout_note="maestro timed out (exit 124, the budget was %d minutes)" % int(TEST_TIMEOUT_S // 60),

@@ -8,6 +8,7 @@ Starting the emulator, the tunnels and `adb reverse` are the run's infrastructur
 """
 from __future__ import annotations
 
+import json
 import sys
 
 sys.dont_write_bytecode = True
@@ -40,3 +41,27 @@ def guarded(root: Path, run_id: str, dev: Device, args: Sequence[str], *, timeou
     """The guard's command line for one adb command on the run's device, at the class the command needs."""
     argv = adb_argv(dev, *args)
     return common.guarded(Path(root), "app:" + dev.app, required_class(argv), run_id, "android", timeout, argv)
+
+
+REASON_KEYS = ("tool", "required_class", "argument", "argument_detail", "detail")       # what the guard's refusal says besides its reason, in the order it is shown
+REASON_LIMIT = 280
+
+
+def guard_reason(code: int, text: str) -> str:
+    """What the guard said when it ended a wrapped command with one of its own exit codes (`common.GUARD_CODES`: 124 to 127), for the wrapper's `err`: the reason and detail of its JSON answer
+    (`class-too-low: tool=maestro; required_class=mutate; detail=...`, read from the last line of `text` that holds one: the guard writes it to standard error, which the step's log shares), else the
+    last lines of `text`. Empty for any other code. The caller masks it (`scanrun.finish` does) and nothing here is a secret value the guard did not already mask."""
+    if code not in common.GUARD_CODES:
+        return ""
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            answer = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(answer, dict) and isinstance(answer.get("reason"), str):
+            parts = ["%s=%s" % (key, answer[key]) for key in REASON_KEYS if isinstance(answer.get(key), (str, int)) and str(answer[key]).strip()]
+            return (answer["reason"] + (": " + "; ".join(parts) if parts else ""))[:REASON_LIMIT]
+    return " ".join(text.split())[-REASON_LIMIT:]

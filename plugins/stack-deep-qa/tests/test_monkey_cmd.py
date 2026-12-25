@@ -607,6 +607,16 @@ class Run(Base):
         mine = [n["detail"] for n in self.notes() if n["detail"].get("scanner") == "monkey"]
         self.assertEqual([d["status"] for d in mine], ["refused"])
 
+    def test_a_guard_refusal_of_monkey_prints_the_guards_reason(self):                           # plan 6 pilot gap g12
+        self.fake.step_exit = 125
+        self.fake.step_text = json.dumps({"verdict": "deny", "reason": "class-too-low", "required_class": "active-scan", "detail": "monkey needs active-scan"}) + "\n"
+        code, out, err = self.main("run", "--run", self.run_id, "--seed", "1", "--count", "5")
+        self.assertEqual(code, 125, out + err)
+        self.assertIn("class-too-low", err)
+        self.assertIn("monkey needs active-scan", err)
+        (note,) = [n["detail"] for n in self.notes() if n["detail"].get("scanner") == "monkey"]
+        self.assertIn("class-too-low", note["error"])
+
     def test_a_missing_device_and_a_missing_run_are_refused(self):
         devstate.remove(self.root, self.run_id)
         self.assertEqual(self.main("run", "--run", self.run_id, "--seed", "1", "--count", "5")[0], 4)

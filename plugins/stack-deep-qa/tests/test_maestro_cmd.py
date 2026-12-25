@@ -1088,6 +1088,27 @@ class Run(Base):
         self.assertIn("could not be stopped", err)
         self.assertEqual(json.loads(out)["status"], "failed")                          # no report here: the usual failed run, not a crash of the wrapper
 
+    def test_a_guard_refusal_prints_the_guards_reason_and_detail(self):                    # plan 6 pilot gap g12: the wrapper said "the guard refused it:" and nothing else
+        refusal = json.dumps({"verdict": "deny", "reason": "class-too-low", "tool": "maestro", "required_class": "mutate", "detail": "the run allows observe only"})
+        self.fake.step_exit = 125
+        self.fake.step_log = "some output of the guard\n" + refusal + "\n"
+        out, err = self.run_test(expect=125)
+        self.assertEqual(json.loads(out)["status"], "refused")
+        self.assertIn("the guard refused it: class-too-low", err)
+        self.assertIn("the run allows observe only", err)
+        self.assertIn("required_class=mutate", err)
+        (note,) = [n["detail"] for n in self.notes() if n["detail"].get("scanner") == "maestro" and n["detail"]["status"] == "refused"]
+        self.assertIn("class-too-low", note["error"])
+        self.assertIn("the run allows observe only", note["error"])
+        self.fake.step_log = "the guard says: " + SECRET_VALUE + " is not welcome\n"           # no JSON answer: what the guard wrote, masked
+        out, err = self.run_test("--role", "alice", expect=125)
+        self.assertIn("is not welcome", err)
+        self.assertNotIn(SECRET_VALUE, err + self.everything_written())
+        self.fake.step_log = "Maestro printed this\n"                                          # a run that did not end in a guard code shows no guard reason
+        self.fake.step_exit = 1
+        out, err = self.run_test()
+        self.assertNotIn("guard refused", err)
+
     def test_a_run_with_no_report_is_a_failed_run_and_the_guards_own_codes_are_notes(self):
         out, err = self.run_test()
         self.assertEqual(json.loads(out)["status"], "failed")

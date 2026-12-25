@@ -1454,6 +1454,16 @@ class MaestroOnMac(Guarded):
         Path(log).write_text("maestro finished\n", encoding="utf-8")
         return 0
 
+    def test_a_guard_refusal_on_the_mac_path_prints_the_guards_reason(self):                          # plan 6 pilot gap g12 (iOS)
+        def refused(argv, env, cwd, timeout, log):
+            Path(log).write_text(json.dumps({"verdict": "deny", "reason": "argv-out-of-scope", "argument": "elsewhere.example.test"}) + "\n", encoding="utf-8")
+            return 125
+        with mock.patch.object(maestro_cmd, "RUN", refused):
+            code, out, err = self.call(maestro_cmd, "test", "--run", self.run_id, "--flow", "flows/login.yaml", "--where", "mac")
+        self.assertEqual(code, 125, out + err)
+        self.assertIn("the guard refused it: argv-out-of-scope", err)
+        self.assertIn("argument=elsewhere.example.test", err)
+
     def test_a_failed_flow_run_prints_the_failing_flows_and_why_on_the_mac(self):                       # plan 6 pilot gap g22 (iOS)
         code, out, err = self.call(maestro_cmd, "test", "--run", self.run_id, "--flow", "flows/login.yaml", "--where", "mac")
         self.assertEqual(code, 0, out + err)
