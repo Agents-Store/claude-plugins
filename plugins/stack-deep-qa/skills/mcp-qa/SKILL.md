@@ -1,6 +1,6 @@
 ---
 name: mcp-qa
-description: "MCP server surface of a deep QA run: lists what the server offers, lints its descriptions for tool poisoning, probes its tools, runs the official conformance suite. Use for 'test my MCP server', 'check my MCP tool descriptions', 'run MCP conformance'."
+description: "MCP server surface of a deep QA run: lists what the server offers, lints tool descriptions for tool poisoning and rug pulls, checks tool permissions, probes tools, runs the conformance suite. Use for 'test my MCP server', 'check my MCP tool permissions', 'run MCP conformance'."
 ---
 
 # mcp-qa

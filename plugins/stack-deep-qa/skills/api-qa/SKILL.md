@@ -1,6 +1,6 @@
 ---
 name: api-qa
-description: "API QA of the run's sandbox or a staging host: find or make an OpenAPI spec, run Schemathesis, CATS and Hurl flows behind the guard, turn their output into finding candidates, replay them. Use for 'fuzz my API', 'run Schemathesis', 'test BOLA between two roles'."
+description: "API QA of the run's sandbox or a staging host: finds or makes an OpenAPI spec, runs Schemathesis and CATS, writes and runs Hurl flows (login, then the calls that need it), turns output into finding candidates. Use for 'fuzz my API', 'script a login flow in Hurl', 'test BOLA between two roles'."
 ---
 
 # api-qa

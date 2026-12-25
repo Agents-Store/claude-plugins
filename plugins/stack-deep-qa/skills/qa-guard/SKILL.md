@@ -1,6 +1,6 @@
 ---
 name: qa-guard
-description: "Gatekeeper of a deep QA run. Checks each test action against the human-written .deep-qa/scope.yml, runs scanners rate-limited and logged, and records approvals the human gives. Use for 'is this host in scope', 'approve this step on production', 'verify the QA ledger'."
+description: "Gatekeeper of a deep QA run. Checks each test action against the human-written scope, runs scanners rate-limited, records approvals the human gives and the backoff after a 429 or a Telegram flood wait. Use for 'is this host in scope', 'approve this step on production', 'verify the QA ledger'."
 ---
 
 # qa-guard

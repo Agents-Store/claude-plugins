@@ -1,6 +1,6 @@
 ---
 name: mobile-qa
-description: "Mobile surface of a deep QA run: an Android emulator on a leased KVM machine or an iOS simulator on a Mac. Builds the app, runs Maestro flows and Monkey, reads the app statically, captures its API. Use for 'test my Android app', 'test my iOS app', 'start the emulator'."
+description: "Mobile surface of a deep QA run: an Android emulator on a KVM machine or an iOS simulator. Runs Maestro flows and Monkey, takes screenshots and the view hierarchy, reads the app statically (MobSF, mobsfscan), captures its API. Use for 'test my Android app', 'test my iOS app', 'start the emulator'."
 ---
 
 # mobile-qa

@@ -1,6 +1,6 @@
 ---
 name: deep-qa
-description: "Deep QA and security testing of a whole application, as a careful user and a pentester would do it together, across web, Android, iOS, APIs, MCP servers, CLIs and Telegram bots. Use for 'test my app end to end', 'run a deep QA pass', 'find bugs and vulnerabilities before release'."
+description: "Deep QA and security testing of a whole application across web, Android, iOS, APIs, MCP servers, CLIs and Telegram bots, also when one request names two or more of them (a shop, its app, its API). Use for 'run a deep QA pass', 'test my app end to end', 'find bugs before release'."
 ---
 
 # deep-qa

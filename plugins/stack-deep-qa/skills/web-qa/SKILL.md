@@ -1,6 +1,6 @@
 ---
 name: web-qa
-description: "Browser QA of a web app: explore it with playwright-cli under the guard, write Playwright flows and specs, run them, turn failures into finding candidates, heal broken locators. Use for 'test my web app in a browser', 'explore the UI', 'write Playwright flows'."
+description: "Browser QA of a web app: explores it with playwright-cli under the guard, writes and runs Playwright tests for a flow, turns failures into finding candidates, heals broken locators. Use for 'test my web app in a browser', 'explore the UI', 'write Playwright tests for my login flow'."
 ---
 
 # web-qa

@@ -1,6 +1,6 @@
 ---
 name: security-qa
-description: "Security scanning for a deep QA run: static scanners over the project's code (Opengrep, OSV-Scanner, Trivy, secret scanners) and ZAP, Nuclei and dalfox against a running target. Use for 'scan my code for vulnerabilities', 'run ZAP on my staging site', 'check dependencies for CVEs'."
+description: "Security scanning for a deep QA run: static scanners over code, dependencies, secrets and CI workflows (Opengrep, OSV-Scanner, Trivy, Betterleaks, TruffleHog, zizmor), plus ZAP and Nuclei on a running target. Use for 'scan my code for vulnerabilities', 'run ZAP on my site', 'find leaked secrets'."
 ---
 
 # security-qa
