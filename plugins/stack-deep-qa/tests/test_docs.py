@@ -2935,6 +2935,32 @@ class FwApiLane(unittest.TestCase):                                             
             self.assertIn(needle, text, needle)
 
 
+class Codify5Lane(unittest.TestCase):                                             # plan 6, pilot fix lane codify5: data positions, RUNNING.md names, MCP candidates
+    """The codify reference says what a data position refuses, how RUNNING.md renders names, and that the MCP note names candidates."""
+    CODIFY = PLUGIN / "skills/deep-qa/references/codify.md"
+
+    def test_the_reference_says_what_a_data_position_refuses_and_that_a_field_name_alone_never_does(self):
+        text = flat(self.CODIFY)
+        for needle in ("a literal credential in a data position", "**that looks issued**", "a JWT (three base64url segments, the first starting `eyJ`)",
+                       "the issued-format table of the secrets scrub", "a Telegram bot token", "a private-key block",
+                       "under a secret-named key, a run of 32 or more characters that mixes upper case, lower case and digits",
+                       "**A field name alone never refuses a file**", "`client_secret_basic`", "`changeme`", "a hex or numeric record id in a URL path"):
+            self.assertIn(needle, text, needle)
+
+    def test_the_reference_says_running_md_renders_names_in_inline_code_and_references_in_braces(self):
+        text = flat(self.CODIFY)
+        for needle in ("every name of a flow, file, role or variable in inline code and every reference in braces (`${NAME}`)",
+                       "passes the same check as a copied file whatever the names are", "a companion that still fails is refused like any file",
+                       "does not count as something left to write"):
+            self.assertIn(needle, text, needle)
+
+    def test_the_reference_says_the_mcp_note_names_the_candidates(self):
+        text = flat(self.CODIFY)
+        for needle in ("it names the candidates it saw", "whose name holds `server`, `app` or `mcp`", "each as `module:function` with its required parameters",
+                       "why it was not used", "none is picked for you"):
+            self.assertIn(needle, text, needle)
+
+
 if __name__ == "__main__":
     unittest.main()
 
