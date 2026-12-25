@@ -922,6 +922,25 @@ class OutOfScopeDetail(unittest.TestCase):                                      
                          "no target covers it; tried local (host differs), staging (scheme differs), prod (host differs), lab (the host is not an IP address), app (a different kind of target)")
         self.assertEqual(dec(self.s, "http://other.example.test/x", "observe").to_json()["detail"], self.detail("http://other.example.test/x"))
 
+    def many(self, count):
+        """A scope of `count` targets: `count - 1` `host` entries (`other-1.example.test`, ...) and, last, a url target on `https://near.example.test:8443/api`."""
+        head = SCOPE.split("targets:")[0]
+        rows = "".join("  - id: far-%d\n    kind: host\n    match: other-%d.example.test\n    env: local\n    classes: [observe]\n" % (n, n) for n in range(1, count))
+        rows += "  - id: near\n    kind: url\n    match: https://near.example.test:8443/api\n    env: local\n    classes: [observe]\n"
+        return parse_scope(head + "targets:\n" + rows, {})
+
+    def test_with_more_than_eight_targets_the_closest_miss_is_listed_first(self):          # safety-core-M3: it must not fall behind "and N more"
+        scope = self.many(11)
+        text = dec(scope, "https://near.example.test/api/x", "observe").detail                # the port differs on the last of 11 targets: the closest miss
+        self.assertEqual(text, "no target covers it; tried near (port differs), far-1 (host differs), far-2 (host differs), far-3 (host differs), far-4 (host differs), "
+                               "far-5 (host differs), far-6 (host differs), far-7 (host differs) and 3 more")
+        self.assertEqual(dec(scope, "https://other.example.test/", "observe").detail.split("tried ")[1].split(",")[0], "far-1 (host differs)")      # all misses alike: the scope's order, as before
+
+    def test_up_to_eight_targets_are_listed_in_the_scopes_order(self):
+        text = dec(self.many(8), "https://near.example.test/api/x", "observe").detail            # eight targets: all shown, in the scope's order, no count
+        self.assertEqual(text, "no target covers it; tried far-1 (host differs), far-2 (host differs), far-3 (host differs), far-4 (host differs), far-5 (host differs), "
+                               "far-6 (host differs), far-7 (host differs), near (port differs)")
+
     def test_each_part_of_a_url_target_that_misses_is_named(self):
         for target, expected in (("http://staging.example.test/api/orders", "staging (scheme differs)"), ("https://staging.example.test:8443/api", "staging (port differs)"),
                                  ("https://staging.example.test/apix", "staging (the path is outside the target's path)"), ("https://staging.example.test/", "staging (the path is outside the target's path)"),

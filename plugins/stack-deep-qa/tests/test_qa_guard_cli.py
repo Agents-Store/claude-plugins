@@ -1644,6 +1644,33 @@ class UrlSchemeGate(GateHelpers):
             refusal = self.gate([sys.executable, "-c", "pass", evil], "observe")
             self.assertEqual((refusal or {}).get("reason"), "argv-out-of-scope", evil)
 
+    def test_a_url_of_another_scheme_is_judged_at_the_schemes_own_port(self):          # sec-safety-core-M1: a port-less `http://` line (port 80) does not cover `ftp://host` (port 21)
+        line = {"id": "demo-app", "kind": "url", "match": "http://app.example.test", "env": "local", "classes": ["observe"]}
+        judge = self.scope_judge([line])
+        for scheme in ("ftp", "ftps", "sftp", "ssh", "telnet", "gopher", "ldap", "ldaps", "smb", "FTP"):
+            for tail in ("", "/x", "?a=1", "#f", "@app.example.test"):
+                url = "%s://app.example.test%s" % (scheme, tail)
+                refusal = qa_guard._gate(judge, [sys.executable, "-c", "pass", url], "http://app.example.test/", "observe")[0]
+                self.assertIsNotNone(refusal, url)
+                self.assertEqual((refusal["reason"], refusal["argument_reason"]), ("argv-out-of-scope", "out-of-scope"), url)
+        for url in ("sftp://jane@app.example.test/x", "ftp://jane:pw@app.example.test/x", "ldap://[2001:db8::1]/x"):       # a user name or an IPv6 literal does not hide the missing port
+            refusal = qa_guard._gate(judge, [sys.executable, "-c", "pass", url], "http://app.example.test/", "observe")[0]
+            self.assertEqual((refusal or {}).get("reason"), "argv-out-of-scope", url)
+        self.assertIsNone(qa_guard._gate(judge, [sys.executable, "-c", "pass", "http://app.example.test/x"], "http://app.example.test/", "observe")[0])           # the web URL itself is still covered
+        own = {"id": "demo-ftp", "kind": "url", "match": "http://app.example.test:21", "env": "local", "classes": ["observe"]}          # a line that names the scheme's port covers it, and only it
+        both = self.scope_judge([line, own])
+        self.assertIsNone(qa_guard._gate(both, [sys.executable, "-c", "pass", "ftp://app.example.test/x"], "http://app.example.test/", "observe")[0])
+        self.assertIsNone(qa_guard._gate(both, [sys.executable, "-c", "pass", "ftp://app.example.test:21/x"], "http://app.example.test/", "observe")[0])
+        refusal = qa_guard._gate(both, [sys.executable, "-c", "pass", "sftp://app.example.test/x"], "http://app.example.test/", "observe")[0]
+        self.assertEqual((refusal["reason"], refusal["argument_reason"]), ("argv-out-of-scope", "out-of-scope"))
+        other = self.scope_judge([dict(line, match="http://app.example.test:2222")])                                         # an explicit port is judged as before
+        self.assertIsNone(qa_guard._gate(other, [sys.executable, "-c", "pass", "sftp://app.example.test:2222/x"], "http://app.example.test:2222/", "observe")[0])
+        refusal = qa_guard._gate(self.scope_judge([line]), [sys.executable, "-c", "pass", "ftp://app.example.test:8021/x"], "http://app.example.test/", "observe")[0]
+        self.assertEqual(refusal["reason"], "argv-out-of-scope")
+        host_line = self.scope_judge([{"id": "demo-host", "kind": "host", "match": "app.example.test", "env": "local", "classes": ["observe"]}])        # a `host` line covers every port, as before
+        self.assertIsNone(qa_guard._gate(host_line, [sys.executable, "-c", "pass", "ftp://app.example.test/x"], "http://app.example.test/", "observe")[0])
+        self.assertEqual(qa_guard._judged_candidate("gopher2://app.example.test/x"), ("http://app.example.test/x", None))          # a scheme with no known port keeps the old reading
+
     FILE_ROOT = "file://" + "/"                                                      # built in two pieces: the scrub reads a literal absolute path in a test as a leak
 
     def test_a_file_url_is_refused_for_every_command(self):                       # fix round 1, I-3: any program that reads a URL can read this machine's files

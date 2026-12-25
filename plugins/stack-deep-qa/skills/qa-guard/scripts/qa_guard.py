@@ -490,11 +490,32 @@ def _mitm_context(judge: Judge) -> Optional[tools.MitmContext]:
 
 _SCHEME_WORD_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)://(.*)", re.DOTALL)
 _SCOPE_SCHEMES = ("http", "https", "ws", "wss")
+_SCHEME_PORTS = {"ftp": 21, "ftps": 990, "sftp": 22, "ssh": 22, "telnet": 23, "gopher": 70, "ldap": 389, "ldaps": 636, "smb": 445}       # the port a client of that scheme uses when the URL names none
+
+
+def _with_default_port(scheme: str, rest: str) -> str:
+    """`rest` (what follows `scheme://`) with the scheme's own default port in its authority when it names none, so that a scope line `http://host` (port 80) does not cover `ftp://host` (port 21). A scheme
+    with no entry in `_SCHEME_PORTS` is left as it is; a port that is written, a bracketed IPv6 literal and a user name in front of the host are read as a URL reads them."""
+    port = _SCHEME_PORTS.get(scheme.lower())
+    if port is None:
+        return rest
+    end = len(rest)
+    for mark in "/?#":
+        found = rest.find(mark)
+        if found != -1:
+            end = min(end, found)
+    authority, tail = rest[:end], rest[end:]
+    hostport = authority.rpartition("@")[2]
+    if hostport.startswith("["):
+        named = hostport.partition("]")[2].startswith(":")
+    else:
+        named = ":" in hostport
+    return rest if named else "%s:%d%s" % (authority, port, tail)
 
 
 def _judged_candidate(candidate: str) -> Tuple[Optional[str], Optional[str]]:
     """`(the text to judge, a refusal reason)` for one URL of the command line. A URL of another scheme (`ftp://`, `sftp://`, `ldap://`, `smb://`, ...) is judged by its host, as an `http://` URL
-    with the same host and port is; `file:` is refused for every command (`unsupported-scheme`: any program that reads a URL reads this machine's files, which no scope line covers; `_gate` lets the
+    with the same host and port is, where a port the URL does not write is the scheme's own (`_SCHEME_PORTS`: `ftp://host` is port 21, so a scope line `http://host` does not cover it); `file:` is refused for every command (`unsupported-scheme`: any program that reads a URL reads this machine's files, which no scope line covers; `_gate` lets the
     tool argument of an MCP Inspector call through before it asks); a URL with no host (`unix:///path`, `ftp://`) names no network host and is not judged."""
     if candidate[:5].lower() == "file:":
         return None, "unsupported-scheme"
@@ -504,7 +525,7 @@ def _judged_candidate(candidate: str) -> Tuple[Optional[str], Optional[str]]:
     rest = found.group(2)
     if not rest or rest[0] in "/?#":
         return None, None
-    return "http://" + rest, None
+    return "http://" + _with_default_port(found.group(1), rest), None
 
 
 def _gate(judge: Judge, cmd: Sequence[str], target: str, cls: str,

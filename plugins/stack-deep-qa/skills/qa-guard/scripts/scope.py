@@ -135,15 +135,22 @@ def _decide_one(scope: Scope, t: Target, cls: str, ownership_ok: Callable[[Targe
 
 
 _TRIED_SHOWN = 8
+_NEAR_MISS = ("the path is outside the target's path", "port differs", "scheme differs", "the platform differs", "host differs", "the host is not under the wildcard",
+              "the address is outside the range", "the host is not an IP address", "the name differs", "the match cannot be read", "a different kind of target")      # closest first: what a target that almost covered the address says
 
 
 def _tried(scope: Scope, parsed: Parsed, surface: Optional[str]) -> Optional[str]:
     """The `detail` of an `out-of-scope` refusal: every target the scope holds (at most 8, then a count) and the part of it that did not cover the address (host, scheme, port, path, range, name or
-    platform). Ids come from the scope file (`[a-z0-9-]`) and the reasons are fixed phrases: nothing of the requested address or of a `match` is repeated."""
+    platform). Ids come from the scope file (`[a-z0-9-]`) and the reasons are fixed phrases: nothing of the requested address or of a `match` is repeated. When the scope holds more than 8 targets the one
+    that came closest (`_NEAR_MISS`, the first of them on a tie) is listed first, so it is never behind the count; up to 8 targets are listed in the scope's order."""
     if not scope.targets:
         return None
-    shown = ", ".join("%s (%s)" % (t.id, miss_reason(t, parsed, surface)) for t in scope.targets[:_TRIED_SHOWN])
-    more = len(scope.targets) - _TRIED_SHOWN
+    tried = [(t.id, miss_reason(t, parsed, surface)) for t in scope.targets]
+    if len(tried) > _TRIED_SHOWN:
+        closest = min(range(len(tried)), key=lambda i: (_NEAR_MISS.index(tried[i][1]) if tried[i][1] in _NEAR_MISS else len(_NEAR_MISS), i))
+        tried.insert(0, tried.pop(closest))
+    shown = ", ".join("%s (%s)" % pair for pair in tried[:_TRIED_SHOWN])
+    more = len(tried) - _TRIED_SHOWN
     return "no target covers it; tried " + shown + (" and %d more" % more if more > 0 else "")
 
 
