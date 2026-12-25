@@ -120,7 +120,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" cats --run "$RUN
 ```
 
 5. **Hurl flows** for what the spec cannot say: a login, then an order, then a check on the order. One file per flow;
-   the gate refuses a file that could leave the base URL. See [hurl](references/hurl.md). File bodies and file parts (`file,<path>;`) are refused: upload tests through the Hurl wrapper are not supported in this
+   the gate refuses a file that could leave the base URL. A Hurl file may live anywhere in the project: `hurl` keeps the checked copy that ran in `api/hurl/<n>/in/<name>`, and `codify.py` takes that copy, not the file in the project, when the newest report that names it says it passed. See [hurl](references/hurl.md). File bodies and file parts (`file,<path>;`) are refused: upload tests through the Hurl wrapper are not supported in this
    version.
 
 ```bash

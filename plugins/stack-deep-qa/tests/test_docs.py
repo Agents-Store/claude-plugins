@@ -2050,5 +2050,78 @@ class ApiFixLaneDocs(unittest.TestCase):                                   # pla
         self.assertIn("`evidence/api/hurl/`", skill)
 
 
+class CodifyLaneDocs(unittest.TestCase):                                         # plan 6, pilot fix lane codify (C7)
+    """What codify takes, where a Hurl file may live, how a web flow's spec is found, and how a remote run is codified: each sentence is pinned, and every command line in these files parses with the real parser."""
+    DEEP = PLUGIN / "skills/deep-qa"
+    CODIFY = DEEP / "references/codify.md"
+
+    def lines(self, path, *needles):
+        """The documented command lines of `path` that hold every needle."""
+        return [line for where, _number, line in documented_commands() if where == str(path.relative_to(PLUGIN)) and all(n in line for n in needles)]
+
+    def test_the_reference_says_where_hurl_files_go_and_which_copy_is_taken(self):
+        text = flat(self.CODIFY)
+        for needle in ("A Hurl file may live anywhere in the project, and what ran is what is copied",
+                       "`api_cmd.py hurl --file F` keeps the checked bytes in `api/hurl/<n>/in/<name>` and writes `api/hurl/<n>/report.json`",
+                       "the newest `api/hurl/<n>/` folder whose report names it decides",
+                       "the bytes of that folder's `in/<name>` are copied",
+                       "decided by the report folders and copied once",
+                       "The login folders (`api/login/<n>/`) are never codified",
+                       "Two different files with one name in different folders: the newest decides, and `plan[\"hurl\"][\"notes\"]` says so",
+                       "A run with no report hides only its own names",
+                       "blocks only the names its own `in/` folder holds",
+                       "A folder with neither a report nor a readable `in/` is counted in `skipped` and stops nothing"):
+            self.assertIn(needle, text, needle)
+        self.assertNotIn("| `api/flows/<name>.hurl` whose newest report", text)                              # the old table row
+
+    def test_the_reference_says_how_a_web_flows_spec_is_found_and_when_it_is_copied(self):
+        text = flat(self.CODIFY)
+        for needle in ("A web flow with no `spec` still has one", "`specs/<flow id>.spec.ts`", "the runner (`pw_project.py test`)",
+                       "A web flow is copied only when its newest result passed",
+                       "`web/project/results/<flow>-<n>.json` (the highest `n`, compared as a number; `n` does not have to be 1, because the numbers continue across calls)",
+                       "a flow with no result at all are not copied, and `plan[\"web\"][\"not_passed\"]` lists each of those flows with its reason",
+                       "No older result decides in place of the newest"):
+            self.assertIn(needle, text, needle)
+
+    def test_the_reference_says_how_a_remote_run_is_codified_and_how_the_mcp_framework_is_named(self):
+        text = flat(self.CODIFY)
+        for needle in ("A run pulled back from a leased machine", "`.deep-qa/remote/<lease>/runs/<run>`", "codify runs on the controller, after the final pull and before the lease is deleted, with `--dir`",
+                       "`--dir DIR` is checked as `pilot.py --dir` is", "a copy marked `incomplete.json` (its ledger did not verify) is refused with exit 2",
+                       "A pulled copy is never written", "`write` leaves every file of DIR as it was pulled", "A pulled ledger gets no entry",
+                       "`write --dir` appends no `test.generated`", "writes the record `.deep-qa/codify/<run>.json`",
+                       "`--mcp-framework NAME`", "names the flag and the choices", "The scope has no field for it"):
+            self.assertIn(needle, text, needle)
+
+    def test_the_orchestrator_codifies_a_remote_run_after_the_final_pull_and_the_remote_reference_does_too(self):
+        skill = flat(self.DEEP / "SKILL.md")
+        self.assertIn("A run made on a leased machine is codified on the controller after the final pull, from the pulled copy: add `--dir \"$PULLED_DIR\"` to both commands", skill)
+        self.assertIn("`--mcp-framework NAME`", skill)
+        remote = flat(self.DEEP / "references/remote.md")
+        for needle in ("Codify the pulled run before the machine is deleted", "after the final pull exited 0 and before `lease.py delete`", "has no git",
+                       "its ledger gets no `test.generated` entry", "`.deep-qa/codify/$REMOTE_RUN.json`"):
+            self.assertIn(needle, remote, needle)
+        text = (self.DEEP / "references/remote.md").read_text(encoding="utf-8")
+        section = text.split("\n## `pull`\n")[1].split("\n## ")[0]                                          # it stands in the section of the pull, which is the step before the lease is deleted
+        self.assertIn("Codify the pulled run before the machine is deleted", section)
+
+    def test_the_api_skill_says_a_hurl_file_may_live_anywhere_and_codify_takes_the_copy_that_ran(self):
+        text = flat(PLUGIN / "skills/api-qa/SKILL.md")
+        for needle in ("A Hurl file may live anywhere in the project", "`api/hurl/<n>/in/<name>`", "`codify.py` takes that copy, not the file in the project"):
+            self.assertIn(needle, text, needle)
+
+    def test_every_documented_dir_and_framework_line_parses_with_the_real_parser(self):
+        for path in (self.DEEP / "references/codify.md", self.DEEP / "references/remote.md"):
+            lines = self.lines(path, "codify.py", "--dir")
+            self.assertGreaterEqual(len(lines), 2, path.name)                                              # plan and write
+            for line in lines:
+                self.assertTrue(parses(line), line)
+                self.assertIn("--run", line)
+        # the one sentence of step 10 names the flag in prose; the command lines of step 10 are the local ones and parse as before
+        for line in self.lines(self.DEEP / "SKILL.md", "codify.py"):
+            self.assertTrue(parses(line), line)
+        parsed = codify.build_parser().parse_args(["write", "--run", RUN_ID, "--dir", "x", "--mcp-framework", "mcp-ts", "--yes"])
+        self.assertEqual((parsed.dir, parsed.mcp_framework, parsed.yes), ("x", "mcp-ts", True))
+
+
 if __name__ == "__main__":
     unittest.main()

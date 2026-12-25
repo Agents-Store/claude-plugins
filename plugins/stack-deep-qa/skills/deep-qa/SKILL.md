@@ -249,7 +249,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" add --run "$RUN" --candidate "
    `excessive-permissions`, `flag-drift`, `tg-rule-*`), which the triager reads in the project's own text and code. A static candidate is never replayed. The dynamic `MCP-`, `CLI-` and `TG-` candidates are the verifier's:
    it replays the recorded call or probe, the recorded argv or the HTTP case, and a Telegram account case at most once, and only while the run's account is still valid.
 10. **Codify.** Show the human `plan`, ask once whether to create the local branch with those regression tests, and
-   run `write --yes` only after a yes:
+   run `write --yes` only after a yes. A run made on a leased machine is codified on the controller after the final pull, from the pulled copy: add `--dir "$PULLED_DIR"` to both commands (the copy is never written and its ledger gets no entry; `.deep-qa/codify/$RUN.json` records the files), and a project with MCP servers in several frameworks adds `--mcp-framework NAME` ([codify](references/codify.md)):
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/codify.py" plan --run "$RUN"

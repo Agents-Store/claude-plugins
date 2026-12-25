@@ -2,7 +2,7 @@
 
 `plan` lists what would be copied (and, for an MCP server, what it generates: see below): the Playwright specs of passed web flows (with the helpers they import from `specs/`, those
 helpers import in turn, and the fixture and the policy file, so the layout is kept and `../deep-qa-fixture` still resolves) into `<test dir>/deep-qa/`, the
-Hurl flows whose newest report says `success: true` into `tests/hurl/deep-qa/`, and the Maestro flows of Android and iOS whose newest JUnit
+Hurl files that ran (the copy `api_cmd.py hurl --file` kept in `api/hurl/<n>/in/<name>`, when the newest report that names the file says `success: true`) into `tests/hurl/deep-qa/`, and the Maestro flows of Android and iOS whose newest JUnit
 case passed into `.maestro/deep-qa/` (with the subflows they run). What is copied is what ran: the private copy of the flows that `maestro_cmd.py test`
 kept next to the report that passed them (`mobile/maestro/<n>/flows/`), read the way `maestro_cmd.Snapshot` reads it and checked again with
 `maestro_cmd.check_flow`; a flow file of `mobile/flows/` that has changed since is refused ("edited since its run"). A flow that fails the check stays out,
@@ -22,7 +22,9 @@ result that names it says it passed, with the SHA-256 that was generated (`_pass
 bats trio (nothing is vendored into the project); `BATS_LIB_PATH` names where the libraries are. Telegram: for a bot whose framework seam tests `tg_cmd.py seams` ran (`runs/<run>/telegram/seams/<n>/result.json`), `plan`
 regenerates each file from its fixed template and the values that run kept (`tg_gen.build`: every value a JSON literal, no free text) and copies it into the project's own test folder (`tests/deep_qa/test_tg_<framework>_<case>.py`
 or `tests/deep-qa/tg-<framework>-<case>.test.ts`) **only when the newest result that names it says it passed and the SHA-256 it ran is the one regenerated now**; the dev dependency (pytest, or Node 22.18 or later) is
-printed in `dev_dependencies` and nothing is vendored. A file that did not pass, a template that changed since the run and a result that cannot be read are listed in `plan["telegram"]`. Exit codes: 0 ok, 1 git or the ledger failed after the checks (branch and worktree stay),
+printed in `dev_dependencies` and nothing is vendored. A file that did not pass, a template that changed since the run and a result that cannot be read are listed in `plan["telegram"]`. A web flow with no `spec` takes `specs/<flow id>.spec.ts` (the runner's rule, `web_spec`) and is copied only when its newest `web/project/results/<flow>-<n>.json` passed; `plan["web"]["not_passed"]` lists the others. `--dir DIR` (`plan` and `write`)
+reads a run pulled back from a leased machine (checked as `pilot.py --dir` is; never written; no ledger entry, `.deep-qa/codify/<run>.json` records the files instead), and `--mcp-framework NAME` names the MCP framework of a project that holds several.
+Exit codes: 0 ok, 1 git or the ledger failed after the checks (branch and worktree stay),
 2 usage, 3 needs `--yes`, 4 refused or nothing to codify, 5 unreadable state.
 """
 from __future__ import annotations
