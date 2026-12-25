@@ -161,21 +161,44 @@ class Results(unittest.TestCase):
         self.assertTrue(any("Cart badge counts items" in s for s, _ in found))               # the first line of the message
         self.assertTrue(any("Order status shown to the buyer" in s for s, _ in found))
 
-    def test_a_navigation_abort_made_by_the_spec_is_not_a_candidate(self):                    # gap 43
+    def test_a_navigation_abort_made_by_the_spec_is_not_a_candidate(self):                    # gap 43, widened by W4
         doc = self.fail_doc()
         attachments = doc["suites"][0]["specs"][0]["tests"][0]["results"][0]["attachments"]
         attachments[0]["body"] = body({"oracles": [
             {"oracle": "request-failed", "method": "GET", "origin": "https://shop.example.test", "path": "/checkout",
              "error": "net::ERR_ABORTED", "navigation": True},                                  # the spec went on to another page: its own doing
             {"oracle": "request-failed", "method": "GET", "origin": "https://shop.example.test", "path": "/api/cart",
-             "error": "net::ERR_ABORTED", "navigation": False},                                 # a script's request that was cut: still a candidate
+             "error": "net::ERR_ABORTED", "navigation": False},                                 # a script's request that was cut: the browser's own cancel too (W4)
             {"oracle": "request-failed", "method": "GET", "origin": "https://shop.example.test", "path": "/checkout",
              "error": "net::ERR_CONNECTION_RESET", "navigation": True}], "blocked": []})       # a navigation that really failed: still a candidate
         out = pw_results.candidates([self.report("a.json", json.dumps(doc))], run_dir=self.run_dir, flow="checkout")
         failed = sorted(c["signature"] for c in out["candidates"] if c["oracle"] == "request-failed")
-        self.assertEqual(failed, ["GET /api/cart net::ERR_ABORTED", "GET /checkout net::ERR_CONNECTION_RESET"])
+        self.assertEqual(failed, ["GET /checkout net::ERR_CONNECTION_RESET"])
         fixture = (PLUGIN / "skills/web-qa/assets/deep-qa-fixture.ts").read_text()
-        self.assertIn("isNavigationRequest()", fixture)                                          # the fixture says which requests were navigations
+        self.assertIn("isNavigationRequest()", fixture)                                          # the fixture still says which requests were navigations
+
+    def test_an_aborted_request_is_noise_not_a_candidate(self):                                  # W4
+        doc = self.fail_doc()
+        attachments = doc["suites"][0]["specs"][0]["tests"][0]["results"][0]["attachments"]
+        base = {"oracle": "request-failed", "method": "GET", "origin": "https://shop.example.test"}
+        attachments[0]["body"] = body({"oracles": [
+            dict(base, path="/api/items", error="net::ERR_ABORTED", navigation=False),
+            dict(base, path="/checkout", error="net::ERR_ABORTED", navigation=True),
+            dict(base, path="/api/cart", error="net::ERR_CONNECTION_REFUSED", navigation=False)], "blocked": []})
+        out = pw_results.candidates([self.report("a.json", json.dumps(doc))], run_dir=self.run_dir, flow="checkout")
+        failed = [c["signature"] for c in out["candidates"] if c["oracle"] == "request-failed"]
+        self.assertEqual(failed, ["GET /api/cart net::ERR_CONNECTION_REFUSED"])
+        self.assertEqual(out["noise"], {"request-aborted": 2})
+        clean = pw_results.candidates([self.report("b.json")], run_dir=self.run_dir, flow="checkout")
+        self.assertNotIn("noise", clean)                                                          # the key is there only when something was counted
+        self.report("c.json", json.dumps(doc))
+        r = run_py(WEBQA / "pw_results.py", "--root", str(self.root), "candidates", "--run", RUN, "--flow", "noisy",
+                   "--report", str(self.run_dir / "web/project/results/c.json"), cwd=self.root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["noise"], {"request-aborted": 2})                   # the stdout summary shows it too
+        r = run_py(WEBQA / "pw_results.py", "--root", str(self.root), "candidates", "--run", RUN, "--flow", "quiet",
+                   "--report", str(self.run_dir / "web/project/results/b.json"), cwd=self.root)
+        self.assertNotIn("noise", json.loads(r.stdout))
 
     def pass_result(self, attachments):
         doc = json.loads((FIX / "report-pass.json").read_text())
@@ -242,6 +265,76 @@ class Results(unittest.TestCase):
         self.assertFalse(old["candidates"][0]["route"].startswith("/"))
         for odd in ("https://elsewhere.example.test/x", 7, None, ""):                  # not a path: no page, the title again
             self.assertFalse(self.read([axe(url=odd)], name="odd.json")["candidates"][0]["route"].startswith("/"))
+
+    def test_an_assertion_title_keeps_its_numbers(self):                                 # W5
+        def doc_with(message):
+            doc = self.fail_doc()
+            result = doc["suites"][0]["specs"][0]["tests"][0]["results"][0]
+            result["errors"] = [dict(result["errors"][0], message=message)]
+            return json.dumps(doc)
+        text = ("Error: DOMPurify 3.0.0 predates the 3.1.0 nesting fix\n\nexpect(received).toBeGreaterThanOrEqual(expected)\n\n"
+                "Expected: >= 3.1.0\nReceived: 3.0.0\n")
+        out = pw_results.candidates([self.report("a.json", doc_with(text))], run_dir=self.run_dir, flow="checkout")
+        (one,) = [c for c in out["candidates"] if c["oracle"] == "assertion"]
+        self.assertIn("3.0.0", one["title"])
+        self.assertIn("3.1.0", one["title"])
+        self.assertIn("N.N", one["signature"])                                                   # the identity is the same as before
+        self.assertLessEqual(len(one["title"]), 120)
+        other = pw_results.candidates([self.report("b.json", doc_with(text.replace("3.0.0", "2.9.1").replace("3.1.0", "3.2.0")))],
+                                      run_dir=self.run_dir, flow="checkout")
+        (two,) = [c for c in other["candidates"] if c["oracle"] == "assertion"]
+        self.assertEqual(one["id"], two["id"])                                                   # other numbers, same candidate
+        self.assertIn("2.9.1", two["title"])
+        secret = pw_results.candidates([self.report("c.json", doc_with("Error: token=abc123secret leaked at https://shop.example.test/orders/48213?x=1\nexpect(a).toBe(b)"))],
+                                       run_dir=self.run_dir, flow="checkout")
+        title = [c for c in secret["candidates"] if c["oracle"] == "assertion"][0]["title"]
+        self.assertNotIn("abc123secret", title)
+        self.assertIn("/orders/{id}", title)                                                     # a URL is cut to its path
+
+    def test_an_expected_status_is_not_a_candidate(self):                                        # W6
+        doc = self.fail_doc()
+        attachments = doc["suites"][0]["specs"][0]["tests"][0]["results"][0]["attachments"]
+        attachments[0]["body"] = body({"oracles": [
+            {"oracle": "http-5xx", "method": "POST", "path": "/api/checkout", "status": 503},
+            {"oracle": "http-5xx", "method": "GET", "path": "/api/items/7", "status": 500}], "blocked": []})
+        report = self.report("a.json", json.dumps(doc))
+        both = pw_results.candidates([report], run_dir=self.run_dir, flow="checkout")
+        self.assertEqual(len([c for c in both["candidates"] if c["oracle"] == "http-5xx"]), 2)
+        self.assertNotIn("expected", both)
+        some = pw_results.candidates([report], run_dir=self.run_dir, flow="checkout", expect_status=["POST /api/checkout 503"])
+        self.assertEqual([c["signature"] for c in some["candidates"] if c["oracle"] == "http-5xx"], ["GET /api/items/{id} N"])
+        self.assertEqual(some["expected"], 1)
+        ids = pw_results.candidates([report], run_dir=self.run_dir, flow="checkout", expect_status=["get /api/items/{id} 500"])
+        self.assertEqual(ids["expected"], 1)                                                     # the same id normalisation as the signature, the method any case
+        self.assertEqual([c["signature"] for c in ids["candidates"] if c["oracle"] == "http-5xx"], ["POST /api/checkout N"])
+        wrong = pw_results.candidates([report], run_dir=self.run_dir, flow="checkout", expect_status=["POST /api/checkout 502"])
+        self.assertNotIn("expected", wrong)                                                      # another status is not the designed refusal
+        self.assertEqual(len([c for c in wrong["candidates"] if c["oracle"] == "http-5xx"]), 2)
+
+    def test_expect_status_on_the_command_line(self):                                            # W6
+        self.report("a.json", self.fail_doc_with_5xx())
+        args = ["--root", str(self.root), "candidates", "--run", RUN, "--flow", "checkout",
+                "--report", str(self.run_dir / "web/project/results/a.json")]
+        r = run_py(WEBQA / "pw_results.py", *args, "--expect-status", "POST /api/checkout 503", "--expect-status", "GET /nothing 500", cwd=self.root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        summary = json.loads(r.stdout)
+        self.assertEqual(summary["expected"], 1)
+        written = json.loads((self.run_dir / "candidates/web-checkout.json").read_text())
+        self.assertEqual(written["expected"], 1)
+        self.assertEqual([c["signature"] for c in written["candidates"] if c["oracle"] == "http-5xx"], ["GET /api/items/{id} N"])
+        for bad in ("POST 503", "POST /api/checkout", "/api/checkout 503", "POST api/checkout 503", "POST /api/checkout 404",
+                    "POST /api/checkout x", "PO ST /api/checkout 503", ""):
+            r = run_py(WEBQA / "pw_results.py", *args, "--expect-status", bad, cwd=self.root)
+            self.assertEqual(r.returncode, 2, bad)
+            self.assertIn("--expect-status", r.stderr)
+
+    def fail_doc_with_5xx(self):
+        doc = self.fail_doc()
+        attachments = doc["suites"][0]["specs"][0]["tests"][0]["results"][0]["attachments"]
+        attachments[0]["body"] = body({"oracles": [
+            {"oracle": "http-5xx", "method": "POST", "path": "/api/checkout", "status": 503},
+            {"oracle": "http-5xx", "method": "GET", "path": "/api/items/7", "status": 500}], "blocked": []})
+        return json.dumps(doc)
 
     def test_other_failures_are_listed_not_dropped(self):
         doc = self.fail_doc()

@@ -11,6 +11,8 @@ attempt) and returns `{candidates, heal, blocked, skipped, refused_paths, other}
   `reproductions` is `{"passed": reports in which the signature appears, "attempts": reports read}`. Every candidate has an
   `id`, `WEB-` and 8 hex digits of the sha256 of flow, oracle, route and signature, so the verifier stores it by id
   (`findings.py add --candidate WEB-...`) and no text of the page is ever put on a command line.
+  `noise` (`{"request-aborted": N}`, only when N > 0) counts the `net::ERR_ABORTED` request failures, which are never candidates, and `expected`
+  counts the 5xx entries that a repeatable `--expect-status "METHOD /path STATUS"` declared a designed refusal (also never candidates).
 - `heal`: failures to find an element outside an `expect` (a locator timeout, a strict-mode violation) with the
   spec file and line; the healer works on these, they are never candidates.
 - `blocked`: the browser requests the origin policy blocked, as `{origin, method}`.
@@ -141,6 +143,32 @@ def signature(oracle: str, text: str) -> str:
 
 def _clip(text: object, limit: int = TEXT_CHARS) -> str:
     return importkit.clip(text, limit)
+
+
+def _heading(text: str) -> str:
+    """The first line of `text` as a title shows it: masked, URLs cut to their path, nothing else rewritten (a number, a time or a hex
+    id stays, unlike in the signature, which is the identity), cut to `TITLE_CHARS`."""
+    for line in secrets_scrub.scrub_values(termtext.visible(text)).split("\n"):
+        if line.strip():
+            return secrets_scrub.scrub(re.sub(r"\s+", " ", _URL.sub(_url_path, line.strip())))[:TITLE_CHARS]
+    return ""
+
+
+def _normal_path(path: str) -> str:
+    """A request path as the signature writes it: no query or fragment, id segments written `{id}`."""
+    return "/".join("{id}" if _ID_SEGMENT.fullmatch(seg) else seg for seg in re.split(r"[?#]", path, 1)[0].split("/"))
+
+
+def parse_expect_status(values: Sequence[str]) -> Set[Tuple[str, str, int]]:
+    """`--expect-status "METHOD /path STATUS"` values as `(METHOD, normalised path, STATUS)`; ValueError names a malformed one."""
+    found: Set[Tuple[str, str, int]] = set()
+    for value in values:
+        parts = value.split()
+        if (len(parts) != 3 or not parts[0].isalpha() or not parts[1].startswith("/") or not re.fullmatch(r"5\d\d", parts[2])):
+            raise ValueError('--expect-status takes "METHOD /path STATUS" with a 5xx status, for example "POST /api/checkout 503": got "%s"'
+                             % _clip(value, 60))
+        found.add((parts[0].upper(), _normal_path(parts[1]), int(parts[2])))
+    return found
 
 
 def _joined(documents: List[Dict[str, Any]], key: str) -> List[Any]:
@@ -351,9 +379,12 @@ def _location(result: Dict[str, Any], error: Dict[str, Any], spec: Dict[str, Any
 
 
 class _Collector:
-    def __init__(self, run_dir: Path, flow: str) -> None:
+    def __init__(self, run_dir: Path, flow: str, expected: Optional[Set[Tuple[str, str, int]]] = None) -> None:
         self.run_dir = run_dir
         self.flow = flow
+        self.expected = expected or set()           # (METHOD, normalised path, status) the flow's writer declared a designed refusal
+        self.expected_seen = 0
+        self.aborted = 0                            # `net::ERR_ABORTED` entries: the browser's own cancel, counted and never a candidate
         self.project = run_dir / "web" / "project"
         self.seen: Dict[Tuple[str, str, str], _Seen] = {}
         self.heal: Dict[Tuple[str, int, str, str], Dict[str, Any]] = {}
@@ -424,8 +455,8 @@ class _Collector:
                 self.failure(_dict(error), result, spec, title, files, here)
 
     def candidate(self, oracle: str, sig: str, route: str, files: List[Path], here: Set, severity: str,
-                  **extra: Any) -> None:
-        fields = {"title": ("%s: %s" % (oracle, sig))[:TITLE_CHARS], "surface": "web", "kind": "bug",
+                  heading: str = "", **extra: Any) -> None:
+        fields = {"title": ("%s: %s" % (oracle, heading or sig))[:TITLE_CHARS], "surface": "web", "kind": "bug",
                   "severity": severity, "oracle": oracle, "route": route, "signature": sig, "oracle_level": 1,
                   "flow": self.flow, "env": {"browser": "chromium"}, "steps": ["run flow %s: %s" % (self.flow, route)]}
         fields.update({k: v for k, v in extra.items() if v})
@@ -439,14 +470,18 @@ class _Collector:
                            expected="no uncaught exception in the page", actual=message)
         elif kind == "http-5xx":
             method, path, status = _clip(entry.get("method"), 20), _clip(entry.get("path"), 200), entry.get("status")
+            if (method.upper(), _normal_path(path), status) in self.expected:
+                self.expected_seen += 1                           # a refusal the flow's writer declared (`--expect-status`): counted, not a bug
+                return
             where = "%s %s %s" % (method, path, status if isinstance(status, int) else "")
             self.candidate(kind, signature(kind, where.strip()), _clip(title, 200), files, here, SEVERITY[kind],
                            expected="no server error response", actual=_clip("HTTP %s from %s %s" % (status, method, path)))
         elif kind == "request-failed":
             method, path = _clip(entry.get("method"), 20), _clip(entry.get("path"), 200)
             error, origin = _clip(entry.get("error"), 100), _clip(entry.get("origin"), 100)
-            if entry.get("navigation") is True and error == "net::ERR_ABORTED":
-                return                                            # the spec left the page (or reloaded it) while it was loading: the browser's own cancel, not a bug
+            if error == "net::ERR_ABORTED":
+                self.aborted += 1                                 # a navigation cut by the spec, a prefetch, a fetch the next page cancelled: the browser's own cancel, not a bug
+                return
             self.candidate(kind, signature(kind, "%s %s %s" % (method, path, error)), _clip(title, 200), files, here,
                            SEVERITY[kind], expected="every request completes",
                            actual=_clip("%s %s%s failed: %s" % (method, origin, path, error)))
@@ -472,7 +507,7 @@ class _Collector:
             expected = next((ln.split(":", 1)[1].strip() for ln in lines if ln.startswith("Expected:")), "")
             actual = next((ln.split(":", 1)[1].strip() for ln in lines if ln.startswith("Received:")), "")
             self.candidate("assertion", sig, _route_of(message, title), files, here, SEVERITY["assertion"],
-                           expected=_clip(expected), actual=_clip(actual))
+                           heading=_heading(message), expected=_clip(expected), actual=_clip(actual))
             return
         raw_file, line = _location(result, error, spec)
         if kind == "heal":
@@ -537,17 +572,23 @@ class _Collector:
                 self.other[("invalid", "|".join(key))] = {"test": raw["route"], "message": _clip("candidate refused: %s" % exc),
                                                            "reports": passed}
         built.sort(key=lambda c: (SEVERITY_RANK[c["severity"]], c["oracle"], c["signature"]))
-        return {"candidates": built,
-                "heal": sorted(self.heal.values(), key=lambda h: (h["file"], h["line"], h["reason"])),
-                "blocked": [{"origin": o, "method": m} for o, m in sorted(self.blocked)],
-                "refused_paths": len(self.refused),
-                "other": sorted(self.other.values(), key=lambda o: (o["test"], o["message"]))}
+        out = {"candidates": built,
+               "heal": sorted(self.heal.values(), key=lambda h: (h["file"], h["line"], h["reason"])),
+               "blocked": [{"origin": o, "method": m} for o, m in sorted(self.blocked)],
+               "refused_paths": len(self.refused),
+               "other": sorted(self.other.values(), key=lambda o: (o["test"], o["message"]))}
+        if self.aborted:
+            out["noise"] = {"request-aborted": self.aborted}
+        if self.expected_seen:
+            out["expected"] = self.expected_seen
+        return out
 
 
-def candidates(reports: List[Path], *, run_dir: Path, flow: str) -> dict:
-    """The candidates, heal list and blocked requests of the reports of one flow; see the module docstring."""
+def candidates(reports: List[Path], *, run_dir: Path, flow: str, expect_status: Sequence[str] = ()) -> dict:
+    """The candidates, heal list and blocked requests of the reports of one flow; see the module docstring. `expect_status` holds
+    `"METHOD /path STATUS"` values (ValueError when one is malformed)."""
     run_dir = Path(run_dir)
-    collector = _Collector(run_dir, flow)
+    collector = _Collector(run_dir, flow, parse_expect_status(expect_status))
     skipped = 0
     with secrets_scrub.active(secrets_scrub.root_of(run_dir)):
         for report in reports:
@@ -573,7 +614,11 @@ def cmd_candidates(args: argparse.Namespace) -> int:
         sys.stderr.write("flow must be a short id of letters, digits, . _ -\n")
         return 2
     out = confine_out(run_dir, args.out or str(run_dir / "candidates" / ("web-%s.json" % args.flow)))
-    result = candidates([Path(r) for r in args.report], run_dir=run_dir, flow=args.flow)
+    try:
+        result = candidates([Path(r) for r in args.report], run_dir=run_dir, flow=args.flow, expect_status=args.expect_status or [])
+    except ValueError as exc:
+        sys.stderr.write("%s\n" % exc)
+        return 2
     try:
         settled = importkit.settle(run_dir, out, result, replace=args.replace)
     except ValueError as exc:
@@ -584,6 +629,7 @@ def cmd_candidates(args: argparse.Namespace) -> int:
     sys.stdout.write(json.dumps({"out": str(out), "candidates": len(result["candidates"]), "heal": len(result["heal"]),
                                  "blocked": len(result["blocked"]), "other": len(result["other"]),
                                  "skipped": result["skipped"], "refused_paths": result["refused_paths"],
+                                 **{key: result[key] for key in ("noise", "expected") if key in result},
                                  **{key: settled[key] for key in ("already_listed", "kept_from_earlier", "replaced")}}) + "\n")
     for note in importkit.settle_notes(settled, out):
         sys.stderr.write(note + "\n")
@@ -602,6 +648,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--flow", required=True)
     p.add_argument("--report", required=True, nargs="+", metavar="FILE", help="JSON reports, one per attempt")
     p.add_argument("--out", metavar="FILE", help="default: candidates/web-<flow>.json in the run folder; any path must lie in the run's candidates/ or verify/")
+    p.add_argument("--expect-status", action="append", metavar='"METHOD /path STATUS"',
+                   help='a designed refusal of the flow (for example "POST /api/checkout 503"): a matching 5xx is counted as `expected`, not a candidate; repeatable')
     p.add_argument("--replace", action="store_true", help="write only the fresh candidates over the file (the default merges them with the candidates it already holds, by id)")
     p.set_defaults(func=cmd_candidates)
     return parser

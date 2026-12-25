@@ -32,6 +32,8 @@ times, numbers, hex ids and UUIDs become `N`, URLs become their path with `{id}`
 is cut to 200 characters and masked. So the same failure in two runs has the same signature, and a different expected
 value has a different one. `route` is the page path found in the error, else the spec's title.
 
+The title is not the signature: an `assertion` candidate's title is the first line of the message with only the masking pass and URLs cut to their path, so the numbers of the message stay (`DOMPurify 3.0.0 predates the 3.1.0 nesting fix`) while the signature, the identity, writes them `N.N`. Another version number in the same message is the same candidate. The titles of the other oracles keep the signature's form.
+
 ## What does not become a candidate
 
 - **Heal items.** A locator timeout outside an `expect` (`locator.click: Timeout ... waiting for getByRole(...)`) and a
@@ -39,7 +41,8 @@ value has a different one. `route` is the page path found in the error, else the
   They go to `heal` with the spec file and line from `errorLocation`. A failed `expect` is never a heal item, even when
   its element was not found (`element(s) not found`): that is an `assertion` candidate, because the healer must keep
   every `expect` as it is. The verifier dismisses it when the locator inside the `expect` was simply stale.
-- **A navigation the spec itself cut short.** A `request-failed` entry with `error` `net::ERR_ABORTED` and `navigation: true` (the fixture sets it from `request.isNavigationRequest()`) is the browser cancelling a page load because the spec went on to another page or reloaded: it is no candidate. A script's request that is aborted (`navigation` false or missing), and a navigation that fails any other way (`net::ERR_CONNECTION_RESET`), still are.
+- **An aborted request.** A `request-failed` entry with `error` `net::ERR_ABORTED` is the browser cancelling its own request: a page load cut because the spec went on to another page, a prefetch, a `fetch` that the next navigation or a redirect cancelled, an image cut off. It is never a candidate, whatever the fixture's `navigation` mark says. The entries are counted: the written file and the summary `pw_results.py candidates` prints carry `"noise": {"request-aborted": N}` (the key is there only when N is above 0). A request that fails any other way (`net::ERR_CONNECTION_REFUSED`, `net::ERR_CONNECTION_RESET`, `net::ERR_FAILED`, a DNS error) still is a candidate.
+- **A designed refusal.** A server may answer 5xx on purpose (a 503 for a feature that is switched off). The flow's writer says so with `pw_results.py candidates --expect-status "POST /api/checkout 503"` (repeatable; the method and the path as the 5xx candidate shows them, id segments written `{id}` or as they are; the status is a 5xx). A matching `http-5xx` entry is not a candidate; the count goes into the written file and the summary as `"expected": N` (only when above 0). The expectation belongs to the flow's writer, not to the verifier: record it in the flow's `--result` (`flows.py set --result "expects POST /api/checkout 503"`), so that the report shows why the entry is missing. A malformed value is usage (exit 2).
 - **Blocked requests.** `blocked` lists `{origin, method}` for what the policy stopped (`WEBSOCKET` for a socket). A page
   that calls a third party the scope does not list is not a bug of the app; tell the human, who may list the origin.
 - **`other`.** A test timeout without a locator, a navigation timeout, `axe canary failed`, a refused API call. The first
