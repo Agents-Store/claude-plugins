@@ -11,7 +11,8 @@
 The language is read from `detect.py` (the `mcp-python` and `mcp-ts` frameworks of the server's name, or the only MCP framework of the project): a Python server gets
 `tests/deep_qa/test_mcp_<name>.py` (SDK `Client(server)`, or the FastMCP in-memory client, with `pytest-asyncio`), a TypeScript one `tests/deep-qa/mcp-<name>.test.ts` (`createMcpHandler` with a
 fetch-overriding `StreamableHTTPClientTransport`, vitest); Go, Rust and every other server is `unsupported` with the reason, and nothing is written for it. The server object is found by a pattern
-(`NAME = FastMCP(...)`, `export function createXServer`); when it is not exactly one, the test file names the constant to set and skips until it is set. Every file names the revision and era the
+(`NAME = FastMCP(...)`, a top-level function that builds and returns one and needs no arguments, written `module:function()`, `export function createXServer`) or named with `--mcp-server`; when it is not exactly one, `build` says so in
+its notes (with the candidates it saw and the flag) and the test file FAILS, naming the constant to set, never skips. Every file names the revision and era the
 run saw and prints its dev dependencies with the versions this module pins (`PINS`). Nothing here runs a server or opens a socket.
 """
 from __future__ import annotations
@@ -20,13 +21,14 @@ import sys
 
 sys.dont_write_bytecode = True
 
+import ast
 import hashlib
 import json
 import os
 import pprint
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 _HERE = Path(__file__).resolve().parent
 for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
@@ -55,11 +57,18 @@ MAX_SOURCE_BYTES = 262144
 _PY_SERVER = re.compile(r"^(?P<var>[A-Za-z_]\w*)\s*(?::\s*[\w.\[\]]+\s*)?=\s*(?:[\w.]+\.)?(?:FastMCP|MCPServer|Server)\s*\(", re.M)
 _TS_SERVER = re.compile(r"export\s+(?:async\s+)?function\s+(create\w*Server)\s*\(|export\s+const\s+(create\w*Server)\s*=")
 _FILE_NAME = re.compile(r"[^A-Za-z0-9]+")
+_SERVER_FLAG = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(?:\(\))?")
+SERVER_TYPES = frozenset(("FastMCP", "MCPServer", "Server"))
+NO_SERVER = "no server object for the Python test"        # what a note of "the test has no server" starts with: `codify.py write` prints exactly these as a warning
 _ROUTE = re.compile(r"tools/call:([A-Za-z0-9_-]{1,64})")
 
 
 class FrameworkChoice(ValueError):
     """The framework `--mcp-framework` names is not one that `detect.py` reports for the project's MCP servers; the message names the flag and the choices."""
+
+
+class ServerChoice(ValueError):
+    """`--mcp-server` is not `MODULE:OBJECT` or `MODULE:FACTORY()`; the message names the flag and the shape."""
 
 
 class Plan:
@@ -120,18 +129,106 @@ def _read(path: Path) -> str:
         return ""
 
 
-def find_python_server(root: Path) -> Optional[Dict[str, str]]:
-    """`{server: "module:object", sdk: "mcp"|"fastmcp"}` when exactly one module-level server object is built in the project's own Python code, else None."""
+def _type_name(node: Optional[ast.AST]) -> Optional[str]:
+    """The class a call or an annotation names: `FastMCP` of `FastMCP(...)`, `fastmcp.FastMCP`, `"FastMCP"` (None for anything else)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value.rsplit(".", 1)[-1].strip()
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return None
+
+
+def _own_nodes(function: ast.FunctionDef) -> Iterator[ast.AST]:
+    """The nodes of a function's own body: what a nested function or class does is not what this one does."""
+    stack: List[ast.AST] = list(function.body)
+    while stack:
+        node = stack.pop()
+        yield node
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            stack.extend(ast.iter_child_nodes(node))
+
+
+def _builds_server(function: ast.FunctionDef) -> bool:
+    """True when the function's body assigns or returns `FastMCP(...)`, `MCPServer(...)` or `Server(...)`, or its return annotation names one of them."""
+    if _type_name(function.returns) in SERVER_TYPES:
+        return True
+    for node in _own_nodes(function):
+        value = node.value if isinstance(node, (ast.Assign, ast.AnnAssign, ast.Return)) else None
+        if isinstance(value, ast.Call) and _type_name(value.func) in SERVER_TYPES:
+            return True
+    return False
+
+
+def _needs_no_arguments(function: ast.FunctionDef) -> bool:
+    """True when the function can be called as `f()`: every positional parameter has a default and so has every keyword-only one."""
+    arguments = function.args
+    positional = len(arguments.posonlyargs) + len(arguments.args)
+    return positional <= len(arguments.defaults) and all(default is not None for default in arguments.kw_defaults)
+
+
+def _factories(text: str) -> List[Tuple[str, bool]]:
+    """`[(function name, callable with no arguments)]` of the top-level functions of a module that build and return a server. Decorated by a context manager is not one (it returns a manager); async is not."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return []
+    found: List[Tuple[str, bool]] = []
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef) or any("contextmanager" in (_type_name(d.func if isinstance(d, ast.Call) else d) or "") for d in node.decorator_list):
+            continue
+        if _builds_server(node):
+            found.append((node.name, _needs_no_arguments(node)))
+    return found
+
+
+def scan_python_servers(root: Path) -> Tuple[List[Dict[str, str]], List[str]]:
+    """`(hits, needs_arguments)` of the project's own Python code: `hits` are `{server, sdk}` for each module-level object (`module:object`) and each factory callable with no arguments (`module:function()`);
+    `needs_arguments` lists the factories that build a server and need arguments (`module:function`), which are not used."""
     hits: List[Dict[str, str]] = []
+    needs: List[str] = []
     for path in _sources(Path(root), ".py"):
         text = _read(path)
+        parts = list(path.relative_to(root).with_suffix("").parts)
+        if parts and parts[-1] == "__init__":
+            parts.pop()
+        if not (parts and all(re.fullmatch(r"[A-Za-z_]\w*", p) for p in parts)):
+            continue
+        module = ".".join(parts)
+        sdk = "fastmcp" if re.search(r"^\s*(?:from|import)\s+fastmcp\b", text, re.M) else "mcp"
         for found in _PY_SERVER.finditer(text):
-            parts = list(path.relative_to(root).with_suffix("").parts)
-            if parts and parts[-1] == "__init__":
-                parts.pop()
-            if parts and all(re.fullmatch(r"[A-Za-z_]\w*", p) for p in parts):
-                hits.append({"server": "%s:%s" % (".".join(parts), found.group("var")), "sdk": "fastmcp" if re.search(r"^\s*(?:from|import)\s+fastmcp\b", text, re.M) else "mcp"})
+            hits.append({"server": "%s:%s" % (module, found.group("var")), "sdk": sdk})
+        for name, plain in _factories(text):
+            if plain:
+                hits.append({"server": "%s:%s()" % (module, name), "sdk": sdk})
+            else:
+                needs.append("%s:%s" % (module, name))
+    return hits, needs
+
+
+def find_python_server(root: Path) -> Optional[Dict[str, str]]:
+    """`{server: "module:object" or "module:function()", sdk: "mcp"|"fastmcp"}` when exactly one server is built in the project's own Python code, else None: a module-level object, or a top-level function that builds
+    and returns one and can be called with no arguments (the trailing `()` marks the call). A factory that needs arguments is not used (`scan_python_servers` lists it)."""
+    hits, _needs = scan_python_servers(root)
     return hits[0] if len(hits) == 1 else None
+
+
+def check_server_flag(value: Any) -> str:
+    """`--mcp-server` as given when it is `MODULE:OBJECT` or `MODULE:FACTORY()` (dotted Python names, at most 200 characters), else `ServerChoice` naming the flag and the shape."""
+    if not (isinstance(value, str) and len(value) <= 200 and _SERVER_FLAG.fullmatch(value)):
+        raise ServerChoice("--mcp-server %s is not MODULE:OBJECT or MODULE:FACTORY(): dotted Python names only, at most 200 characters" % plain_text(value if isinstance(value, str) else "", 60))
+    return value
+
+
+def _sdk_of(root: Path, server: str) -> str:
+    """`fastmcp` when the module a chosen server names (found below the root, or its `src/`) imports it, else `mcp`."""
+    relative = Path(*server.partition(":")[0].split("."))
+    for base in (Path(root), Path(root) / "src"):
+        for candidate in (base / relative.with_suffix(".py"), base / relative / "__init__.py"):
+            if candidate.is_file() and not candidate.is_symlink() and re.search(r"^\s*(?:from|import)\s+fastmcp\b", _read(candidate), re.M):
+                return "fastmcp"
+    return "mcp"
 
 
 def find_ts_server(root: Path) -> Optional[str]:
@@ -224,11 +321,17 @@ def confirmed(run_dir: Path, tools: Sequence[Mapping[str, Any]], notes: Optional
 
 # ---------------------------------------------------------------- the Python file
 
-_PY_HEAD = '''"""Regression tests of the MCP server %(name)s, generated by deep-qa from run %(run)s. Do not edit by hand: run deep-qa again.
+_GENERATED = "This file is generated: %s is the one line a person may set, and running codify again overwrites the file."
+_NO_SERVER_ADVICE = ("set SERVER to 'module:object' or 'module:factory()', or run codify again with --mcp-server MODULE:OBJECT (a factory: MODULE:FACTORY()); "
+                     "running codify again overwrites this file")
+
+_PY_HEAD = '''"""Regression tests of the MCP server %(name)s, generated by deep-qa from run %(run)s. %(generated)s
 
 Spec revision %(revision)s, protocol era %(era)s (the server's answer to initialize in that run).
 Dev dependencies: %(deps)s
-The server object is SERVER (module:object). Run: pytest %(path)s
+Environment: the test runs in the project's own Python environment (its lockfile) with the dev dependencies listed above. It imports the project's code, so it also loads the project's own
+conftest.py and pytest settings (warnings turned into errors included). Run it from the project root: pytest %(path)s
+The server is SERVER: "module:object", or "module:factory()" for a function that builds it.
 """
 import asyncio
 import hashlib
@@ -244,7 +347,7 @@ import pytest
 pytestmark = pytest.mark.asyncio
 
 SPEC_REVISION = %(revision_literal)s
-SERVER = %(server)s            # "module:object"; deep-qa fills it when it finds exactly one server object, else set it by hand
+SERVER = %(server)s            # "module:object" or "module:factory()"; deep-qa fills it when it finds exactly one server (or takes --mcp-server); the one line a person may set
 TOOLS = %(tools)s              # tools/list snapshot: tool name -> sha256 of {name, description, inputSchema}
 CALLS = %(calls)s              # per tool: arguments of a plain call, and of a call with one wrong-typed argument (null: nothing to get wrong)
 CONFIRMED = %(confirmed)s      # probe findings this run confirmed: class, tool, parameter
@@ -258,9 +361,11 @@ _LEAK = re.compile(r"Trace" r"back \\(most recent|\\bat \\S+ \\(.+:\\d+|(?<![\\w
 
 def _server():
     if not SERVER:
-        pytest.skip("deep-qa did not find the server object: set SERVER to 'module:object'")
+        pytest.fail("deep-qa found no server object for this test, so nothing was tested: %(advice)s", pytrace=False)
     module, _, attribute = SERVER.partition(":")
-    return getattr(importlib.import_module(module), attribute)
+    call = attribute.endswith("()")
+    server = getattr(importlib.import_module(module), attribute[:-2] if call else attribute)
+    return server() if call else server
 
 
 def _open():
@@ -425,6 +530,7 @@ def render_python(name: str, run: str, revision: str, era: str, tools: Sequence[
     deps = ", ".join("%s==%s" % (pkg, PINS[pkg]) for pkg in (sdk, "pytest-asyncio"))
     snapshot = {t["name"]: tool_digest(t) for t in tools if isinstance(t.get("name"), str)}
     text = _PY_HEAD % {"name": name, "run": run, "revision": revision, "era": era, "deps": deps, "path": path, "revision_literal": json.dumps(revision), "server": json.dumps(server["server"] if server else ""),
+                       "generated": _GENERATED % "SERVER", "advice": _NO_SERVER_ADVICE,
                        "tools": _py_literal(snapshot), "calls": _py_literal(calls), "confirmed": _py_literal([dict(f) for f in found]),
                        "client_import": "from %s import Client" % sdk,
                        "without": _py_literal(without), "left_out": _py_literal(left_out)}
@@ -436,7 +542,7 @@ def render_python(name: str, run: str, revision: str, era: str, tools: Sequence[
 
 # ---------------------------------------------------------------- the TypeScript file
 
-_TS_HEAD = '''// Regression tests of the MCP server %(name)s, generated by deep-qa from run %(run)s. Do not edit by hand: run deep-qa again.
+_TS_HEAD = '''// Regression tests of the MCP server %(name)s, generated by deep-qa from run %(run)s. %(generated)s
 // Spec revision %(revision)s, protocol era %(era)s (the server's answer to initialize in that run).
 // Dev dependencies: %(deps)s
 // The server factory is SERVER_MODULE (createServer). Run: npx vitest run %(path)s
@@ -609,8 +715,8 @@ def render_ts(name: str, run: str, revision: str, era: str, tools: Sequence[Mapp
         factory_import = 'import { %s as createServer } from "%s";' % (factory, module)
     else:
         factory_import = ('// deep-qa did not find exactly one `createXServer` factory: import yours as `createServer` here\n'
-                          'const createServer = (): never => { throw new Error("set the server factory: deep-qa did not find it"); };')
-    text = _TS_HEAD % {"name": name, "run": run, "revision": revision, "era": era, "deps": deps, "path": path, "revision_literal": json.dumps(revision), "tools": json.dumps(snapshot, sort_keys=True, indent=2),
+                          'const createServer = (): never => { throw new Error("deep-qa found no server factory for this test, so nothing was tested: import yours as createServer here (the one line a person may set); running codify again overwrites this file"); };')
+    text = _TS_HEAD % {"name": name, "run": run, "revision": revision, "era": era, "deps": deps, "path": path, "revision_literal": json.dumps(revision), "generated": _GENERATED % "the `createServer` import", "tools": json.dumps(snapshot, sort_keys=True, indent=2),
                        "calls": json.dumps(calls, sort_keys=True, indent=2), "factory_import": factory_import,
                        "without": json.dumps(without), "left_out": json.dumps(left_out)}
     for item in found:
@@ -620,14 +726,31 @@ def render_ts(name: str, run: str, revision: str, era: str, tools: Sequence[Mapp
 
 # ---------------------------------------------------------------- the build
 
-def build(root: Path, run_dir: Path, run_id: str, framework: Optional[str] = None) -> Plan:
+def _no_server_note(target: str, hits: Sequence[Mapping[str, str]], needs: Sequence[str]) -> str:
+    """The note (and the warning of `codify.py write`) for a Python server the search did not settle: what it saw, the flag that names the server, and that the generated tests fail until it is named."""
+    saw = []
+    if hits:
+        saw.append("it found more than one: %s" % ", ".join(plain_text(h["server"], 100) for h in hits[:10]))
+    if needs:
+        saw.append("these functions build a server but need arguments, so they are not used: %s" % ", ".join(plain_text(n, 100) for n in needs[:10]))
+    return ("%s of %s: SERVER in the generated file is empty and its tests FAIL until it is set (%s). Name the server with --mcp-server MODULE:OBJECT (a factory: MODULE:FACTORY()) and run codify again, "
+            "or set SERVER in the file by hand; running codify again overwrites the file"
+            % (NO_SERVER, plain_text(target, 80), "; ".join(saw) or "it found no module-level server object and no function that builds one"))
+
+
+def build(root: Path, run_dir: Path, run_id: str, framework: Optional[str] = None, server: Optional[str] = None) -> Plan:
     """The MCP test files of one run, or why there are none. A run with no MCP inventory has nothing for this source (no note, except that a `framework` that was given is said to be unused); a run whose
-    tools list is incomplete is a note and no file: an incomplete list is not an empty server. `framework` is `--mcp-framework` (see `language_of`; `FrameworkChoice` for one that detection does not report)."""
+    tools list is incomplete is a note and no file: an incomplete list is not an empty server. `framework` is `--mcp-framework` (see `language_of`; `FrameworkChoice` for one that detection does not report). `server` is `--mcp-server`
+    (`MODULE:OBJECT` or `MODULE:FACTORY()`, `ServerChoice` for anything else): it wins over the search for a Python server. A Python server the search cannot settle is a note that starts with `NO_SERVER`."""
+    if server is not None:
+        check_server_flag(server)
     plan = Plan()
     folder = Path(run_dir) / "mcp"
     if not (folder / "inventory" / "tools.json").is_file():
         if framework is not None:
             plan.notes.append("--mcp-framework %s was given but the run has no MCP inventory: nothing was generated for it" % plain_text(framework, 60))
+        if server is not None:
+            plan.notes.append("--mcp-server %s was given but the run has no MCP inventory: nothing was generated for it" % plain_text(server, 60))
         return plan
     endpoint = None
     try:
@@ -656,6 +779,8 @@ def build(root: Path, run_dir: Path, run_id: str, framework: Optional[str] = Non
     language, why = language_of(Path(root), name, framework)
     if language is None:
         plan.unsupported.append({"target": target, "reason": why})
+        if server is not None:
+            plan.notes.append("--mcp-server %s was given and %s has no Python test to name a server for: it was not used" % (plain_text(server, 60), target))
         return plan
     version = initialize.get("protocol_version")
     revision = version if isinstance(version, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", version) else "unknown"          # both are written into the file: a date and a known word only
@@ -666,12 +791,20 @@ def build(root: Path, run_dir: Path, run_id: str, framework: Optional[str] = Non
         plan.notes.append("no test calls these tools, which look destructive (NOT_CALLED in the file): %s" % ", ".join(plain_text(n, 60) for n in left_out[:20]))
     base = _slug(name) or "server"
     if language == "python":
-        server = find_python_server(Path(root))
+        if server is not None:
+            chosen: Optional[Dict[str, str]] = {"server": server, "sdk": _sdk_of(Path(root), server)}
+        else:
+            hits, needs = scan_python_servers(Path(root))
+            chosen = hits[0] if len(hits) == 1 else None
+            if chosen is None:
+                plan.notes.append(_no_server_note(target, hits, needs))
         path = "%s/test_mcp_%s.py" % (PY_DIR, base)
-        plan.files.append((path, render_python(name, run_id, revision, era, tools, found, server, path)))
-        sdk = server["sdk"] if server else "mcp"
+        plan.files.append((path, render_python(name, run_id, revision, era, tools, found, chosen, path)))
+        sdk = chosen["sdk"] if chosen else "mcp"
         plan.dev_dependencies.update({sdk: PINS[sdk], "pytest-asyncio": PINS["pytest-asyncio"]})
     else:
+        if server is not None:
+            plan.notes.append("--mcp-server %s names a Python server and the server of %s is TypeScript: it was not used" % (plain_text(server, 60), target))
         server_ts = find_ts_server(Path(root))
         path = "%s/mcp-%s.test.ts" % (TS_DIR, base.replace("_", "-"))
         plan.files.append((path, render_ts(name, run_id, revision, era, tools, found, server_ts, path)))

@@ -953,12 +953,13 @@ class McpCodify(unittest.TestCase):
         self.assertIn("from mcp import Client", text)
         self.assertIn('SERVER = "src.demo_server.server:server"', text)
         self.assertIn("Dev dependencies: mcp==2.3.0, pytest-asyncio==1.5.0", text)
-        # two server objects: the file says which constant to set, and skips until it is set
+        # two server objects: the file says which constant to set, and FAILS until it is set (never a skip: a green run with nothing tested hides the gap)
         (self.root / "src/demo_server/other.py").write_text("from mcp.server import MCPServer\n\nsecond = MCPServer('b')\n")
         codify.plan(self.root, RUN)
         text = (self.run_dir / "mcp/codify/test_mcp_demo_server.py").read_text()
         self.assertIn('SERVER = ""', text)
-        self.assertIn("set SERVER to 'module:object'", text)
+        self.assertIn("pytest.fail(", text)
+        self.assertNotIn("pytest.skip", text)
         ts = McpCodify("test_the_generated_test_marks_the_spec_revision_and_prints_the_dev_dependency")
         ts.setUp()
         ts.addCleanup = self.addCleanup
@@ -1226,8 +1227,16 @@ class Skipped(BaseException):
     """What `pytest.skip` raises: not an Exception, as in pytest."""
 
 
+class Failed(BaseException):
+    """What `pytest.fail` raises: not an Exception, as in pytest."""
+
+
 def skip(reason=""):
     raise Skipped(reason)
+
+
+def fail(reason="", pytrace=True):
+    raise Failed(reason)
 
 
 class _Mark:
@@ -1328,8 +1337,8 @@ class GeneratedPython(unittest.TestCase):
         self.folder = folder
         self.tools = FIXTURES / "mcp/probe-tools.json"
 
-    def run_tests(self, modes):
-        """`{test name: "pass" | "fail" | "skip"}` of the generated file with the stand-in server in `modes`."""
+    def run_tests(self, modes, server="demo_srv:mcp", messages=None):
+        """`{test name: "pass" | "fail" | "skip"}` of the generated file with the stand-in server in `modes`, `SERVER` set to `server` (None: left as the file wrote it); `messages`, a dict, gets each failure's text."""
         import asyncio
         import importlib.util
         import inspect
@@ -1347,7 +1356,8 @@ class GeneratedPython(unittest.TestCase):
                 spec = importlib.util.spec_from_file_location("generated_mcp_test", str(self.generated))
                 module = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(module)
-                module.SERVER = "demo_srv:mcp"
+                if server is not None:
+                    module.SERVER = server
                 outcome = {}
                 for name in sorted(n for n in dir(module) if n.startswith("test_")):
                     function = getattr(module, name)
@@ -1360,8 +1370,10 @@ class GeneratedPython(unittest.TestCase):
                         outcome[name] = "pass"
                     except AssertionError:
                         outcome[name] = "fail"
-                    except BaseException as exc:                                                 # pytest.skip is not an Exception
-                        outcome[name] = "skip" if type(exc).__name__ == "Skipped" else "error: %r" % exc
+                    except BaseException as exc:                                                 # pytest.skip and pytest.fail are not Exceptions
+                        outcome[name] = {"Skipped": "skip", "Failed": "fail"}.get(type(exc).__name__, "error: %r" % exc)
+                        if messages is not None:
+                            messages[name] = str(exc)
                 return outcome
         finally:
             sys.path[:] = saved[0]
@@ -2432,3 +2444,217 @@ class TelegramCodify(unittest.TestCase):
         self.assertIn("looks like a secret", self.err)
         self.assertNotIn(secret, self.err + self.out)
         self.assertFalse(git(self.root, "branch", "--list", "deep-qa/" + RUN).strip())
+
+
+class McpServerLookup(unittest.TestCase):
+    """Pilot fix lane codify4 (M1 to M4): the generated Python test finds a server that a factory builds, takes an explicit `--mcp-server`, and says loudly (never skips) when it has no server."""
+
+    FACTORY = ("from fastmcp import FastMCP\n\n\ndef create_server(name='acme-notes') -> FastMCP:\n    mcp = FastMCP(name)\n    return mcp\n")
+    NEEDS_ARGUMENT = ("from fastmcp import FastMCP\n\n\ndef create_server(settings: Settings) -> FastMCP:\n    mcp = FastMCP('acme-notes')\n    register_tools(mcp, settings)\n    return mcp\n\n\n"
+                      "def build_app() -> Starlette:\n    return create_server(get_settings()).streamable_http_app()\n")
+
+    def find(self, files):
+        import mcp_codify
+        root = make_project(self, files)
+        return mcp_codify.find_python_server(root)
+
+    def scan(self, files):
+        import mcp_codify
+        return mcp_codify.scan_python_servers(make_project(self, files))
+
+    def test_a_factory_with_default_only_arguments_is_found_as_module_function_with_a_call(self):                    # M1
+        self.assertEqual(self.find({"src/acme/server.py": self.FACTORY}), {"server": "src.acme.server:create_server()", "sdk": "fastmcp"})
+
+    def test_a_factory_is_found_by_its_body_or_by_its_return_annotation(self):
+        shapes = {"assigns": "def make():\n    app = FastMCP('x')\n    return app\n", "returns": "def make():\n    return FastMCP('x')\n",
+                  "mcpserver": "from mcp.server import MCPServer\n\ndef make():\n    s = MCPServer('x')\n    return s\n", "server": "def make():\n    return Server('x')\n",
+                  "attribute": "import fastmcp\n\ndef make():\n    return fastmcp.FastMCP('x')\n", "annotated assignment": "def make():\n    app: FastMCP = FastMCP('x')\n    return app\n",
+                  "annotation": "def make() -> FastMCP:\n    return _build()\n", "string annotation": "def make() -> 'MCPServer':\n    return _build()\n",
+                  "dotted annotation": "def make() -> fastmcp.FastMCP:\n    return _build()\n", "keyword defaults": "def make(*args, name='x', **kw):\n    return FastMCP(name)\n"}
+        for label, body in shapes.items():
+            self.assertEqual((label, (self.find({"pkg/mod.py": body}) or {}).get("server")), (label, "pkg.mod:make()"))
+
+    def test_a_factory_that_needs_an_argument_is_not_used_and_is_listed_by_name(self):                               # M1, M3
+        files = {"src/acme/server.py": self.NEEDS_ARGUMENT}
+        self.assertIsNone(self.find(files))
+        hits, needs = self.scan(files)
+        self.assertEqual((hits, needs), ([], ["src.acme.server:create_server"]))                                      # build_app builds nothing itself: neither a hit nor a candidate
+        for body in ("def make(name):\n    return FastMCP(name)\n", "def make(*, name):\n    return FastMCP(name)\n", "def make(a, b=1):\n    return FastMCP(a)\n"):
+            self.assertEqual(self.scan({"m.py": body}), ([], ["m:make"]), body)
+
+    def test_a_module_level_object_is_found_as_before_and_two_hits_are_still_none(self):
+        self.assertEqual(self.find({"pkg/server.py": "from mcp.server import MCPServer\n\nserver = MCPServer('x')\n"}), {"server": "pkg.server:server", "sdk": "mcp"})
+        self.assertIsNone(self.find({"a.py": "mcp = FastMCP('a')\n", "b.py": "other = FastMCP('b')\n"}))
+        self.assertIsNone(self.find({"a.py": "mcp = FastMCP('a')\n", "b.py": self.FACTORY}))                           # an object and a factory
+        self.assertIsNone(self.find({"a.py": "def one():\n    return FastMCP('a')\n\n\ndef two():\n    return FastMCP('b')\n"}))      # two factories
+        hits, _needs = self.scan({"a.py": "mcp = FastMCP('a')\n", "b.py": self.FACTORY})
+        self.assertEqual(sorted(h["server"] for h in hits), ["a:mcp", "b:create_server()"])
+        self.assertEqual(self.scan({"a.py": "mcp = FastMCP('a')\n", "b.py": self.NEEDS_ARGUMENT}), ([{"server": "a:mcp", "sdk": "mcp"}], ["b:create_server"]))
+
+    def test_what_builds_no_server_is_not_a_factory(self):
+        for label, body in {"registers": "def register(mcp: FastMCP) -> None:\n    pass\n", "async": "async def make() -> FastMCP:\n    return FastMCP('x')\n",
+                            "method": "class A:\n    def make(self):\n        return FastMCP('x')\n", "nested": "def outer():\n    def inner():\n        return FastMCP('x')\n    return inner\n",
+                            "context manager": "from contextlib import contextmanager\n\n@contextmanager\ndef make():\n    yield FastMCP('x')\n",
+                            "other call": "def make():\n    return OtherThing('x')\n", "broken": "def make(:\n"}.items():
+            self.assertEqual((label, self.scan({"m.py": body})), (label, ([], [])))
+
+    def test_a_test_or_a_virtual_environment_folder_is_not_searched_for_a_factory(self):
+        self.assertIsNone(self.find({"tests/conftest.py": self.FACTORY, ".venv/lib/x.py": self.FACTORY, "node_modules/p/y.py": self.FACTORY}))
+
+    # ---- the generated file and the plan
+
+    def helper(self, files=None):
+        helper = McpCodify("test_codify_says_unsupported_for_a_go_server_and_writes_nothing")
+        helper.setUp()
+        helper.addCleanup = self.addCleanup
+        helper.project(dict(McpCodify.PYTHON if files is None else files))
+        return helper
+
+    def generated(self, helper, *flags):
+        self.assertEqual(helper.main("plan", "--run", RUN, *flags), 0, helper.err)
+        return (helper.run_dir / "mcp/codify/test_mcp_demo_server.py").read_text()
+
+    def test_the_generated_server_function_calls_the_factory_when_server_ends_in_a_call(self):                       # M1
+        helper = self.helper({"pyproject.toml": McpCodify.PYTHON["pyproject.toml"], "src/demo_server/__init__.py": "", "src/demo_server/server.py": self.FACTORY})
+        text = self.generated(helper)
+        self.assertIn('SERVER = "src.demo_server.server:create_server()"', text)
+        self.assertIn("from fastmcp import Client", text)
+        self.assertFalse([n for n in json.loads(helper.out)["mcp"]["notes"] if "no server" in n])                     # a found server is not a warning
+
+    def run_generated(self, text, **kwargs):
+        case = GeneratedPython("test_a_safe_server_passes_every_generated_test")
+        case.addCleanup = self.addCleanup                                                                              # before setUp: its temporary folders are removed with this test
+        case.setUp()
+        case.generated.write_text(text)
+        return case, case.run_tests(set(), **kwargs)
+
+    def test_a_factory_server_runs_the_whole_generated_file_and_is_built_by_a_call(self):                            # M1
+        helper = self.helper()
+        text = self.generated(helper)
+        case, _ = self.run_generated(text, server="demo_srv:mcp")
+        stub = (case.folder / "demo_srv.py")
+        stub.write_text(stub.read_text() + "\n\nBUILT = []\n\n\ndef build(name='demo'):\n    BUILT.append(name)\n    return mcp\n")
+        outcome = case.run_tests(set(), server="demo_srv:build()")
+        self.assertEqual({v for v in outcome.values()}, {"pass"}, outcome)
+        self.assertEqual(len(outcome), 3)                                                                              # the snapshot, the plain call and the wrong-typed call: no finding was confirmed here
+
+    def test_an_explicit_server_wins_over_the_search_and_is_written_into_the_file(self):                             # M2
+        helper = self.helper()
+        text = self.generated(helper, "--mcp-server", "src.demo_server.server:build_app()")
+        self.assertIn('SERVER = "src.demo_server.server:build_app()"', text)
+        self.assertNotIn('"src.demo_server.server:mcp"', text)
+        self.assertIn("from fastmcp import Client", text)                                                              # the module the flag names imports fastmcp
+        text = self.generated(helper, "--mcp-server", "pkg.other:server")
+        self.assertIn('SERVER = "pkg.other:server"', text)
+        self.assertEqual(json.loads(helper.out)["dev_dependencies"], {"mcp": "2.3.0", "pytest-asyncio": "1.5.0"})      # no such module under the root: the plain SDK
+        self.assertEqual(self.generated(helper, "--mcp-server", "src.demo_server.server:mcp"), self.generated(helper))   # the same as the search found
+
+    def test_a_server_the_search_cannot_find_is_named_by_the_flag(self):
+        helper = self.helper({"pyproject.toml": McpCodify.PYTHON["pyproject.toml"], "src/demo_server/__init__.py": "", "src/demo_server/server.py": self.NEEDS_ARGUMENT})
+        self.assertIn('SERVER = ""', self.generated(helper))
+        text = self.generated(helper, "--mcp-server", "src.demo_server.server:create_server()")
+        self.assertIn('SERVER = "src.demo_server.server:create_server()"', text)
+        self.assertFalse([n for n in json.loads(helper.out)["mcp"]["notes"] if "no server" in n])
+
+    def test_a_malformed_server_is_refused_with_exit_2_naming_the_flag_and_writes_nothing(self):                    # M2
+        helper = self.helper()
+        for value in ("x", "a:b:c", "a-b:c", "a:b()x", "a:b(1)", "a:b()()", "1a:b", "a.b:", ":b", "a b:c", "a:b;ls", "../x:y", "a..b:c", "a.:b", "é:b", "a/b:c", "a:b-c", "m:" + "f" * 200, ""):
+            self.assertEqual(helper.main("plan", "--run", RUN, "--mcp-server", value), 2, value)
+            self.assertIn("--mcp-server", helper.err)
+            self.assertEqual(helper.main("write", "--run", RUN, "--mcp-server", value, "--yes"), 2, value)
+        self.assertFalse(git(helper.root, "branch", "--list", "deep-qa/" + RUN).strip())
+        self.assertFalse((helper.run_dir / "mcp/codify").exists())
+        for value in ("m:o", "a.b.c:d", "_x._y:_z()", "m:" + "f" * 150):
+            self.assertEqual(helper.main("plan", "--run", RUN, "--mcp-server", value), 0, (value, helper.err))
+
+    def test_write_takes_the_flag_and_commits_the_file_with_the_server_in_it(self):
+        helper = self.helper()
+        self.assertEqual(helper.main("write", "--run", RUN, "--mcp-server", "src.demo_server.server:build_app()", "--yes"), 0, helper.err)
+        self.assertIn('SERVER = "src.demo_server.server:build_app()"', git(helper.root, "show", "deep-qa/%s:tests/deep_qa/test_mcp_demo_server.py" % RUN))
+
+    def test_the_flag_is_an_option_of_plan_and_write(self):
+        parser = codify.build_parser()
+        self.assertEqual(parser.parse_args(["plan", "--run", RUN, "--mcp-server", "m:f()"]).mcp_server, "m:f()")
+        self.assertEqual(parser.parse_args(["write", "--run", RUN, "--mcp-server", "m:f()", "--yes"]).mcp_server, "m:f()")
+        self.assertIsNone(parser.parse_args(["plan", "--run", RUN]).mcp_server)
+
+    def test_a_flag_that_nothing_can_use_is_said_to_be_unused(self):
+        helper = self.helper(McpCodify.TYPESCRIPT)
+        self.assertEqual(helper.main("plan", "--run", RUN, "--mcp-server", "m:f"), 0, helper.err)
+        self.assertTrue([n for n in json.loads(helper.out)["mcp"]["notes"] if "--mcp-server" in n and "Python" in n])
+        helper = self.helper()
+        shutil.rmtree(str(helper.run_dir / "mcp"))
+        self.assertEqual(helper.main("plan", "--run", RUN, "--mcp-server", "m:f"), 0, helper.err)
+        self.assertTrue([n for n in json.loads(helper.out)["mcp"]["notes"] if "--mcp-server" in n])
+
+    NO_SERVER = {"pyproject.toml": McpCodify.PYTHON["pyproject.toml"], "src/demo_server/__init__.py": "", "src/demo_server/server.py": NEEDS_ARGUMENT}
+
+    def test_plan_says_there_is_no_server_names_the_candidates_and_the_flag_and_write_warns(self):                  # M3 (a)
+        helper = self.helper(self.NO_SERVER)
+        self.assertEqual(helper.main("plan", "--run", RUN), 0, helper.err)
+        (note,) = [n for n in json.loads(helper.out)["mcp"]["notes"] if "no server" in n]
+        for word in ("mcp:demo-server", "SERVER", "FAIL", "src.demo_server.server:create_server", "--mcp-server MODULE:OBJECT", "MODULE:FACTORY()", "run codify again"):
+            self.assertIn(word, note)
+        self.assertEqual(helper.main("write", "--run", RUN, "--yes"), 0, helper.err)
+        self.assertIn("codify: warning: ", helper.err)
+        self.assertIn(note, helper.err)
+        self.assertIn(note, json.loads(helper.out)["mcp"]["notes"])                                                   # the same words in the printed plan
+        two = self.helper({"pyproject.toml": McpCodify.PYTHON["pyproject.toml"], "a.py": "mcp = FastMCP('a')\n", "b.py": "other = FastMCP('b')\n"})
+        self.assertEqual(two.main("plan", "--run", RUN), 0, two.err)
+        (note,) = [n for n in json.loads(two.out)["mcp"]["notes"] if "no server" in n]
+        self.assertIn("a:mcp", note)
+        self.assertIn("b:other", note)
+        none = self.helper({"pyproject.toml": McpCodify.PYTHON["pyproject.toml"]})
+        self.assertEqual(none.main("plan", "--run", RUN), 0, none.err)
+        (note,) = [n for n in json.loads(none.out)["mcp"]["notes"] if "no server" in n]
+        self.assertIn("--mcp-server", note)
+
+    def test_a_found_server_gives_no_warning_on_write(self):
+        helper = self.helper()
+        self.assertEqual(helper.main("write", "--run", RUN, "--yes"), 0, helper.err)
+        self.assertNotIn("codify: warning", helper.err)
+
+    def test_without_a_server_the_generated_tests_fail_and_say_what_to_do_never_skip(self):                         # M3 (b)
+        helper = self.helper(self.NO_SERVER)
+        text = self.generated(helper)
+        self.assertIn('SERVER = ""', text)
+        self.assertNotIn("pytest.skip", text)
+        case, _ = self.run_generated(text.replace("from mcp import Client", "from fastmcp import Client"), server=None)      # the stand-in SDK of the harness is fastmcp
+        messages = {}
+        outcome = case.run_tests(set(), server=None, messages=messages)
+        self.assertEqual({v for v in outcome.values()}, {"fail"}, outcome)
+        for message in messages.values():
+            for word in ("SERVER", "--mcp-server", "module:object", "module:factory()", "run codify again", "overwrites"):
+                self.assertIn(word, message)
+
+    def test_the_first_line_says_what_may_be_edited_and_that_codify_overwrites_the_file(self):                       # M3 (c)
+        helper = self.helper(self.NO_SERVER)
+        text = self.generated(helper)
+        self.assertNotIn("Do not edit by hand", text)
+        first = text.splitlines()[0]
+        for word in ("generated by deep-qa", "SERVER", "the one line a person may set", "running codify again overwrites"):
+            self.assertIn(word, first)
+        ts = self.helper(McpCodify.TYPESCRIPT)
+        self.assertEqual(ts.main("plan", "--run", RUN), 0, ts.err)
+        body = (ts.run_dir / "mcp/codify/mcp-demo-server.test.ts").read_text()
+        self.assertNotIn("Do not edit by hand", body)
+        for word in ("generated by deep-qa", "the one line a person may set", "running codify again overwrites"):
+            self.assertIn(word, body.splitlines()[0])
+
+    def test_the_typescript_stub_throws_with_the_same_words_when_no_factory_is_found(self):
+        ts = self.helper({"package.json": McpCodify.TYPESCRIPT["package.json"], "src/server.ts": "export const x = 1;\n"})
+        self.assertEqual(ts.main("plan", "--run", RUN), 0, ts.err)
+        body = (ts.run_dir / "mcp/codify/mcp-demo-server.test.ts").read_text()
+        self.assertIn("throw new Error(", body)
+        stub = body[body.index("const createServer"):].splitlines()[0]
+        for word in ("createServer", "codify again", "overwrites"):
+            self.assertIn(word, stub)
+
+    def test_the_header_says_in_which_environment_the_test_runs(self):                                               # M4
+        text = self.generated(self.helper())
+        head = text[:text.index('"""', 3)]
+        for needle in ("the project's own Python environment (its lockfile)", "the dev dependencies listed above", "imports the project's code",
+                       "the project's own conftest.py and pytest settings", "warnings turned into errors included", "from the project root"):
+            self.assertIn(needle, " ".join(head.split()), needle)
+        self.assertLess(head.index("Dev dependencies:"), head.index("project's own Python environment"))
+        compile(text, "generated", "exec")
