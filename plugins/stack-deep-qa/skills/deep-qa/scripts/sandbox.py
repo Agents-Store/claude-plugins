@@ -75,6 +75,9 @@ MAX_CONFIG_BYTES = 8 * 1024 * 1024
 MAX_PINS = 8                              # `up --pin`: the most host ports one run pins
 MAX_SEED_FILE_BYTES = 1024 * 1024         # `seed --file`: a seed script is text, and one megabyte is far more than a seed needs
 MAX_MAIL_BYTES = 2 * 1024 * 1024
+SEED_TAIL = 15                            # a failed seed (or replay) shows the last lines of its output; `seed --show` without a number shows this many
+MAX_SHOW = 100                            # `seed --show N`: at most this many lines
+MAX_TAIL_INPUT = 256 * 1024               # `_tail_lines` reads the end of a text at most this long: the last lines of a huge log are all it keeps
 UP_TIMEOUT = 900.0
 MAX_LINKS, MAX_CODES = 20, 10
 
@@ -92,10 +95,11 @@ _YAML_WORDS = frozenset(("y", "n", "yes", "no", "on", "off", "true", "false", "n
 
 
 class Exit(Exception):
-    def __init__(self, code: int, message: str = "") -> None:
+    def __init__(self, code: int, message: str = "", detail: Sequence[str] = ()) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.detail = list(detail)            # lines printed on stderr after the message, already masked (`_tail_block`)
 
 
 class SandboxError(Exception):
@@ -271,6 +275,35 @@ def _warn(text: str) -> None:
 def _brief(err: str) -> str:
     first = next((line.strip() for line in _relay(err).splitlines() if line.strip()), "")
     return mask_text(first)[:300]
+
+
+def _hide_shapes(text: str) -> str:
+    """`text` with every substring that has the shape of a live credential (`secrets_scrub.PRODUCTION_SHAPES`: a GitHub or Slack token, an AWS key id, a JWT, ...) replaced by `***`. `mask_text` hides a value by
+    the name or flag in front of it; the output of a container has no such frame."""
+    for pattern, _label in secrets_scrub.PRODUCTION_SHAPES:
+        text = pattern.sub("***", text)
+    return text
+
+
+def _tail_lines(*texts: str, n: int, width: int = 300) -> List[str]:
+    """The last `n` non-empty lines of `texts` (read in the order given), each hidden the way everything the sandbox relays is: the values of `up --env-file` by value (`_relay`), then the credential shapes of
+    `masking.mask_text` and of `secrets_scrub.PRODUCTION_SHAPES`, control characters printed as escapes, a line longer than `width` characters cut. The one reader of a container's text: never print an unmasked line of one."""
+    joined = "\n".join(text for text in texts if text)[-MAX_TAIL_INPUT:]
+    masked = _hide_shapes(mask_text(_relay(joined)))
+    lines = [line.replace("\t", " ").rstrip() for line in masked.splitlines()]
+    return [plain_text(line, width) for line in [line for line in lines if line.strip()][-n:]]
+
+
+def _count_lines(*texts: str) -> int:
+    """How many non-empty lines `texts` hold (of the last `MAX_TAIL_INPUT` characters)."""
+    return sum(1 for text in texts for line in (text or "")[-MAX_TAIL_INPUT:].splitlines() if line.strip())
+
+
+def _tail_block(title: str, lines: Sequence[str]) -> List[str]:
+    """The stderr lines of a tail: `sandbox: <title> (last N lines):` and the lines, each prefixed `  | `; none when there is nothing to show."""
+    if not lines:
+        return []
+    return ["sandbox: %s (last %d line%s):" % (title, len(lines), "" if len(lines) == 1 else "s")] + ["  | " + line for line in lines]
 
 
 # ---------------------------------------------------------------- docker commands
@@ -1631,6 +1664,8 @@ def _read_seeds(root: Path, env: Mapping[str, Any]) -> List[Tuple[Mapping[str, A
     """Every recorded seed with the text of its file (`None` for a command): each file is read again and must hold what it held when it ran (the digest in `env.json`), else Exit 2, before anything is taken down."""
     found: List[Tuple[Mapping[str, Any], Optional[str]]] = []
     for seed in env["seeds"]:
+        if not isinstance(seed, dict) or not isinstance(seed.get("service"), str) or ("verify" in seed and not (isinstance(seed["verify"], str) and seed["verify"].strip())):
+            raise Exit(5, "env.json holds a seed record that is not one (a seed has a service, a command or a file, and may have a --verify check)")
         if "file" not in seed:
             found.append((seed, None))
             continue
@@ -1641,14 +1676,33 @@ def _read_seeds(root: Path, env: Mapping[str, Any]) -> List[Tuple[Mapping[str, A
     return found
 
 
+def _exec_argv(run_id: str, seed: Mapping[str, Any], text: Optional[str]) -> List[str]:
+    return _compose(project_name(run_id), "exec", "-T", seed["service"], *seed["argv"]) if text is None else _file_seed_argv(project_name(run_id), seed["service"])
+
+
+def _verify_argv(run_id: str, service: str, check: str) -> List[str]:
+    """The `--verify` check of a seed: `sh -c CMD` in the seed's service; its exit 0 is the proof that the seed had an effect."""
+    return _compose(project_name(run_id), "exec", "-T", service, "sh", "-c", check)
+
+
 def _replay(root: Path, seeds: Sequence[Tuple[Mapping[str, Any], Optional[str]]], run_id: str) -> None:
-    for seed, text in seeds:
-        if text is None:
-            code, _out, err = _run(root, _compose(project_name(run_id), "exec", "-T", seed["service"], *seed["argv"]), 600.0)
-        else:
-            code, _out, err = _run(root, _file_seed_argv(project_name(run_id), seed["service"]), 600.0, stdin=text)
+    """Run every recorded seed again, each followed by its `--verify` check, and print one line per seed on stdout (`replayed seed 1/2 in S (exit 0, 12 output lines, verified)`). A seed that exits 0, printed nothing and has
+    no check proves nothing (a one-shot can exit 0 doing nothing, with the route cut): that is warned about. A failed seed or check is exit 4."""
+    total = len(seeds)
+    for number, (seed, text) in enumerate(seeds, 1):
+        service = seed["service"]
+        code, out, err = _run(root, _exec_argv(run_id, seed, text), 600.0, stdin=text)
         if code != 0:
-            raise Exit(4, "replaying the seed in %s failed (exit %d): %s" % (seed["service"], code, _brief(err)))
+            raise Exit(4, "replaying the seed in %s failed (exit %d): %s" % (service, code, _brief(err)), _tail_block("seed output", _tail_lines(out, err, n=SEED_TAIL)))
+        check = seed.get("verify")
+        if check:
+            vcode, vout, verr = _run(root, _verify_argv(run_id, service, check), 600.0)
+            if vcode != 0:
+                raise Exit(4, "replaying the seed in %s: its --verify check failed (exit %d)" % (service, vcode), _tail_block("check output", _tail_lines(vout, verr, n=SEED_TAIL)))
+        lines = _count_lines(out, err)
+        _say("replayed seed %d/%d in %s (exit 0, %d output lines%s)" % (number, total, service, lines, ", verified" if check else ""))
+        if not lines and not check:
+            _warn("the replay of seed %d in %s printed nothing and has no --verify: nothing shows it had an effect" % (number, service))
 
 
 def cmd_reset(args: argparse.Namespace) -> int:
@@ -1724,6 +1778,14 @@ def cmd_seed(args: argparse.Namespace) -> int:
     _need_unbound_run(root, args.run)
     if _NAME_RE.fullmatch(args.service) is None:
         raise Exit(2, "--service is a Compose service name")
+    if args.show is not None and not 1 <= args.show <= MAX_SHOW:
+        raise Exit(2, "--show is a number of lines from 1 to %d" % MAX_SHOW)
+    check = args.verify
+    if check is not None:
+        if not check.strip():
+            raise Exit(2, "--verify is a shell command")
+        if mask_text(check) != check:
+            raise Exit(2, "the --verify command holds a credential: give it to the service through its own environment")
     command = list(args.command)
     if command and command[0] == "--":
         command = command[1:]
@@ -1747,14 +1809,23 @@ def cmd_seed(args: argparse.Namespace) -> int:
         raise Exit(2, "this run's sandbox is stopped")
     _use_recorded_env_file(root, env)
     if text is None:
-        code, _out, err = _run(root, _compose(project_name(args.run), "exec", "-T", args.service, *command), 600.0)
+        code, out, err = _run(root, _compose(project_name(args.run), "exec", "-T", args.service, *command), 600.0)
     else:
-        code, _out, err = _run(root, _file_seed_argv(project_name(args.run), args.service), 600.0, stdin=text)
+        code, out, err = _run(root, _file_seed_argv(project_name(args.run), args.service), 600.0, stdin=text)
     if code != 0:
-        raise Exit(4, "the seed failed (exit %d): %s" % (code, _brief(err)))
+        raise Exit(4, "the seed failed (exit %d): %s" % (code, _brief(err)), _tail_block("seed output", _tail_lines(out, err, n=SEED_TAIL)))
+    if check is not None:
+        vcode, vout, verr = _run(root, _verify_argv(args.run, args.service, check), 600.0)
+        if vcode != 0:
+            last = _tail_lines(vout, verr, n=1)
+            raise Exit(4, "the seed ran but its --verify check failed (exit %d): %s" % (vcode, last[0] if last else "no output"))
+        record["verify"] = check
     env["seeds"].append(record)
     _write_env(root, args.run, env)
     _say("seeded %s" % args.service)
+    if args.show is not None:
+        for line in _tail_lines(out, err, n=args.show):
+            _say("  | " + line)
     return 0
 
 
@@ -1989,6 +2060,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--service", required=True)
     p.add_argument("--file", metavar="PATH", help="a script of the project (a path relative to the project, or absolute; a plain file inside it, `.deep-qa/env/` included; at most %d bytes of UTF-8) that `sh -s` in the service reads on standard input; "
                                                   "recorded by path and sha256 for reset, which refuses a file that changed" % MAX_SEED_FILE_BYTES)
+    p.add_argument("--verify", metavar="CMD", help="a shell command (one string) that runs after the seed as `sh -c CMD` in the same service: exit 0 is the proof that the seed had an effect (a table count, a named row); "
+                                                   "a failing check is exit 4 and the seed is not recorded; recorded with the seed and run again by reset, and a command that holds a credential is refused")
+    p.add_argument("--show", nargs="?", const=SEED_TAIL, default=None, type=int, metavar="N",
+                   help="print the last N lines (default %d, at most %d) of the seed's output after `seeded SERVICE`, each prefixed `  | `, masked; a failed seed always prints its last %d" % (SEED_TAIL, MAX_SHOW, SEED_TAIL))
     p.add_argument("command", nargs=argparse.REMAINDER, help="-- CMD [ARGS...] (instead of --file)")
     p.set_defaults(func=cmd_seed)
 
@@ -2042,6 +2117,8 @@ def _dispatch(args: argparse.Namespace, root: Path) -> int:
     except Exit as exc:
         if exc.message:
             _warn(exc.message)
+        for line in exc.detail:
+            sys.stderr.write(line + "\n")
         return exc.code
     except SandboxError as exc:
         _warn(str(exc))

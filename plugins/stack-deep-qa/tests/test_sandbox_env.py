@@ -59,6 +59,21 @@ class LeakingAnswers(FakeDocker):
         return super().__call__(argv, **kw)
 
 
+class ShowingDocker(FakeDocker):
+    """A Docker whose `exec` (a seed) succeeds and prints a value of the environment on standard output."""
+
+    def __init__(self, *args, leak="", **kw):
+        super().__init__(*args, **kw)
+        self.leak = leak
+
+    def __call__(self, argv, **kw):
+        if self.leak and " exec " in " ".join(argv):
+            self.calls.append(list(argv))
+            self.envs.append((list(argv), kw.get("env")))
+            return 0, "creating the admin\napi key %s\n" % self.leak, ""
+        return super().__call__(argv, **kw)
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.root = make_project(self, {"compose.yml": "services:\n  s:\n    image: example/s\n"})
@@ -286,6 +301,24 @@ class EnvFileLater(Base):
                 self.assertNotIn(VALUE_A, out + err)
         self.assertEqual(self.env_json()["seeds"], [])
         self.assertNotIn(VALUE_A, (self.root / ".deep-qa/runs" / RUN / "env.json").read_text())
+
+    def test_the_seed_tail_hides_an_env_file_value_by_value(self):
+        self.assertEqual(self.up(FakeDocker(), "--env-file", self.env_file())[0], 0)
+        (self.root / ".deep-qa/env").mkdir(parents=True, exist_ok=True)
+        (self.root / ".deep-qa/env/seed.sh").write_text("echo seeding\n")
+        for extra in (("--", "./seed.sh"), ("--file", ".deep-qa/env/seed.sh")):
+            with self.subTest("failed " + extra[0]):
+                code, out, err = self.call(LeakingAnswers(leak=VALUE_A), "seed", "--run", RUN, "--service", "s", *extra)
+                self.assertEqual(code, 4, err)
+                self.assertIn("seed output (last", err)                                         # the tail is there ...
+                self.assertIn("login refused for password ***", err)
+                self.assertNotIn(VALUE_A, out + err)                                            # ... and the value is not
+        for extra in (("--", "./seed.sh"), ("--file", ".deep-qa/env/seed.sh")):
+            with self.subTest("shown " + extra[0]):
+                code, out, err = self.call(ShowingDocker(leak=VALUE_B), "seed", "--run", RUN, "--service", "s", "--show", *extra)
+                self.assertEqual(code, 0, err)
+                self.assertIn("  | api key ***", out)
+                self.assertNotIn(VALUE_B, out + err)
 
     def test_the_hidden_values_do_not_outlive_the_command(self):
         self.up_with()

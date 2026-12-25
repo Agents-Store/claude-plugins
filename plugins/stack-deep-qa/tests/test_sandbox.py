@@ -2735,6 +2735,169 @@ class Rebuild(LaneBase):
         self.assertIn("--build", self.up_argv(fake))
 
 
+DEMO_TOKEN = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"            # the shape of a live GitHub token, written in two pieces: demo data
+
+
+class Scripted(FakeDocker):
+    """A fake Docker whose `docker compose` commands can answer from a script: `answers` is a list of `(substring of the joined argv, (code, stdout, stderr))`, the first match wins and is used every time;
+    a `(substring, [answer, answer, ...])` entry answers its calls in turn and then repeats the last one."""
+    def __init__(self, *args, answers=(), **kw):
+        super().__init__(*args, **kw)
+        self.answers = [(needle, list(answer) if isinstance(answer, list) else answer) for needle, answer in answers]
+
+    def __call__(self, argv, **kw):
+        words = " ".join(argv)
+        if argv[:2] == ["docker", "compose"]:
+            for needle, answer in self.answers:
+                if needle in words:
+                    self.calls.append(list(argv))
+                    self.envs.append((list(argv), kw.get("env")))
+                    if kw.get("input") is not None:
+                        self.inputs.append((list(argv), kw["input"]))
+                    if isinstance(answer, list):
+                        return answer.pop(0) if len(answer) > 1 else answer[0]
+                    return answer
+        return super().__call__(argv, **kw)
+
+
+class SeedOutput(LaneBase):
+    """Row 3: a failed seed shows the masked tail of its output; `seed --show [N]` shows it on success."""
+    OUT = "step one ok\nERROR: relation \"users\" does not exist\ntoken " + DEMO_TOKEN + "\n"
+
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.up(FakeDocker())[0], 0)
+
+    def test_a_failed_seed_prints_a_masked_tail_of_its_output(self):
+        fake = Scripted(answers=[(" exec ", (1, self.OUT, ""))])
+        rc, out, err = self.run_cmd(fake, "seed", "--run", RUN, "--service", "web", "--", "./seed.sh")
+        self.assertEqual(rc, 4)
+        self.assertIn("the seed failed (exit 1)", err)
+        self.assertIn("seed output (last 3 lines):", err)
+        self.assertLess(err.index("the seed failed"), err.index("seed output (last"))               # after the existing message
+        self.assertIn('ERROR: relation "users" does not exist', err)
+        self.assertNotIn(DEMO_TOKEN, out + err)
+        self.assertEqual(self.env_json()["seeds"], [])
+
+    def test_a_failed_seed_prints_at_most_15_lines_each_cut(self):
+        long = "\n".join("line %d %s" % (i, "x" * 400) for i in range(40)) + "\n"
+        rc, _out, err = self.run_cmd(Scripted(answers=[(" exec ", (1, "", long))]), "seed", "--run", RUN, "--service", "web", "--", "./seed.sh")
+        self.assertEqual(rc, 4)
+        shown = [line for line in err.splitlines() if line.startswith("  | ")]
+        self.assertEqual(len(shown), 15)
+        self.assertIn("line 39 ", shown[-1])
+        self.assertTrue(all(len(line) < 330 for line in shown))
+
+    def test_seed_show_prints_the_tail_and_the_default_does_not(self):
+        fake = Scripted(answers=[(" exec ", (0, "one\ntwo\nthree token " + DEMO_TOKEN + "\n", ""))])
+        rc, out, _err = self.run_cmd(fake, "seed", "--run", RUN, "--service", "web", "--", "./seed.sh")
+        self.assertEqual((rc, out), (0, "seeded web\n"))                                           # the default stdout is the one line
+        rc, out, _err = self.run_cmd(fake, "seed", "--run", RUN, "--service", "web", "--show", "2", "--", "./seed.sh")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.splitlines()[0], "seeded web")
+        self.assertEqual([line for line in out.splitlines()[1:]], ["  | two", "  | three token ***"])
+        self.assertNotIn(DEMO_TOKEN, out)
+        rc, out, _err = self.run_cmd(fake, "seed", "--run", RUN, "--service", "web", "--show", "--", "./seed.sh")        # a bare --show is 15 lines
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(out.splitlines()), 4)
+
+    def test_seed_show_is_bounded(self):
+        for bad in ("0", "101", "-3", "many"):
+            fake = Scripted()
+            rc, _out, _err = self.run_cmd(fake, "seed", "--run", RUN, "--service", "web", "--show", bad, "--", "./seed.sh")
+            self.assertEqual(rc, 2, bad)
+            self.assertFalse(any(" exec " in w for w in self.words(fake)))
+        rc, _out, _err = self.run_cmd(Scripted(), "seed", "--run", RUN, "--service", "web", "--show", "100", "--", "./seed.sh")
+        self.assertEqual(rc, 0)
+
+    def test_a_failed_replay_in_reset_prints_the_same_tail(self):
+        self.assertEqual(self.run_cmd(FakeDocker(), "seed", "--run", RUN, "--service", "web", "--", "./seed.sh")[0], 0)
+        fake = Scripted(answers=[(" exec ", (1, self.OUT, ""))])
+        rc, out, err = self.run_cmd(fake, "reset", "--run", RUN)
+        self.assertEqual(rc, 4)
+        self.assertIn("replaying the seed in web failed (exit 1)", err)
+        self.assertIn("seed output (last 3 lines):", err)
+        self.assertIn('ERROR: relation "users" does not exist', err)
+        self.assertNotIn(DEMO_TOKEN, out + err)
+
+
+class SeedVerify(LaneBase):
+    """Row 2: `seed --verify CMD` is the proof that a seed had an effect; reset replays the check and says when a replay shows nothing."""
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.up(FakeDocker())[0], 0)
+
+    def seed(self, fake, *args, command=("./seed.sh",)):
+        return self.run_cmd(fake, "seed", "--run", RUN, "--service", "web", *args, "--", *command)
+
+    def test_seed_verify_failure_is_exit_4_and_not_recorded(self):
+        fake = Scripted(answers=[(" sh -c ", (3, "", "no such table\nrows: 0 token " + DEMO_TOKEN + "\n"))])
+        rc, out, err = self.seed(fake, "--verify", "test -f /ready")
+        self.assertEqual(rc, 4)
+        self.assertIn("the seed ran but its --verify check failed (exit 3): rows: 0 token ***", err)
+        self.assertNotIn(DEMO_TOKEN, out + err)
+        self.assertEqual(self.env_json()["seeds"], [])
+
+    def test_seed_verify_runs_after_the_seed_in_the_same_service(self):
+        fake = FakeDocker()
+        rc, _out, err = self.seed(fake, "--verify", "test -f /ready")
+        self.assertEqual(rc, 0, err)
+        execs = [c for c in fake.calls if " exec " in " ".join(c)]
+        self.assertEqual([c[-1] for c in execs], ["./seed.sh", "test -f /ready"])
+        self.assertEqual(execs[1][-5:], ["-T", "web", "sh", "-c", "test -f /ready"])
+
+    def test_seed_verify_is_recorded_and_replayed_by_reset(self):
+        self.assertEqual(self.seed(FakeDocker(), "--verify", "test -f /ready")[0], 0)
+        self.assertEqual(self.seed(FakeDocker(), command=("./second.sh",))[0], 0)
+        self.assertEqual(self.env_json()["seeds"], [{"service": "web", "argv": ["./seed.sh"], "verify": "test -f /ready"},
+                                                    {"service": "web", "argv": ["./second.sh"]}])        # an old record has no key
+        fake = FakeDocker()
+        rc, out, _err = self.run_cmd(fake, "reset", "--run", RUN)
+        self.assertEqual(rc, 0)
+        replay = [c for c in fake.calls if " exec " in " ".join(c)]
+        self.assertEqual([c[-1] for c in replay], ["./seed.sh", "test -f /ready", "./second.sh"])        # the seed, then its check, in order
+        self.assertIn("replayed seed 1/2 in web (exit 0, 0 output lines, verified)", out)
+        self.assertIn("replayed seed 2/2 in web (exit 0, 0 output lines)", out)
+
+    def test_reset_exits_4_when_a_replayed_check_fails(self):
+        self.assertEqual(self.seed(FakeDocker(), "--verify", "test -f /ready")[0], 0)
+        rc, _out, err = self.run_cmd(Scripted(answers=[(" sh -c ", (1, "", "missing\n"))]), "reset", "--run", RUN)
+        self.assertEqual(rc, 4)
+        self.assertIn("replaying the seed in web: its --verify check failed (exit 1)", err)
+
+    def test_reset_warns_for_a_silent_seed_without_verify(self):
+        self.assertEqual(self.seed(FakeDocker())[0], 0)
+        rc, _out, err = self.run_cmd(FakeDocker(), "reset", "--run", RUN)
+        self.assertEqual(rc, 0)
+        self.assertIn("sandbox: the replay of seed 1 in web printed nothing and has no --verify: nothing shows it had an effect", err)
+
+    def test_reset_does_not_warn_when_the_seed_prints_or_is_verified(self):
+        self.assertEqual(self.seed(FakeDocker(), "--verify", "true")[0], 0)
+        rc, _out, err = self.run_cmd(FakeDocker(), "reset", "--run", RUN)
+        self.assertEqual((rc, "printed nothing" in err), (0, False))
+        self.assertEqual(self.run_cmd(FakeDocker(), "down", "--run", RUN)[0], 0)
+        self.assertEqual(self.up(FakeDocker())[0], 0)
+        self.assertEqual(self.seed(FakeDocker())[0], 0)
+        rc, out, err = self.run_cmd(Scripted(answers=[(" exec ", (0, "created 3 users\n", ""))]), "reset", "--run", RUN)
+        self.assertEqual((rc, "printed nothing" in err), (0, False))
+        self.assertIn("replayed seed 1/1 in web (exit 0, 1 output lines)", out)
+
+    def test_seed_verify_with_a_credential_is_refused(self):
+        fake = FakeDocker()
+        rc, _out, _err = self.seed(fake, "--verify", "psql --password=pw-example-1 -c 'select 1'")
+        self.assertEqual(rc, 2)
+        self.assertFalse(any(" exec " in w for w in self.words(fake)))
+        self.assertEqual(self.env_json()["seeds"], [])
+
+    def test_a_file_seed_takes_a_check_too(self):
+        (self.root / ".deep-qa/env").mkdir(parents=True, exist_ok=True)
+        (self.root / ".deep-qa/env/seed.sh").write_text("echo seeding\n")
+        fake = FakeDocker()
+        rc, _out, err = self.run_cmd(fake, "seed", "--run", RUN, "--service", "web", "--file", ".deep-qa/env/seed.sh", "--verify", "test -f /ready")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.env_json()["seeds"][0]["verify"], "test -f /ready")
+
+
 @unittest.skipUnless(os.environ.get("DEEP_QA_LIVE") == "1", "set DEEP_QA_LIVE=1 to start real containers")
 class LiveCompose(unittest.TestCase):
     def test_live_compose_round_trip(self):
