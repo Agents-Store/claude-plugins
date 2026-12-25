@@ -8,8 +8,9 @@ the same numbers in `MODES` and `SURFACE_LIMITS`, and a test keeps this file and
 A run stops asking for model work when its token budget is exhausted. `state.py budget` exits 4
 at that point, and with `--surface` it exits 4 when that surface's limit is reached.
 
-Tokens count only when a stage logged them (`model.stage` with `--tokens`, see the Plan and budget step of the
-deep-qa skill). When no entry of the run, or of a surface, carries tokens, `state.py budget` prints `null` with
+Tokens count only when something logged them: any ledger entry of the run, or of a surface, that carries positive
+`tokens` makes it measured (a `model.stage` entry written with `--tokens` is the usual one, see the Plan and budget
+step of the deep-qa skill). When no entry of the run, or of a surface, carries tokens, `state.py budget` prints `null` with
 `"tokens_measured": false` for them (and the report's cost section says `unmeasured`): that is not zero use, it is
 no measurement.
 

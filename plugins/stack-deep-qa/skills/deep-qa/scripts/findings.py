@@ -482,6 +482,7 @@ class Refused(ValueError):
 FINDING_ID_RE = re.compile(r"DQ-[0-9a-f]{8}", re.ASCII)
 MAX_REASON = 500
 EVIDENCE_COPY_BYTES = 1024 * 1024
+EVIDENCE_SLOW_BYTES = 256 * 1024         # masking a log larger than this takes noticeable time (about half a minute for a repetitive 1 MiB one): `evidence` says so on stderr first
 EVIDENCE_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,100}")
 EVIDENCE_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
 
@@ -607,6 +608,20 @@ def update(run_dir: Path, finding_id: str, *, reason: str, status: Optional[str]
         if target is not None and target["status"] == "muted":
             raise Refused("%s is muted itself: name the finding that stays" % duplicate_of)
 
+        # what the finding already holds is not a change: a value equal to the stored one, an evidence path already listed, the same reproductions are dropped, and a request with nothing left is
+        # refused, so a repeated call never adds an "Updated" step or a ledger note for nothing
+        if duplicate_of is None and status == subject["status"]:
+            status = None
+        severity = None if severity == subject["severity"] else severity
+        kind = None if kind == subject["kind"] else kind
+        listed = (target if target is not None else subject).get("evidence", [])
+        evidence = [e for n, e in enumerate(evidence) if e not in listed and e not in evidence[:n]]
+        if reproductions is not None and reproductions == (subject["reproductions"]["passed"], subject["reproductions"]["attempts"]):
+            reproductions = None
+        repeated = duplicate_of is not None and subject["status"] == "muted" and "Duplicate of %s." % duplicate_of in subject.get("steps", [])
+        if not (status and duplicate_of is None or severity or kind or evidence or steps or reproductions or (duplicate_of is not None and not repeated)):
+            raise Refused("nothing to change: the finding already holds every value that was given (status, severity, kind, evidence, reproductions, duplicate-of)")
+
         edits: List[Tuple[int, dict, List[str]]] = []
         with secrets_scrub.active(root):
             subject_raw, said, changed = {k: v for k, v in subject.items() if k != "dedup_key"}, [], []              # the dedup key depends on the kind: normalize computes it again
@@ -682,6 +697,8 @@ def copy_evidence(run_dir: Path, source: str, surface: str, name: Optional[str] 
         raise Refused("--from %s is not text (it is not valid UTF-8)" % source) from None
     if "\x00" in text:
         raise Refused("--from %s is not text (it holds NUL bytes)" % source)
+    if len(raw) > EVIDENCE_SLOW_BYTES:
+        print("findings: masking %d bytes of %s takes a while (a log near the 1 MiB cap can take half a minute); it has not hung" % (len(raw), source), file=sys.stderr, flush=True)
     with secrets_scrub.active(root):
         shown = importkit.mask_string(text)
     rel = "evidence/%s/%s" % (surface, name)
@@ -697,11 +714,11 @@ def copy_evidence(run_dir: Path, source: str, surface: str, name: Optional[str] 
     data = shown.encode("utf-8")
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / name
-    try:
-        held = importkit.present(target)
-    except importkit.Skip as exc:
-        raise Refused("cannot check %s: %s" % (rel, exc)) from None
-    with locked(target):
+    with locked(run_dir / "evidence-copy"):                                  # the lock file sits beside the run's other locks, not in the folder that a report cites
+        try:
+            held = importkit.present(target)                                 # asked under the lock: two copies to one name cannot both read "absent"
+        except importkit.Skip as exc:
+            raise Refused("cannot check %s: %s" % (rel, exc)) from None
         if held:
             if not evidence_is_file(run_dir, rel):
                 raise Refused("%s exists and is not a plain file" % rel)

@@ -34,7 +34,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 _MOBILE_SCRIPTS = str(Path(__file__).resolve().parents[2] / "mobile-qa" / "scripts")           # the device helper `kvm.py` lives with the mobile skill
 if _MOBILE_SCRIPTS not in sys.path:
-    sys.path.insert(0, _MOBILE_SCRIPTS)
+    sys.path.append(_MOBILE_SCRIPTS)                  # after every other folder: a module of the mobile skill must never shadow one of deep-qa
 
 from common import guard_argv, paths, read_json, write_json_atomic  # noqa: E402
 from masking import MIN_SECRET_LEN  # noqa: E402

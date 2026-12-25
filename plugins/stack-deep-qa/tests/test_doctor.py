@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 from unittest import mock
 
@@ -594,7 +595,21 @@ class HostChecks(Base):
         self.assertEqual(self.status("kvm", host=host("absent")), "missing")
         self.assertEqual(self.status("kvm", host=host("n/a", system="Darwin")), "n/a")
 
+    def linux(self):
+        """The kvm rows read the CPU flags only on Linux (`kvm.SYSTEM`): the tests that feed them a cpuinfo fixture pin the system, so they pass on macOS too."""
+        patcher = mock.patch.object(kvm, "SYSTEM", lambda: "Linux")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_the_device_helper_folder_comes_after_the_deep_qa_folder_on_the_module_path(self):         # orchestration-M5: a module of mobile-qa must never shadow one of deep-qa
+        code = ("import sys; sys.path.insert(0, %r); import doctor; p = sys.path; print(p.index(doctor._HERE), p.index(doctor._MOBILE_SCRIPTS))" % str(DEEPQA))
+        out = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        here, mobile = (int(n) for n in out.stdout.split())
+        self.assertLess(here, mobile)
+
     def test_doctor_kvm_row_names_the_missing_flag(self):
+        self.linux()
         flag = "no `vmx`/`svm` flag: this CPU cannot run the emulator"
         for name in ("cpuinfo-no-virtualization.txt",):
             with mock.patch.object(kvm, "CPUINFO_PATH", FIXTURES / "android" / name):
@@ -611,6 +626,7 @@ class HostChecks(Base):
             self.assertEqual(self.run_doctor(host=host("no-access"))["checks"]["kvm"]["detail"], "KVM present but not accessible to this user")
 
     def test_the_kvm_row_asks_the_device_helper_for_the_virtualization_flag(self):       # A1: one source of truth
+        self.linux()
         with mock.patch.object(kvm, "virtualization", lambda: "missing"):
             row = self.run_doctor(host=host("absent"))["checks"]["kvm"]
         self.assertEqual(row["status"], "missing")

@@ -112,3 +112,22 @@ browser policy blocked, one row per static scanner, one row per dynamic scanner 
 the limits the run cannot see past, findings by severity with evidence, unconfirmed findings,
 observations, generated tests, the cost and the cost per confirmed bug, and the policy counts (refusals, denied
 checks, ledger state).
+
+## Dispatching the agents
+
+Moved here from the deep-qa skill, which keeps the short form.
+
+In Claude Code, steps 6 to 9 of the run use the plugin's agents. Dispatch one `explorer` for web and one for api in parallel, and when
+step 8 applies one for security after the web and api explorers have finished: a second start of the egress proxy would replace the
+first, so the wrapper refuses it (exit 4, a lock on the run), and everything that goes through the run's egress proxy (`api_cmd.py`, `zap_cmd.py`, `nuclei_cmd.py`, `dast_cmd.py`, and the role matrix, which sends its cells through `api_cmd.py`'s Hurl run) runs one at a time per run, and a ZAP full scan changes the state that web flows share between attempts. Every heavy scanner (ZAP, Nuclei, Schemathesis, CATS, dalfox), on the sandbox route too, also holds `runs/<run>/scanner.lock`: a second one exits 4 and names the holder, so the explorers start them one after the other. The web explorer and verifier do not use the proxy. Each explorer gets `ROOT` (the project root), `RUN`, `SKILLS`, its `SURFACE` and that surface's facts (the base URL;
+for api the service, its container port, the spec and the roles; for security the target `BASE`, the spec or the URL list and the
+roles; for `android` or `ios` the device backend `DEVICE`, the origins the app talks to `BACKEND`, the app's id `APP_ID` and the built file `APK`). A mobile explorer starts only when
+the device is up, and one at a time: a run has one device. The `mcp` explorer gets `MCP_TARGET` (`mcp:<name>`) and, after an `era_mismatch`, `ERA` (`legacy` or `modern`); the `cli` explorer gets `CLI_TARGET` (`cli:<name>`)
+and, when the orchestrator knows it, `CLI_FRAMEWORK`; the `telegram` explorer gets `TG_BOT` (`bot:@<name>`), `BASE` (the app's own origin, when it has a Mini App or a webhook) and `ROLE_A` and `ROLE_B`, the roles of the two
+accounts of a bound `~~tg-user` driver, when the run has one. These three use no egress proxy, so they can run beside the web and api explorers; each starts only when its server, relay or runner is ready (7a to 7c). When the explorers are done, dispatch one `verifier`
+for the web flows, one for the API candidate ids, one for the `DAST-` candidate ids, one for the `MOB-` ids of the platform whose device is still up, and one each for the dynamic `MCP-`, `CLI-` and `TG-` ids, the API and `DAST-` ones one after the other (their replays use the proxy); each gets `ROOT`, `RUN`, `SKILLS`, the flow or the candidate ids
+and `BASE`, the base URL its Hurl replays target (the forwarded API address from `sandbox.py ports`, or the scope's
+target outside the sandbox). The verifier is told which candidates to check, never what the explorer concluded.
+Dispatch the `triager` with `ROOT`, `RUN` and `SKILLS` once `static_scan.py` and `static_import.py candidates` have run, and after `mcp_lint.py scan`, `mcp_probe.py permissions`, `cli_discover.py flags` and `tg_rules.py scan` and their importers
+have left the static `MCP-`, `CLI-` and `TG-` candidates.
+The agents never pass `--yes`; you do, after the human's yes.

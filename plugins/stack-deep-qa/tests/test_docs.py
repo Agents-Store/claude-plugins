@@ -809,7 +809,7 @@ class MobileDocs(unittest.TestCase):                                     # plan 
         self.assertEqual(len(flags_lines), 1)
         self.assertTrue(parses(flags_lines[0]), flags_lines[0])                               # fix round 1: the line the explorer gets is accepted by the real parser
         self.assertFalse(parses(flags_lines[0].replace(" flags ", " flags --no-such-option ")))
-        agents = flat_run.split("**In Claude Code**")[1].split("**Elsewhere**")[0]
+        agents = flat(self.DEEP / "references/pipeline.md").split("## Dispatching the agents")[1]                  # lane codify6: the dispatch rules moved to the pipeline reference
         for needle in ("`MCP_TARGET`", "`ERA`", "`CLI_TARGET`", "`CLI_FRAMEWORK`", "`TG_BOT`", "`ROLE_A` and `ROLE_B`", "one each for the dynamic `MCP-`, `CLI-` and `TG-` ids", "`tg_rules.py scan`", "static `MCP-`, `CLI-` and `TG-` candidates"):
             self.has(agents, needle)
         end = flat_run.split("12. **Sandbox down.**")[1].split("13. **End.**")[0]
@@ -2825,3 +2825,40 @@ class FwWebLane(unittest.TestCase):                                             
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Codify6Docs(unittest.TestCase):                                        # lane codify6 of the final-review fix wave
+    DEEP = PLUGIN / "skills/deep-qa"
+
+    def test_the_skill_stays_under_the_line_limit_and_the_dispatch_rules_live_in_the_pipeline_reference(self):
+        skill = (self.DEEP / "SKILL.md").read_text(encoding="utf-8")
+        self.assertLess(len(skill.splitlines()), 490)                                  # the limit is 500: this keeps room for a few lines
+        short = flat(self.DEEP / "SKILL.md").split("**In Claude Code**")[1].split("**Elsewhere**")[0]
+        for needle in ("references/pipeline.md#dispatching-the-agents", "one at a time per run", "after the web and api explorers have finished", "`runs/<run>/scanner.lock`",
+                       "`api_cmd.py`", "`zap_cmd.py`", "`nuclei_cmd.py`", "`dast_cmd.py`", "The web explorer and verifier do not use the proxy",
+                       "The agents never pass `--yes`", "never what the explorer concluded"):
+            self.assertIn(needle, short, needle)
+        pipeline = flat(self.DEEP / "references/pipeline.md")
+        self.assertIn("## Dispatching the agents", pipeline)
+        moved = pipeline.split("## Dispatching the agents")[1]
+        for needle in ("one at a time per run", "after the web and api explorers have finished", "`runs/<run>/scanner.lock`", "The web explorer and verifier do not use the proxy",
+                       "`MCP_TARGET`", "`TG_BOT`", "`APP_ID`", "The agents never pass `--yes`", "The verifier is told which candidates to check, never what the explorer concluded",
+                       "Dispatch the `triager`"):
+            self.assertIn(needle, moved, needle)
+        self.assertNotIn("`CLI_FRAMEWORK`", flat(self.DEEP / "SKILL.md"))              # the per-agent argument lists are not kept twice
+
+    def test_the_codify_reference_says_the_hooks_are_off_and_which_checks_run_on_the_copies(self):
+        text = flat(self.DEEP / "references/codify.md")
+        for needle in ("No hook of the project runs", "git -c core.hooksPath=/dev/null -c core.fsmonitor=false", "`--no-verify`",
+                       "`pw_project.refused_token`", "`api_cmd.check_hurl`", "no digest of the passing run", "edited since its run",
+                       "`detail.spec_files`", "no file of `api/flows/` takes its place", "is not used in its place"):
+            self.assertIn(needle, text, needle)
+        self.assertNotIn("your hooks and signing run as usual", text)
+
+    def test_the_budget_documents_say_an_unmeasured_run_is_null_and_what_measured_means(self):
+        protocol = flat(self.DEEP / "references/state-protocol.md")
+        self.assertIn("`tokens: null` with `tokens_measured: false`", protocol)
+        self.assertIn("unmeasured, not zero", protocol)
+        modes = flat(self.DEEP / "references/modes.md")
+        self.assertIn("any ledger entry of the run, or of a surface, that carries positive `tokens` makes it measured", modes)
+        self.assertNotIn("Tokens count only when a stage logged them", modes)

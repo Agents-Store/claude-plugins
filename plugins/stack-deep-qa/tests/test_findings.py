@@ -1070,6 +1070,59 @@ class UpdateCommand(_CliCase):
         self.assertTrue(found["steps"][-1].startswith("Updated: A live replay"))
         self.assertEqual(json.loads(r.stdout)["changes"], ["evidence", "reproductions", "steps"])
 
+    # ---- orchestration-M4 (lane codify6): a request that changes nothing is refused, and says so
+
+    def ledger_lines(self):
+        return len((self.run / "ledger.jsonl").read_text(encoding="utf-8").splitlines())
+
+    def test_an_update_that_changes_nothing_is_refused_and_leaves_the_finding_and_the_ledger_alone(self):
+        sid = self.add({**BUG, "status": "known", "reproductions": {"passed": 2, "attempts": 3}})
+        self.evidence_file("evidence/api/demo.log")
+        self.assertEqual(self.update("--id", sid, "--evidence", "evidence/api/demo.log", "--reason", "Attach the log").returncode, 0)
+        before, notes = self.store.read_bytes(), self.ledger_lines()
+        why = ["--reason", "Nothing differs"]
+        same = {
+            "the status it already has": ["--status", "known"],
+            "the severity it already has": ["--severity", "high"],
+            "the kind it already has": ["--kind", "bug"],
+            "an evidence path it already lists": ["--evidence", "evidence/api/demo.log"],
+            "the reproductions it already has": ["--reproductions", "2", "--attempts", "3"],
+            "all of them together": ["--status", "known", "--severity", "high", "--kind", "bug", "--evidence", "evidence/api/demo.log",
+                                     "--reproductions", "2", "--attempts", "3"],
+        }
+        for name, args in same.items():
+            with self.subTest(name):
+                r = self.update("--id", sid, *args, *why)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("nothing to change", r.stderr)
+                self.assertEqual(self.store.read_bytes(), before)
+                self.assertEqual(self.ledger_lines(), notes)
+
+    def test_a_request_that_repeats_one_value_and_changes_another_records_only_the_change(self):
+        sid = self.add({**BUG, "status": "known"})
+        r = self.update("--id", sid, "--status", "known", "--severity", "low", "--reason", "Lower the severity")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["changes"], ["severity"])
+        (found,) = self.stored()
+        self.assertEqual((found["status"], found["severity"]), ("known", "low"))
+        self.assertEqual(found["steps"][-1], "Updated: Lower the severity (severity low, was high).")
+
+    def test_a_step_or_a_new_evidence_path_is_a_change_even_when_the_rest_repeats(self):
+        sid = self.add(BUG)
+        self.evidence_file("evidence/api/new.log")
+        r = self.update("--id", sid, "--severity", "high", "--step", "Checked on the demo stack", "--evidence", "evidence/api/new.log", "--reason", "More detail")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["changes"], ["evidence", "steps"])
+
+    def test_a_second_duplicate_of_the_same_target_is_no_change(self):
+        first, second = self.add(BUG), self.add(SEC)
+        self.assertEqual(self.update("--id", first, "--duplicate-of", second, "--reason", "Same bug").returncode, 0)
+        before = self.store.read_bytes()
+        r = self.update("--id", first, "--duplicate-of", second, "--reason", "Same bug again")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("nothing to change", r.stderr)
+        self.assertEqual(self.store.read_bytes(), before)
+
     def test_update_refusals_exit_2_and_change_nothing(self):
         sid = self.add(SEC)
         self.evidence_file("evidence/api/plain.log")
@@ -1307,6 +1360,56 @@ class EvidenceCommand(_CliCase):
         self.assertEqual(clash.returncode, 2)
         self.assertIn("evidence/api/hurl-1.log", clash.stderr)
         self.assertIn("status 200", (self.run / "evidence/api/hurl-1.log").read_text(encoding="utf-8"))
+
+    # ---- orchestration-M4 (lane codify6): no lock file in the folder a report cites, the check inside the lock, a notice for a big log
+
+    def test_a_copy_leaves_no_lock_file_in_the_evidence_folder(self):
+        self.source()
+        r = self.copy("--from", "api/hurl/1/log.txt", "--surface", "api", "--name", "hurl-1.log")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(p.name for p in (self.run / "evidence" / "api").iterdir()), ["hurl-1.log"])
+        self.assertEqual(sorted(p.name for p in (self.run / "evidence").iterdir()), ["api"])
+
+    def test_whether_the_target_exists_is_asked_while_the_lock_is_held(self):
+        import importkit
+        self.source()
+        held = []
+        real_locked, real_present = findings_module.locked, importkit.present
+
+        def locked(path, *args, **kw):
+            manager = real_locked(path, *args, **kw)
+
+            class Wrapper:
+                def __enter__(self_):
+                    held.append(True)
+                    return manager.__enter__()
+
+                def __exit__(self_, *exc):
+                    held.pop()
+                    return manager.__exit__(*exc)
+            return Wrapper()
+
+        def present(path):
+            if path.name == "hurl-1.log":
+                seen.append(bool(held))
+            return real_present(path)
+
+        seen = []
+        with mock.patch.object(findings_module, "locked", locked), mock.patch.object(importkit, "present", present):
+            findings_module.copy_evidence(self.run, "api/hurl/1/log.txt", "api", "hurl-1.log")
+        self.assertEqual(seen, [True])
+
+    def test_a_big_log_says_on_stderr_that_the_masking_takes_a_while(self):
+        self.source(text="status 200\n" * 40)
+        with mock.patch.object(findings_module, "EVIDENCE_SLOW_BYTES", 100):
+            r = self.copy("--from", "api/hurl/1/log.txt", "--surface", "api", "--name", "big.log")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("masking", r.stderr)
+        self.assertIn("a while", r.stderr)
+        json.loads(r.stdout)                                                           # stdout stays the one JSON document
+        quiet = self.copy("--from", "api/hurl/1/log.txt", "--surface", "api", "--name", "small.log")
+        self.assertEqual(quiet.returncode, 0, quiet.stderr)
+        self.assertNotIn("masking", quiet.stderr)                                       # at the default threshold a 440-byte log is quick
 
     def test_evidence_refuses_a_link_in_the_evidence_folder(self):
         self.source()

@@ -167,7 +167,9 @@ there. Field lists of the guard's events: [guard-contract](../../qa-guard/refere
 
 `surface`, `model`, `tokens`, `count` (non-negative integers), `usd` and `eur` (not negative) and `detail`
 (a JSON object) are stored when given. Tokens count against the budget per run and per surface; actions
-are the `action.start` entries plus the `count` of `actions` entries. A stage entry with its cost looks
+are the `action.start` entries plus the `count` of `actions` entries. A run or a surface whose entries carry no
+tokens is unmeasured, not zero: `state.py budget` prints `tokens: null` with `tokens_measured: false` for it, as
+`modes.md` says. A stage entry with its cost looks
 like this:
 
 ```json
