@@ -274,6 +274,8 @@ the scan was whenever you report a clean one. `static_scan.py plan` marks a scan
 line to ask the human first: the database download goes to the internet. A mobsfscan run over a folder of the run (`--src`) is kept as `mobsfscan-<n>.sarif`
 next to the first report (the row's `evidence_file`), so both become candidates.
 
+A ZAP scan that found no page is not a clean one either. Each URL-finding job of the plan (the spider, the OpenAPI import, the AJAX spider) carries a statistic test with `onFail: warn`; when every one of them added no URL, standard error says `zap: the spider found no page and no import added a URL: only the start URL was scanned; a run with no finding is not a pass`, next to the `not complete` warning (the exit code stays 0; ZAP's own exit is 2, a plan warning, which `plan_notes` lists). Give the scan a start URL that links somewhere, or an OpenAPI file, before reading a run with no finding as a pass. A plan with a GraphQL import never says it (that import has no statistic), and neither does a log that says the in-memory statistics were not initialised.
+
 A scanner's own exit code is in the ledger note (`exit`); most tools exit 1 when they found something. An exit outside 0 and 1
 (a crash, a timeout, a container the engine refused) or a missing report file makes the note `"status": "failed"` with the masked
 reason in `error`: the report shows `failed, exit N`, the scan counts as not run, and nothing of it is kept as evidence. A failed

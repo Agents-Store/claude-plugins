@@ -45,7 +45,12 @@ A scan that a time cap ended is not complete: the printed JSON has `complete` (`
 (the phases that used 95 % of their cap or whose job was stopped, with the minutes they used and their cap), `phases_timed` and, in full mode, `active_scan`
 (`given_minutes`, `used_minutes`, `stopped_on_time`: true when the scan stayed within its cap plus a minute, also when it finished early, false only when ZAP ran past the cap),
 all read from the log's `Job <name> finished, time taken:` lines; the same is kept in `scan-status.json` of
-the run's folder for `dast_import.py candidates`, and a cut phase is a line on standard error. The exit code stays 0. A refused second heavy scanner (the run's
+the run's folder for `dast_import.py candidates`, and a cut phase is a line on standard error. The exit code stays 0.
+
+A scan that found no page is not a clean one either: the spider, the OpenAPI import and the AJAX spider each carry a statistic test (`type: stats`,
+`onFail: warn`, `>= 1` on the statistic ZAP documents for the job), and when every one of them failed, standard error says `zap: the spider found no page and no
+import added a URL: only the start URL was scanned; a run with no finding is not a pass` (`found_no_page`; a plan with a GraphQL import, which has no statistic,
+and a log that says the in-memory statistics were not initialised never say it). ZAP's own exit is then 2 (a plan warning); the wrapper's stays 0. A refused second heavy scanner (the run's
 scanner lock) leaves no new numbered folder.
 
 Exit codes: 0 the run finished (its own exit code is in the printed JSON), 2 usage, 4 the target has no route or the image is
@@ -130,6 +135,11 @@ PASSIVE_RULES = (2, 3, 10003, 10009, 10010, 10011, 10015, 10017, 10019, 10020, 1
                  10030, 10031, 10032, 10033, 10034, 10035, 10036, 10037, 10038, 10039, 10040, 10041, 10042, 10043, 10044, 10049, 10050,
                  10052, 10054, 10055, 10056, 10057, 10061, 10062, 10063, 10096, 10097, 10098, 10099, 10103, 10105, 10108, 10109, 10110,
                  10111, 10112, 10113, 10115, 10116, 10202, 20020, 90001, 90002, 90003, 90004, 90011, 90022, 90030, 90033)
+# job type -> (the words of its test's name, the documented statistic of the URLs the job added); the AF's graphql job has none, so it has no test
+URL_STATISTICS = {"spider": ("spider", "automation.spider.urls.added"), "openapi": ("openapi", "openapi.urls.added"),
+                  "spiderAjax": ("ajax spider", "spiderAjax.urls.added")}
+_URLS_FAILED_RE = re.compile(r"^\s*Job (spider|openapi|spiderAjax) test of type stats failed: deep-qa [a-z ]+ added a url \[0 < 1\]\s*$", re.M | re.ASCII)
+_STATS_OFF_RE = re.compile(r"in memory stats haven't been initialised", re.I)
 PHASES = (("spider", "spider"), ("spiderAjax", "ajax"), ("passiveScan-wait", "passive"), ("activeScan", "active"))   # job name, key of `budget`
 
 
@@ -201,10 +211,22 @@ def pacing(rate: Pace) -> Tuple[int, int]:
     return threads, -(-threads * 60000 // rate.per_minute)
 
 
-def _job(out: "_Out", kind: str, parameters: Mapping[str, object]) -> None:
+def _job(out: "_Out", kind: str, parameters: Mapping[str, object], tests: Sequence[Mapping[str, object]] = ()) -> None:
     out.add(1, "- type: %s" % _scalar(kind))
     out.add(2, "parameters:")
     out.mapping(3, parameters)
+    if tests:
+        out.add(2, "tests:")
+        for test in tests:
+            out.mapping(3, test, first_dash=True)
+
+
+def _urls_test(job_kind: str) -> Dict[str, object]:
+    """The statistic test of a URL-finding job (the Automation Framework's job tests, `type: stats`): it fails, as a plan warning, when the job added no
+    URL. The statistic is the one ZAP documents for the job (the internal statistics list); the count is the job's own (the test reads the change
+    since the job started). `onFail: warn` makes the failure a plan warning, which ZAP prints as `Job <job> test of type stats failed: <name> [0 < 1]`."""
+    kind, statistic = URL_STATISTICS[job_kind]
+    return {"name": "deep-qa %s added a url" % kind, "type": "stats", "statistic": statistic, "operator": ">=", "value": 1, "onFail": "warn"}
 
 
 def _plan_env(out: "_Out", urls: Sequence[str], *, auth: bool, proxy: Optional[str], plan_seconds: int) -> None:
@@ -258,7 +280,7 @@ def plan_yaml(targets: Sequence[str], *, mode: str, openapi: Optional[str], grap
     full = mode == "full"
     out = _Out()
     _plan_env(out, urls, auth=auth, proxy=proxy, plan_seconds=caps["plan_seconds"])
-    job = lambda kind, parameters: _job(out, kind, parameters)
+    job = lambda kind, parameters, tests=(): _job(out, kind, parameters, tests)
 
     if openapi is not None:
         if isinstance(openapi, str) and openapi.startswith("/"):
@@ -267,14 +289,14 @@ def plan_yaml(targets: Sequence[str], *, mode: str, openapi: Optional[str], grap
             where = {"apiFile": openapi}
         else:
             where = {"apiUrl": _same_origin(openapi, urls[0], "the OpenAPI URL")}
-        job("openapi", {**where, "targetUrl": urls[0], "context": CONTEXT})        # never the spec's own `servers`
+        job("openapi", {**where, "targetUrl": urls[0], "context": CONTEXT}, tests=[_urls_test("openapi")])       # never the spec's own `servers`
     if graphql is not None:
         job("graphql", {"endpoint": _same_origin(graphql, urls[0], "the GraphQL endpoint"), "context": CONTEXT})
     job("spider", {"context": CONTEXT, "maxDuration": caps["spider"], "maxDepth": 5, "threadCount": spider_threads,
-                   "parseRobotsTxt": True, "parseSitemapXml": True, "processForm": True, "postForm": full})
+                   "parseRobotsTxt": True, "parseSitemapXml": True, "processForm": True, "postForm": full}, tests=[_urls_test("spider")])
     if ajax:
         job("spiderAjax", {"context": CONTEXT, "maxDuration": caps["ajax"], "numberOfBrowsers": 1, "inScopeOnly": True,
-                           "browserId": "firefox-headless"})
+                           "browserId": "firefox-headless"}, tests=[_urls_test("spiderAjax")])
     job("passiveScan-wait", {"maxDuration": caps["passive"]})
     if full:
         job("activeScan", _active_parameters(rate, caps["active"]))
@@ -435,6 +457,22 @@ def _say_cut(state: Mapping[str, object]) -> None:
         cmdkit.warn("zap: the scan is %s (%s): a run with no finding is not a pass" % ("not complete" if state["complete"] is False else "not verified as complete", state["unverified"]))
 
 
+def found_no_page(log: str, *, openapi: bool, graphql: bool, ajax: bool) -> bool:
+    """True when the run's log says that every job of the plan that finds URLs (the spider, the OpenAPI import, the AJAX spider) added none: each of their
+    tests failed. Only a failed test says it (the test is what counts the URLs), so a log without those lines, a plan with a GraphQL import (which has no
+    statistic: it may have added pages) and a log that says the statistics were not initialised (a count of 0 is then not a count) all say False."""
+    if graphql or _STATS_OFF_RE.search(log):
+        return False
+    failed = set(_URLS_FAILED_RE.findall(log))
+    wanted = {"spider"} | ({"openapi"} if openapi else set()) | ({"spiderAjax"} if ajax else set())
+    return wanted <= failed
+
+
+def _say_no_page(log: str, *, openapi: bool, graphql: bool, ajax: bool) -> None:
+    if found_no_page(log, openapi=openapi, graphql=graphql, ajax=ajax):
+        cmdkit.warn("zap: the spider found no page and no import added a URL: only the start URL was scanned; a run with no finding is not a pass")
+
+
 # ---------------------------------------------------------------- state, scope and the route
 
 def _per_second(rate: Pace) -> str:
@@ -565,6 +603,7 @@ def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     fold_report(state, folder, code)
     write_json_atomic(folder / STATUS_FILE, {"schema": STATUS_SCHEMA, **state})
     _say_cut(state)
+    _say_no_page("%s\n%s" % (out, err), openapi=openapi is not None, graphql=graphql is not None, ajax=args.ajax)
     return scanrun.finish(
         root, args.run, tool=ZAP_TOOL, label="ZAP", surface=SURFACE, folder=folder, code=code, out=out, err=err, seconds=seconds,
         ok_codes=PLAN_EXIT_CODES, count=lambda: dast_import.count_results(ZAP_TOOL, folder),

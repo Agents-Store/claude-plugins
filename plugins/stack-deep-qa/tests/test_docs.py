@@ -2134,6 +2134,17 @@ class P5DynDocs(unittest.TestCase):                                            #
             self.assertIn(needle, reference)
         self.assertIn("1 `hurl` ran and wrote its", (PLUGIN / "skills/api-qa/scripts/api_cmd.py").read_text(encoding="utf-8"))
 
+    def test_the_security_skill_documents_the_no_page_warning_next_to_the_not_complete_one(self):          # D3
+        skill = flat(PLUGIN / "skills/security-qa/SKILL.md")
+        warning = "zap: the spider found no page and no import added a URL: only the start URL was scanned; a run with no finding is not a pass"
+        self.assertIn(warning, skill)
+        self.assertIn("A ZAP scan that found no page is not a clean one either", skill)
+        self.assertLess(skill.index("A refused second heavy scanner leaves no new numbered folder behind"), skill.index(warning))   # next to the cut-short paragraph
+        self.assertIn(warning, (PLUGIN / "skills/security-qa/scripts/zap_cmd.py").read_text(encoding="utf-8"))   # the text the script prints
+        reference = flat(PLUGIN / "skills/security-qa/references/zap.md")
+        for needle in ("`automation.spider.urls.added`", "`openapi.urls.added`", "`spiderAjax.urls.added`", "the GraphQL job has no statistic"):
+            self.assertIn(needle, reference)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -225,6 +225,33 @@ class Plan(unittest.TestCase):
 
 
 
+class SpiderStatistic(unittest.TestCase):
+    """plan 6 pilot fix D3: a job test on the documented statistic of each URL-finding job, `onFail: warn`, so a scan that found no page says so."""
+
+    def y(self, **kw):
+        args = dict(targets=["http://shop.example.test/"], mode="full", openapi=None, graphql=None, rate=R5, auth=False, proxy=None)
+        args.update(kw)
+        return zap_cmd.plan_yaml(**args)
+
+    def test_the_spider_has_the_documented_statistic_test(self):
+        (job,) = jobs(self.y(), "spider")
+        self.assertEqual(job["tests"], [{"name": "deep-qa spider added a url", "type": "stats", "statistic": "automation.spider.urls.added",
+                                         "operator": ">=", "value": 1, "onFail": "warn"}])
+
+    def test_an_openapi_import_and_the_ajax_spider_have_theirs_and_nothing_else_has(self):
+        y = self.y(openapi="/spec/openapi.json", ajax=True)
+        self.assertEqual([t["statistic"] for t in jobs(y, "openapi")[0]["tests"]], ["openapi.urls.added"])
+        self.assertEqual([t["statistic"] for t in jobs(y, "spiderAjax")[0]["tests"]], ["spiderAjax.urls.added"])
+        for kind in ("passiveScan-wait", "activeScan", "report"):
+            for job in jobs(y, kind):
+                self.assertNotIn("tests", job, kind)
+        self.assertNotIn("tests", jobs(self.y(graphql="http://shop.example.test/graphql"), "graphql")[0])
+
+    def test_the_replay_plan_has_no_statistic_test(self):
+        text = zap_cmd.replay_plan_yaml("http://shop.example.test/a?x=1", "40012", rate=R5, auth=False, proxy=None, minutes=3)
+        self.assertNotIn("tests:", text)
+
+
 class ReplayPlan(unittest.TestCase):
     """The plan of a replay: one URL, one rule (the plugin of the candidate), nothing else."""
     URL = "http://shop.example.test/rest/products/search?q=apple&lang=en"
@@ -768,6 +795,42 @@ class Zap(unittest.TestCase):
         summary = self.last_summary(out)
         self.assertEqual((rc, summary["complete"], summary["cut_by"], summary["cut"]), (0, True, None, []))
         self.assertNotIn("not complete", err.getvalue())
+
+    # ---- a scan that found no page is not a clean one (plan 6 pilot fix D3)
+
+    NO_PAGES = "zap: the spider found no page and no import added a URL: only the start URL was scanned; a run with no finding is not a pass"
+
+    def warnings_of(self, log, *extra):
+        self.report = json.dumps({"site": []})
+        self.out_text = (FIXTURES / log).read_text()
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            rc, out = self.main(*self.zap(*extra))
+        self.assertEqual(rc, 0)
+        return err.getvalue()
+
+    def test_a_scan_whose_spider_added_no_url_says_so(self):
+        text = self.warnings_of("log-no-pages.txt")
+        self.assertIn(self.NO_PAGES, text)
+        self.assertEqual(text.count("only the start URL was scanned"), 1)
+
+    def test_a_scan_with_an_import_that_added_nothing_either_says_so(self):
+        self.assertIn(self.NO_PAGES, self.warnings_of("log-no-pages-openapi.txt", "--openapi", "openapi.json"))
+
+    def test_a_scan_whose_spider_found_pages_does_not(self):
+        self.assertNotIn("only the start URL", self.warnings_of("log-pages-found.txt"))
+
+    def test_an_import_that_added_a_url_is_a_page_found(self):
+        self.assertNotIn("only the start URL", self.warnings_of("log-spider-empty-import-found.txt", "--openapi", "openapi.json"))
+
+    def test_a_graphql_import_has_no_statistic_so_the_spider_alone_does_not_decide(self):
+        self.assertNotIn("only the start URL", self.warnings_of("log-no-pages.txt", "--graphql", BASE + "/graphql"))
+
+    def test_statistics_that_were_not_initialised_say_nothing(self):                 # a stat of 0 then is not a count
+        self.assertNotIn("only the start URL", self.warnings_of("log-no-pages-stats-off.txt"))
+
+    def test_a_run_whose_log_has_no_statistic_line_says_nothing(self):
+        self.assertNotIn("only the start URL", self.warnings_of("log-finished-early.txt"))
 
     def test_a_phase_whose_log_says_it_was_stopped_is_cut_whatever_its_time(self):
         self.out_text = (FIXTURES / "log-active-stopped.txt").read_text()               # 20 of 21 minutes is under 95 percent: the log says stopped
