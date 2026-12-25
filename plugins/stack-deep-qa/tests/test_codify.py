@@ -2498,6 +2498,20 @@ class McpServerLookup(unittest.TestCase):
                             "other call": "def make():\n    return OtherThing('x')\n", "broken": "def make(:\n"}.items():
             self.assertEqual((label, self.scan({"m.py": body})), (label, ([], [])))
 
+    def test_a_function_that_builds_a_server_and_runs_it_instead_of_returning_it_is_not_a_factory(self):             # review round 1, finding 1
+        runs = {"main runs a FastMCP": "def main():\n    s = FastMCP('x')\n    s.run()\n", "run starts a uvicorn Server": "import uvicorn\n\ndef run():\n    s = uvicorn.Server(c)\n    s.run()\n",
+                "run inline": "def main():\n    FastMCP('x').run()\n", "bare return": "def main():\n    s = FastMCP('x')\n    s.run()\n    return\n",
+                "returns another name": "def main():\n    s = FastMCP('x')\n    other = 1\n    s.run()\n    return other\n", "returns None": "def main():\n    s = FastMCP('x')\n    return None\n",
+                "annotated none": "def main() -> None:\n    s = FastMCP('x')\n    s.run()\n"}
+        for label, body in runs.items():
+            self.assertEqual((label, self.scan({"m.py": body})), (label, ([], [])))
+            self.assertIsNone(self.find({"m.py": body}), label)
+        self.assertEqual(self.find({"m.py": "def make():\n    s = FastMCP('x')\n    s.run()\n", "n.py": "mcp = FastMCP('a')\n"})["server"], "n:mcp")      # the runner does not make the object ambiguous
+
+    def test_a_function_that_returns_the_server_it_built_is_a_factory_even_when_it_also_registers_tools(self):
+        body = "def make():\n    s = FastMCP('x')\n    s.add_tool(1)\n    if s:\n        return s\n    return s\n"
+        self.assertEqual(self.find({"m.py": body})["server"], "m:make()")
+
     def test_a_test_or_a_virtual_environment_folder_is_not_searched_for_a_factory(self):
         self.assertIsNone(self.find({"tests/conftest.py": self.FACTORY, ".venv/lib/x.py": self.FACTORY, "node_modules/p/y.py": self.FACTORY}))
 
@@ -2537,6 +2551,26 @@ class McpServerLookup(unittest.TestCase):
         outcome = case.run_tests(set(), server="demo_srv:build()")
         self.assertEqual({v for v in outcome.values()}, {"pass"}, outcome)
         self.assertEqual(len(outcome), 3)                                                                              # the snapshot, the plain call and the wrong-typed call: no finding was confirmed here
+
+    def test_the_resource_limits_test_asks_the_server_it_sent_the_oversized_value_to_not_a_freshly_built_one(self):   # review round 1, finding 2
+        case = GeneratedPython("test_a_safe_server_passes_every_generated_test")
+        case.addCleanup = self.addCleanup
+        case.setUp()
+        confirmed = McpCodify("test_codify_says_unsupported_for_a_go_server_and_writes_nothing")
+        confirmed.setUp()
+        confirmed.addCleanup = self.addCleanup
+        confirmed.project(McpCodify.PYTHON)
+        confirmed.confirm(*GeneratedPython.CONFIRMED)
+        codify.plan(confirmed.root, RUN)
+        text = (confirmed.run_dir / "mcp/codify/test_mcp_demo_server.py").read_text()
+        case.generated.write_text(text)
+        stub = case.folder / "demo_srv.py"
+        stub.write_text(stub.read_text() + "\n\nBUILT = []\n\n\ndef build():\n    BUILT.append(1)\n    return Server()\n")
+        outcome = case.run_tests({"dies"}, server="demo_srv:build()")                     # each build is a new server: the first dies on the oversized value, the second is healthy
+        self.assertEqual(outcome["test_fetch_url_url_resource_limits"], "fail", outcome)
+        self.assertEqual(sorted(name for name, result in outcome.items() if result != "pass"), ["test_fetch_url_url_resource_limits"], outcome)
+        outcome = case.run_tests(set(), server="demo_srv:build()")                        # a healthy server built by a factory passes
+        self.assertEqual({v for v in outcome.values()}, {"pass"}, outcome)
 
     def test_an_explicit_server_wins_over_the_search_and_is_written_into_the_file(self):                             # M2
         helper = self.helper()

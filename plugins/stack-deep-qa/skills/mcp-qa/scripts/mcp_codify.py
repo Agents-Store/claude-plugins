@@ -151,12 +151,22 @@ def _own_nodes(function: ast.FunctionDef) -> Iterator[ast.AST]:
 
 
 def _builds_server(function: ast.FunctionDef) -> bool:
-    """True when the function's body assigns or returns `FastMCP(...)`, `MCPServer(...)` or `Server(...)`, or its return annotation names one of them."""
+    """True when the function returns a server: its return annotation names `FastMCP`, `MCPServer` or `Server`, or a `return` with a value gives `FastMCP(...)` (and so on) or a name the body bound to such a call.
+    A function that builds a server and does not return it (`def main(): s = FastMCP('x'); s.run()`) runs it, and is not a factory."""
     if _type_name(function.returns) in SERVER_TYPES:
         return True
-    for node in _own_nodes(function):
-        value = node.value if isinstance(node, (ast.Assign, ast.AnnAssign, ast.Return)) else None
+    own = list(_own_nodes(function))
+    bound = set()
+    for node in own:
+        value = node.value if isinstance(node, (ast.Assign, ast.AnnAssign)) else None
         if isinstance(value, ast.Call) and _type_name(value.func) in SERVER_TYPES:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            bound.update(t.id for t in targets if isinstance(t, ast.Name))
+    for node in own:
+        value = node.value if isinstance(node, ast.Return) else None
+        if isinstance(value, ast.Call) and _type_name(value.func) in SERVER_TYPES:
+            return True
+        if isinstance(value, ast.Name) and value.id in bound:
             return True
     return False
 
@@ -360,6 +370,7 @@ _LEAK = re.compile(r"Trace" r"back \\(most recent|\\bat \\S+ \\(.+:\\d+|(?<![\\w
 
 
 def _server():
+    """A new server: a factory builds a new one at every call, so a test that needs one server for several steps builds it once and hands it on."""
     if not SERVER:
         pytest.fail("deep-qa found no server object for this test, so nothing was tested: %(advice)s", pytrace=False)
     module, _, attribute = SERVER.partition(":")
@@ -368,8 +379,8 @@ def _server():
     return server() if call else server
 
 
-def _open():
-    return Client(_server())
+def _open(server=None):
+    return Client(_server() if server is None else server)
 
 
 def _digest(tool):
@@ -378,15 +389,15 @@ def _digest(tool):
     return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
-async def _listed():
-    async with _open() as client:
+async def _listed(server=None):
+    async with _open(server) as client:
         listed = await client.list_tools()
     return getattr(listed, "tools", listed)
 
 
-async def _call(name, arguments):
+async def _call(name, arguments, server=None):
     """(refused, text): refused is an exception of the SDK or a result flagged as an error; text is what the server said."""
-    async with _open() as client:
+    async with _open(server) as client:
         try:
             result = await client.call_tool(name, arguments)
         except Exception as exc:
@@ -497,9 +508,10 @@ async def test_%(slug)s_ssrf():
     "resource-limits": '''
 # (c) %(tool)s.%(param)s: an oversized value is refused and the server stays alive
 async def test_%(slug)s_resource_limits():
-    await _call(%(tool_literal)s, dict(CALLS[%(tool_literal)s]["valid"], **{%(param_literal)s: "a" * 50000}))
+    server = _server()      # the same server for the oversized call and the listing: a factory would build a second, healthy one
+    await _call(%(tool_literal)s, dict(CALLS[%(tool_literal)s]["valid"], **{%(param_literal)s: "a" * 50000}), server)
     try:
-        alive = bool(await _listed())
+        alive = bool(await _listed(server))
     except Exception:
         alive = False
     assert alive, "the server did not answer after an oversized value"
