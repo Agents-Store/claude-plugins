@@ -1603,7 +1603,7 @@ class ExecOptions(_LoginShellCase):
         self.assertTrue(remote.exec_command(LEASE, str(self.home), ["ls"], False).endswith("; exec -- ls"))
 
     def test_exec_leaves_a_variable_and_a_glob_in_one_word_as_text(self):                       # docs R2: the words a reader is told about in remote.md
-        line = remote.exec_command("L1", "/home/u", ["sh", "-c", "ls $REMOTE_RUN/*.json"], False)
+        line = remote.exec_command(LEASE, str(self.home), ["sh", "-c", "ls $REMOTE_RUN/*.json"], False)
         self.assertTrue(line.endswith("exec -- sh -c 'ls $REMOTE_RUN/*.json'"), line)       # the whole word is in single quotes: the machine's shell expands nothing in it
         tail = line.split("exec -- ", 1)[1]
         self.assertEqual(shlex.split(tail), ["sh", "-c", "ls $REMOTE_RUN/*.json"])

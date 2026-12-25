@@ -274,7 +274,7 @@ since it ran", and the fix is to run `seed` again after `down`. A script reaches
 
 **A one-shot job carries its code inline.** A one-shot service (a schema, a seed) whose code sits in `.deep-qa/env/` cannot be built from there: a build context, a Dockerfile or an additional context that holds the state folder is refused. Put the script in the Compose file instead: an `image:` that has the tools, `entrypoint: ["sh", "-c"]` and the script in `command:` as a YAML block scalar, and `depends_on: {job: {condition: service_completed_successfully}}` on the services that need it. A build context cannot be `.deep-qa/env/` or hold it.
 
-**One origin for two services.** The sandbox has no edge router: each service has its own loopback port, so links between a site at `/` and an app at `/app` leave the page's origin. Add a small proxy service (an image pinned by digest) with the path rules in its configuration, given as a read-only bind mount of a project folder that does not hold `.deep-qa`, point the services' public-URL variables at the proxy's service name, and pin its port (`--pin router:8080=PORT`) as the scope's one origin.
+**One origin for two services.** The sandbox has no edge router: each service has its own loopback port, so links between a site at the root path and an app under a sub-path leave the page's origin. Add a small proxy service (an image pinned by digest) with the path rules in its configuration, given as a read-only bind mount of a project folder that does not hold `.deep-qa`, point the services' public-URL variables at the proxy's service name, and pin its port (`--pin router:8080=PORT`) as the scope's one origin.
 
 Both patterns use documented features only; this plugin's tests do not run them end to end.
 
