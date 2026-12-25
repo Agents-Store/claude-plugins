@@ -29,6 +29,8 @@ A generated file carries these and no other spelling. A production API root (a p
 | aiogram | `from aiogram.client.telegram import TEST` is the real test environment. For a custom root: `TelegramAPIServer(base=f"{root}/bot{{token}}/test/{{method}}", file=f"{root}/file/bot{{token}}/test/{{path}}")` |
 | python-telegram-bot | `ApplicationBuilder().token(t).base_url("https://api.telegram.org/bot{token}/test").base_file_url("https://api.telegram.org/file/bot{token}/test")` (a callable or a `{token}` format since 21.11) |
 
+A bot that builds one of these with a literal root, and reads the root from no setting, cannot be pointed at the relay: see [A bot that cannot be pointed at the relay](telegram-network.md#a-bot-that-cannot-be-pointed-at-the-relay).
+
 **Do not use `TelegramAPIServer.from_base(root)` for the test environment.** In aiogram 3.34.0 it builds `{root}/bot{token}/{method}` and `{root}/file/bot{token}/{path}`: no `/test/`, so it points at the
 production shape of whatever root it is given (ruling PF-16). The generated aiogram file spells `base=` and `file=` out. The root of a generated file is `http://api.example.test`, which never resolves: the
 session answers every call in process.

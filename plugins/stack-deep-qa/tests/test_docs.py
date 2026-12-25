@@ -2105,6 +2105,46 @@ class TelegramCliLaneDocs(unittest.TestCase):                                  #
             self.assertTrue(parses(line), line)
         self.assertIn("`--root` after `scan` still works", flat(self.TG / "references/rules.md"))
 
+    def test_a_bot_that_cannot_be_pointed_at_the_relay_is_a_reported_limit_never_a_pass(self):       # row 5
+        network = flat(self.TG / "references/telegram-network.md")
+        self.assertIn("## A bot that cannot be pointed at the relay", (self.TG / "references/telegram-network.md").read_text(encoding="utf-8"))
+        for needle in ("hard-codes the Bot API root", "not run", "plain http on `tgrelay`", "the plugin edits no project file", "grep -rn \"api.telegram.org\"",
+                       "record mode: not run, the bot hard-codes the Bot API root", "never counts it as passed"):
+            self.assertIn(needle, network)
+        self.assertIn("(references/telegram-network.md#a-bot-that-cannot-be-pointed-at-the-relay)", flat(self.TG / "SKILL.md"))
+        frameworks = flat(self.TG / "references/frameworks.md")
+        self.assertIn("(telegram-network.md#a-bot-that-cannot-be-pointed-at-the-relay)", frameworks)
+        self.assertLess(frameworks.index("| python-telegram-bot | `ApplicationBuilder()"), frameworks.index("cannot be pointed at the relay"))
+
+    def test_the_miniapp_reference_says_how_to_give_the_app_the_fake_token(self):                   # row 6
+        raw = (self.TG / "references/miniapp.md").read_text(encoding="utf-8")
+        text = flat(self.TG / "references/miniapp.md")
+        self.assertIn("## Giving the app the fake token", raw)
+        for needle in ("--env-file", "--compose", "mode 0600", "`${BOT_TOKEN}`", "the project's own file is no longer the default",
+                       "Mini App login: not run, the app cannot take the fake token", "neither a pass nor a finding"):
+            self.assertIn(needle, text)
+        literals = set(re.findall(r"\b\d+:fake-miniapp-token\b", raw))
+        self.assertEqual(literals, {tg_miniapp.FAKE_TOKEN})                                          # the document and the code cannot drift
+        self.assertEqual(tg_miniapp.FAKE_TOKEN, "111111:fake-miniapp-token")
+        self.assertIn("(references/miniapp.md#giving-the-app-the-fake-token)", flat(self.TG / "SKILL.md"))
+        for where, _n, line in documented_commands():
+            if where == "skills/telegram-qa/references/miniapp.md" and "sandbox.py" in line:
+                self.assertTrue(parses(line), line)
+
+    def test_layer_two_needs_active_scan_added_by_the_human_and_the_reserved_headers_are_named(self):    # A2, A3
+        skill = flat(self.TG / "SKILL.md")
+        for needle in ("Layer 2 needs `active-scan` on the bot target and on the URL target", "only the human adds it", "`class-not-allowed`", "never add the class yourself"):
+            self.assertIn(needle, skill)
+        cases = flat(self.TG / "references/security-cases.md")
+        for needle in ("Reserved header names", "Transfer-Encoding", "Content-Type", "Proxy-Authorization", "Only the human adds that class to `scope.yml`; the examples and drafts carry none"):
+            self.assertIn(needle, cases)
+        for name in tg_http.RESERVED_HEADER_NAMES:
+            self.assertIn("`%s`" % name, cases)                                                            # the document and the code cannot drift
+        scope_format = flat(PLUGIN / "skills/qa-guard/references/scope-format.md")
+        self.assertNotRegex(scope_format, r"kind: bot[^\n]{0,200}active-scan")                              # no example gives a bot target a higher class
+        for path in PLUGIN.glob("skills/telegram-qa/**/*.md"):
+            self.assertNotRegex(path.read_text(encoding="utf-8"), r"kind: bot[^\n]*classes: \[[^\]]*active-scan", path)
+
 
 if __name__ == "__main__":
     unittest.main()

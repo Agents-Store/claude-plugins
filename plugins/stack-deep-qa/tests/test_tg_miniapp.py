@@ -15,6 +15,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 import unittest
 from unittest import mock
 from urllib.parse import parse_qsl
@@ -1059,6 +1060,17 @@ class Documentation(unittest.TestCase):
         self.assertTrue(any("write-project" in line for line in found) and any("collect" in line for line in found))
         planted = 'python3 "${CLAUDE_SKILL_DIR}/scripts/tg_miniapp.py" write-project --tool conformance'
         self.assertIn("conformance", {tools._base(w) for w in __import__("shlex").split(line_re.match(planted).group(1))})
+
+    def test_the_sandbox_env_file_takes_the_fake_token_as_the_value_of_bot_token(self):                  # the way the reference gives the app the fake token
+        import sandbox
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "qa-bot.env")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as handle:
+                handle.write("BOT_TOKEN=%s\n" % tg_miniapp.FAKE_TOKEN)
+            self.assertEqual(sandbox.read_env_file(path, warn_short=False), {"BOT_TOKEN": tg_miniapp.FAKE_TOKEN})
+            self.assertIsNone(sandbox._env_file_refusal("BOT_TOKEN"))
+        self.assertIsNotNone(sandbox._env_file_refusal("COMPOSE_FILE"))                                      # a name the Compose environment owns is the one thing it refuses
 
     def test_the_assets_carry_no_host_token_or_real_account(self):
         for path in sorted(ASSETS.iterdir()) + [PLUGIN / "skills/telegram-qa/scripts/tg_miniapp.py", REFERENCES / "miniapp.md"]:

@@ -13,6 +13,16 @@ can reach the test data centres: the test DCs are closed to new accounts (2026-1
 
 `HTTP_PORT` and `SOCKS_PORT` are named constants of `tg_relay.py` (and defaults of `relay_server.py`; a test keeps the two equal).
 
+## A bot that cannot be pointed at the relay
+
+The bot must read its Bot API root from a setting of its own (the table of options in [frameworks](frameworks.md) lists the option of each framework), because the relay's override file sets exactly one variable of the
+bot's Compose service and nothing else. A bot that hard-codes the Bot API root (an `api.telegram.org` literal with no setting, or a root read from no variable) never reaches the relay: the relay is plain http on `tgrelay`
+and judges only the test path `/bot<id>:<token>/test/<method>`, so the bot's calls go to the real host, or fail, and the relay records nothing. Making the root a setting is a change of the project, and the project's
+owner makes it: the plugin edits no project file. A search the caller can do first: `grep -rn "api.telegram.org"` over the bot's source finds a literal root.
+
+Until then only the offline layers run: the code rules (R1 to R7), the seam cases, the Mini App initData cases and the `tg_http.py` cases that go to the app's own URL. The report of the run must name the layer that did
+not run ("record mode: not run, the bot hard-codes the Bot API root") and never counts it as passed: a run in which the network layer did not run is not "the Telegram surface was tested".
+
 ## The commands
 
 ```bash
