@@ -254,9 +254,9 @@ class Import(unittest.TestCase):
         stored = {f["signature"]: f for f in (json.loads(line) for line in (self.run_dir / "findings.jsonl").read_text().splitlines())}
         rated = stored[first["signature"]]
         self.assertEqual(rated["severity"], other)
-        self.assertEqual(rated["steps"], ["Rated by the triage decision: severity %s, was %s." % (other, first["severity"])])
+        self.assertEqual(rated["steps"], ["Rated by the triage decision: severity %s, was %s." % (other, first["severity"]), "Triage reason: a policy finding, not a hole"])
         self.assertEqual(stored[second["signature"]]["severity"], second["severity"])           # no severity: the scanner's own
-        self.assertNotIn("steps", stored[second["signature"]])
+        self.assertEqual(stored[second["signature"]]["steps"], ["Triage reason: ticket exists"])                        # no rating step, only the reason
         triage = json.loads((self.run_dir / "triage.json").read_text())["decisions"]
         self.assertEqual((triage[first["id"]]["severity"], "severity" in triage[second["id"]]), (other, False))
 
