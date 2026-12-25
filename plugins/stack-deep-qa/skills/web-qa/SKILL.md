@@ -133,8 +133,8 @@ A spec follows these rules; `pw_project.py test` refuses a spec that breaks the 
   needs, `import { readFileSync } from 'node:fs'`.
 - **The scan is a lint, not a boundary.** It catches honest mistakes. A spec runs as Node on the controller host, and a name built at
   run time is not seen. The plugin limits what that Node reads: the spec gets only an allow-listed environment (`PATH`, its own `HOME`
-  under the run, `LANG`, `LC_ALL`, `TZ`, `PLAYWRIGHT_BROWSERS_PATH`, the `DEEP_QA_*` names, and the `${VAR}` names of the scope's roles
-  and the flow's steps), never the rest of the controller's. `test` also refuses a project whose `playwright.config.ts`,
+  under the run, `LANG`, `LC_ALL`, `TZ`, `PLAYWRIGHT_BROWSERS_PATH`, the four `DEEP_QA_*` names a spec reads, the `DEEP_QA_DATA_*` hand-over names, and the `${VAR}` names of the confirmed scope's roles;
+  never a name only a flow's steps carry, never the rest of the controller's). `test` also refuses a project whose `playwright.config.ts`,
   `deep-qa-fixture.ts`, `policy.ts` or `package.json` differ from the plugin's copies, or that holds a file outside `specs/`,
   `results/`, `test-results/` and `heal/` (`init` restores the copies). A target you do not trust is not tested from this host: use a
   session on a rented Docker host ([remote](../deep-qa/references/remote.md)). Details: [flows-and-specs](references/flows-and-specs.md).

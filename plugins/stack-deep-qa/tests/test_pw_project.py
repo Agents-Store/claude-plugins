@@ -569,10 +569,10 @@ class TestCommand(ProjectCase):
 
     def test_the_environment_of_the_call_reaches_the_spec(self):                                         # W16: a spec reads an id with process.env.NAME
         self.write_flow("observe")
-        with mock.patch.dict(os.environ, {"DEEP_QA_DEMO_ORDER_ID": "ord-1001", "DEEP_QA_ACTION_TIMEOUT_MS": "25000"}):
+        with mock.patch.dict(os.environ, {"DEEP_QA_DATA_ORDER_ID": "ord-1001", "DEEP_QA_ACTION_TIMEOUT_MS": "25000"}):
             self.run_cli("test", "--run", RUN, "--flow", "checkout", "--attempts", "1")
         env = self.calls[0][1]
-        self.assertEqual((env["DEEP_QA_DEMO_ORDER_ID"], env["DEEP_QA_ACTION_TIMEOUT_MS"]), ("ord-1001", "25000"))
+        self.assertEqual((env["DEEP_QA_DATA_ORDER_ID"], env["DEEP_QA_ACTION_TIMEOUT_MS"]), ("ord-1001", "25000"))
 
     def test_the_docs_say_what_the_timeouts_are_and_how_the_attempts_are_numbered(self):                  # W7, W8, W9, A8, A9, W10, W11
         refs = (PLUGIN / "skills/web-qa/references/flows-and-specs.md").read_text()
@@ -936,7 +936,7 @@ class SpecEnvironment(ProjectCase):                                             
         self.write_flow("observe")
         path = self.root / ".deep-qa/runs" / RUN / "flows.json"
         doc = json.loads(path.read_text())
-        doc["flows"][0]["steps"] = [{"node": "n1", "action": "open", "data": {"order": "${QA_DEMO_ORDER}"}}]
+        doc["flows"][0]["steps"] = [{"node": "n1", "action": "open", "data": {"order": "${QA_STEP_ONLY_CANARY}", "again": "${SCW_SECRET_KEY}"}}]
         path.write_text(json.dumps(doc))
         secrets_scrub.clear_cache()
         self.addCleanup(secrets_scrub.clear_cache)
@@ -944,8 +944,11 @@ class SpecEnvironment(ProjectCase):                                             
     def spec_env(self, **extra):
         planted = {"CANARY_CONTROLLER_SECRET": "canary-1", "SCW_SECRET_KEY": "canary-2", "INFISICAL_TOKEN": "canary-3",
                    "AWS_SECRET_ACCESS_KEY": "canary-4", "QA_UNRELATED_PASSWORD": "canary-5",
-                   "QA_DEMO_EMAIL": "jane@example.com", "QA_DEMO_PASSWORD": "Sh0p-demo-pass", "QA_DEMO_ORDER": "ord-1001",
-                   "DEEP_QA_DEMO_ORDER_ID": "ord-1001", "DEEP_QA_LEASE_SSH_KEY": "canary-6", "DEEP_QA_KVM_SSH": "canary-7",
+                   "QA_DEMO_EMAIL": "jane@example.com", "QA_DEMO_PASSWORD": "Sh0p-demo-pass", "QA_STEP_ONLY_CANARY": "canary-8",
+                   "DEEP_QA_DATA_ORDER_ID": "ord-1001", "DEEP_QA_LEASE_SSH_KEY": "canary-6", "DEEP_QA_KVM_SSH": "canary-7",
+                   "DEEP_QA_MAC_SUDO_PASSWORD": "canary-9", "DEEP_QA_SSH_KEY": "canary-10", "DEEP_QA_MAC_SSH": "canary-11",
+                   "DEEP_QA_KVM_SUDO_PASSWORD": "canary-12", "DEEP_QA_FUTURE_SECRET": "canary-13", "DEEP_QA_TOOLS_DIR": "canary-14",
+                   "DEEP_QA_ACTION_TIMEOUT_MS": "25000", "DEEP_QA_MAIL_LINK_FILE": "links/verify.txt",
                    "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "TZ": "UTC", "HOME": "/controller-home", **extra}
         with mock.patch.dict(os.environ, planted):
             with mock.patch.object(pw_project, "RUNNER", self.fake), mock.patch.dict(os.environ, self.env), \
@@ -956,14 +959,33 @@ class SpecEnvironment(ProjectCase):                                             
     def test_a_canary_variable_of_the_controller_is_absent_from_the_spec_environment(self):
         env = self.spec_env()
         for name in ("CANARY_CONTROLLER_SECRET", "SCW_SECRET_KEY", "INFISICAL_TOKEN", "AWS_SECRET_ACCESS_KEY", "QA_UNRELATED_PASSWORD",
-                     "DEEP_QA_LEASE_SSH_KEY", "DEEP_QA_KVM_SSH"):
+                     "DEEP_QA_LEASE_SSH_KEY", "DEEP_QA_KVM_SSH", "DEEP_QA_MAC_SUDO_PASSWORD", "DEEP_QA_SSH_KEY", "DEEP_QA_MAC_SSH",
+                     "DEEP_QA_KVM_SUDO_PASSWORD", "DEEP_QA_FUTURE_SECRET", "DEEP_QA_TOOLS_DIR"):
             self.assertTrue(name not in env, name)                       # never assertNotIn(name, env): a failure would print the environment
         self.assertFalse("canary" in " ".join(env.values()))
 
-    def test_the_names_the_scope_roles_and_the_flow_reference_and_the_deep_qa_names_reach_the_spec(self):
+    def test_a_name_only_a_flow_step_carries_never_reaches_the_spec(self):          # round 1, finding 1: the agent writes the flows
         env = self.spec_env()
-        self.assertEqual((env["QA_DEMO_EMAIL"], env["QA_DEMO_PASSWORD"], env["QA_DEMO_ORDER"]), ("jane@example.com", "Sh0p-demo-pass", "ord-1001"))
-        self.assertEqual(env["DEEP_QA_DEMO_ORDER_ID"], "ord-1001")
+        self.assertTrue("QA_STEP_ONLY_CANARY" not in env)                      # a `${NAME}` in step data adds nothing to the allow-list
+        self.assertTrue("SCW_SECRET_KEY" not in env)
+        self.assertEqual(sorted(pw_project.referenced_names(self.root)), ["QA_DEMO_EMAIL", "QA_DEMO_PASSWORD"])
+
+    def test_a_step_name_the_scope_also_references_still_reaches_the_spec(self):
+        scope = self.root / ".deep-qa/scope.yml"
+        scope.write_text(scope.read_text() + "    note: ${QA_STEP_ONLY_CANARY}\n")
+        self.assertEqual(self.spec_env()["QA_STEP_ONLY_CANARY"], "canary-8")
+
+    def test_the_deep_qa_names_a_spec_reads_and_the_hand_over_names_reach_the_spec(self):   # round 1, finding 2: an allow-list
+        env = self.spec_env()
+        self.assertEqual((env["DEEP_QA_ACTION_TIMEOUT_MS"], env["DEEP_QA_MAIL_LINK_FILE"]), ("25000", "links/verify.txt"))
+        self.assertEqual(env["DEEP_QA_DATA_ORDER_ID"], "ord-1001")
+        self.assertEqual(sorted(name for name in env if name.startswith("DEEP_QA_")),
+                         ["DEEP_QA_ACTION_TIMEOUT_MS", "DEEP_QA_BASE_URL", "DEEP_QA_DATA_ORDER_ID", "DEEP_QA_MAIL_LINK_FILE", "DEEP_QA_POLICY"])
+
+    def test_the_names_the_scope_roles_reference_and_the_deep_qa_names_reach_the_spec(self):
+        env = self.spec_env()
+        self.assertEqual((env["QA_DEMO_EMAIL"], env["QA_DEMO_PASSWORD"]), ("jane@example.com", "Sh0p-demo-pass"))
+        self.assertEqual(env["DEEP_QA_DATA_ORDER_ID"], "ord-1001")
         for name in ("DEEP_QA_POLICY", "DEEP_QA_BASE_URL", "PLAYWRIGHT_BROWSERS_PATH", "PLAYWRIGHT_JSON_OUTPUT_FILE", "PATH", "LANG", "LC_ALL", "TZ"):
             self.assertTrue(name in env, name)
 
@@ -976,11 +998,11 @@ class SpecEnvironment(ProjectCase):                                             
 
     def test_a_variable_the_scope_names_but_the_controller_does_not_set_is_simply_absent(self):
         with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("QA_DEMO_ORDER", None)
+            os.environ.pop("QA_DEMO_PASSWORD", None)
             with mock.patch.object(pw_project, "RUNNER", self.fake), mock.patch.dict(os.environ, self.env), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 pw_project.main(["--root", str(self.root), "test", "--run", RUN, "--flow", "checkout", "--attempts", "1"])
-        self.assertTrue("QA_DEMO_ORDER" not in self.calls[0][1])
+        self.assertTrue("QA_DEMO_PASSWORD" not in self.calls[0][1])
 
 
 class ProjectIntegrity(ProjectCase):                                              # final review sec-web-api-security-I3

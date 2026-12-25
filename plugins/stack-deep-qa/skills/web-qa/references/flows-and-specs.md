@@ -40,7 +40,7 @@ spec `pw_project.py test` uses `specs/<flow>.spec.ts`. A spec path that does not
 
 ### What the spec runs as
 
-The scan above is a lint for honest mistakes, not a boundary. A name built at run time (`page['req' + 'uest']`, `globalThis[name]`) is not seen by a scanner that reads code, so a spec that wants to can still start a process, read or write a file or send a request from Node. A spec runs as Node on the controller host, as the user who runs `pw_project.py`, and Playwright loads it in-process. What the plugin does limit is what that Node can read: the spec child gets only `PATH`, a fresh `HOME` under the run's `web/home/`, `LANG`, `LC_ALL`, `TZ`, `PLAYWRIGHT_BROWSERS_PATH`, the `DEEP_QA_*` variables (except `DEEP_QA_LEASE*` and `DEEP_QA_KVM*`) and the variables the scope and the flow's steps reference by `${VAR}`. Nothing else of the controller's environment (cloud keys, tokens, other roles' passwords) reaches it. Before every `test` the scan writes one ledger note on the web surface that lists the SHA-256 of the spec and of every helper it read (`{"spec_files": {"specs/<flow>.spec.ts": "<hex>"}}`), so a later change shows. A target you do not trust (an app of unknown origin, a repository whose text steers the explorer) is not tested from the controller host: run the session on a rented Docker host and test it there ([remote](../../deep-qa/references/remote.md)).
+The scan above is a lint for honest mistakes, not a boundary. A name built at run time (`page['req' + 'uest']`, `globalThis[name]`) is not seen by a scanner that reads code, so a spec that wants to can still start a process, read or write a file or send a request from Node. A spec runs as Node on the controller host, as the user who runs `pw_project.py`, and Playwright loads it in-process. What the plugin does limit is what that Node can read: the spec child gets only `PATH`, a fresh `HOME` under the run's `web/home/`, `LANG`, `LC_ALL`, `TZ`, `PLAYWRIGHT_BROWSERS_PATH`, the four `DEEP_QA_*` names a spec reads (`DEEP_QA_POLICY`, `DEEP_QA_BASE_URL`, `DEEP_QA_ACTION_TIMEOUT_MS`, `DEEP_QA_MAIL_LINK_FILE`), every `DEEP_QA_DATA_*` variable (the one prefix an id or a path is handed over under) and the variables the owner-confirmed `scope.yml` references by `${VAR}`. A name that only a flow's steps carry reaches nothing: the flows are written by the agent, and a name taken from them would let the agent widen what a spec can read. The other `DEEP_QA_*` names of the controller (`DEEP_QA_LEASE*`, `DEEP_QA_KVM_SSH`, `DEEP_QA_MAC_SSH`, `DEEP_QA_MAC_SUDO_PASSWORD`, `DEEP_QA_SSH_KEY`, the role passwords the plugin's own tools read, and any name added later) are withheld. Nothing else of the controller's environment (cloud keys, tokens, other roles' passwords) reaches it. Before every `test` the scan writes one ledger note on the web surface that lists the SHA-256 of the spec and of every helper it read (`{"spec_files": {"specs/<flow>.spec.ts": "<hex>"}}`), so a later change shows. A target you do not trust (an app of unknown origin, a repository whose text steers the explorer) is not tested from the controller host: run the session on a rented Docker host and test it there ([remote](../../deep-qa/references/remote.md)).
 
 ## Roles and credentials
 
@@ -51,7 +51,7 @@ const email = process.env.QA_BUYER_EMAIL!;
 const password = process.env.QA_BUYER_PASSWORD!;
 ```
 
-`pw_project.py test` gives the spec an allow-listed environment (see [What the spec runs as](#what-the-spec-runs-as)): the variables the scope's roles and the flow's steps name as `${VAR}` reach it, so they must be set where the agent runs. Any other variable of the controller is absent from `process.env` in the spec.
+`pw_project.py test` gives the spec an allow-listed environment (see [What the spec runs as](#what-the-spec-runs-as)): the variables the confirmed scope's roles name as `${VAR}` reach it, so they must be set where the agent runs; a `${VAR}` written only in a flow's step data does not. Any other variable of the controller is absent from `process.env` in the spec.
 A spec never prints, attaches or asserts on a credential, and never calls `context.storageState()` or writes a state file:
 it logs in with the form every time, in a helper under `specs/` if several flows need it. Another role is another flow
 (and another context): never reuse one role's session for another.
@@ -98,7 +98,7 @@ test('admin sees the buyer order', async ({ page }) => {
   await page.getByLabel('Email').fill(process.env.QA_ADMIN_EMAIL!);
   await page.getByLabel('Password').fill(process.env.QA_ADMIN_PASSWORD!);
   await page.getByRole('button', { name: 'Sign in' }).click();
-  await page.goto('/admin/orders/' + process.env.DEEP_QA_ORDER_ID!);
+  await page.goto('/admin/orders/' + process.env.DEEP_QA_DATA_ORDER_ID!);
   await expect(page.getByTestId('order-status')).toHaveText('Paid');
 });
 ```
@@ -110,11 +110,11 @@ An anonymous flow or a sweep that visits pages without signing in (the unauthent
 A spec cannot call the API or read another flow's result, so the id of an object that flow A made reaches flow B by the orchestrator. After the buyer flow, read the id it made (from the spec's own `console.log` or an `expect` message in its log, `pw_results.py console`, or the sandbox's seed), then run the next flow with the id in the environment of the call:
 
 ```bash
-export DEEP_QA_ORDER_ID="$ORDER_ID"
+export DEEP_QA_DATA_ORDER_ID="$ORDER_ID"
 python3 "${CLAUDE_SKILL_DIR}/scripts/pw_project.py" --root "$ROOT" test --run "$RUN" --flow admin-orders --attempts 1
 ```
 
-`DEEP_QA_*` variables of the call reach the spec (`pw_project.py test` builds the spec's environment from an allow-list: [What the spec runs as](#what-the-spec-runs-as)), so the spec reads `process.env.DEEP_QA_ORDER_ID`. An id is not a secret, but it belongs to this run: never commit it, and never write it into the spec as a literal that outlives the run. Without the environment, write the literal id into the second spec for this run only.
+`DEEP_QA_DATA_*` variables of the call reach the spec (`pw_project.py test` builds the spec's environment from an allow-list: [What the spec runs as](#what-the-spec-runs-as); any other `DEEP_QA_*` name, such as `DEEP_QA_ORDER_ID`, does not), so the spec reads `process.env.DEEP_QA_DATA_ORDER_ID`. An id is not a secret, but it belongs to this run: never commit it, and never write it into the spec as a literal that outlives the run. Without the environment, write the literal id into the second spec for this run only.
 
 ## One-time codes
 

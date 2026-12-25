@@ -23,8 +23,8 @@ reaches a file, a process or a socket whole (`import * as`, a default import, `r
 `net`, `http`, `https`, `dgram`, `worker_threads`, `vm`). The spec filter given to Playwright is the exact path, anchored. The scan
 skips comments and string text; it is a small scanner, not a parser, and a lint for honest mistakes, not a boundary: a spec runs as Node on
 the controller host. What limits it is its environment, built by `spec_environment` (`PATH`, `LANG`, `LC_ALL`, `TZ`, a fresh `HOME` under
-the run's `web/home/`, `PLAYWRIGHT_BROWSERS_PATH`, the `DEEP_QA_*` names but those of a lease or a KVM host, and the `${VAR}` names the scope
-and the flow's steps reference: nothing else of the controller's), and a target you do not trust belongs on a rented Docker host. Before the scan
+the run's `web/home/`, `PLAYWRIGHT_BROWSERS_PATH`, the `DEEP_QA_*` names a spec reads, the `DEEP_QA_DATA_*` hand-over names, and the
+`${VAR}` names the confirmed scope references: nothing else of the controller's, and never a name only a flow's step carries), and a target you do not trust belongs on a rented Docker host. Before the scan
 `test` also refuses (exit 2, naming the file) a project whose copied files (`ASSET_FILES`, `package.json`) differ from `assets/` by SHA-256, whose
 `node_modules` is not the link to the provisioned install, that holds a link under `specs/` or a file outside `specs/`, `results/`,
 `test-results/` and `heal/`; `init` restores the copies. Before the first attempt it writes one ledger note on the web surface,
@@ -83,10 +83,14 @@ MAX_LOG_BYTES = 262144
 MAX_SPEC_BYTES = 2097152
 MAX_HAR_BYTES = 64 * 1024 * 1024
 MAX_SCOPE_READ = 1024 * 1024
-# the environment of the spec child (ruling C1): these names of the controller's, the `DEEP_QA_*` names but those of a lease or a
-# KVM host, and the `${VAR}` names the scope and the flow reference; nothing else of the controller's environment reaches a spec
+# the environment of the spec child (ruling C1): these names of the controller's, the few `DEEP_QA_*` names a spec reads, the hand-over
+# names under `SPEC_ENV_PREFIX`, and the `${VAR}` names the owner-confirmed scope file references; nothing else of the controller's
+# environment reaches a spec. The `DEEP_QA_*` names are an allow-list, not a deny-list: the plugin's own secrets and key paths
+# (`DEEP_QA_LEASE*`, `DEEP_QA_KVM_SSH`, `DEEP_QA_MAC_SSH`, `DEEP_QA_MAC_SUDO_PASSWORD`, `DEEP_QA_SSH_KEY`, ...) never match it, and a name the
+# plugin adds later is withheld until it is listed here. Data the agent writes (a flow's steps) names nothing: it never widens the list.
 SPEC_ENV_NAMES = ("PATH", "LANG", "LC_ALL", "TZ")
-SPEC_ENV_WITHHELD = ("DEEP_QA_LEASE", "DEEP_QA_KVM")
+SPEC_ENV_DEEP_QA = ("DEEP_QA_POLICY", "DEEP_QA_BASE_URL", "DEEP_QA_ACTION_TIMEOUT_MS", "DEEP_QA_MAIL_LINK_FILE")
+SPEC_ENV_PREFIX = "DEEP_QA_DATA_"           # the one prefix an id or a path is handed to a spec under: `DEEP_QA_DATA_ORDER_ID`
 HAR_SECRET_HEADERS = frozenset(("authorization", "proxy-authorization", "cookie", "set-cookie",
                                 "x-csrf-token", "x-xsrf-token", "x-api-key", "x-auth-token"))
 SOURCE_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
@@ -760,10 +764,11 @@ def _read_scope_text(root: Path) -> str:
         return ""
 
 
-def referenced_names(root: Path, flow: Mapping[str, object]) -> Set[str]:
-    """The `${VAR}` names a spec of `flow` may read besides the `DEEP_QA_*` ones: every name the scope file references (the roles' and the
-    targets' own: the guard resolves the targets' from its environment and fails without them) except one that only an ownership token
-    holds, and every name in the data of the flow's steps. Names only, never values."""
+def referenced_names(root: Path) -> Set[str]:
+    """The `${VAR}` names a spec may read besides the `DEEP_QA_*` ones: every name the owner-confirmed scope file references (the roles'
+    and the targets' own: the guard resolves the targets' from its environment and fails without them) except one that only an ownership
+    token holds. Never a name that only a flow's steps carry: the flows are written by the agent, and a name taken from them would let
+    the agent widen what the spec can read (`${SCW_SECRET_KEY}` in a step). Names only, never values."""
     names = set(scope_module.VAR_RE.findall(_read_scope_text(root)))
     try:
         scope = qa_guard.load_state(root).scope
@@ -773,16 +778,15 @@ def referenced_names(root: Path, flow: Mapping[str, object]) -> Set[str]:
         held = {n for role in scope.roles for value in role.values() if isinstance(value, str) for n in scope_module.VAR_RE.findall(value)}
         tokens = {n for t in scope.targets if t.ownership is not None for n in scope_module.VAR_RE.findall(t.ownership.token)}
         names -= tokens - held
-    names.update(scope_module.VAR_RE.findall(json.dumps(flow.get("steps", []))))
     return names
 
 
 def spec_environment(environ: Mapping[str, str], names: Iterable[str], home: Path) -> Dict[str, str]:
-    """The environment the spec child gets (ruling C1): `SPEC_ENV_NAMES`, every `DEEP_QA_*` name but `SPEC_ENV_WITHHELD`, the variables
-    `names` (the scope's and the flow's references) and a `HOME` of its own. Nothing else of the controller's environment: a spec reads
+    """The environment the spec child gets (ruling C1): `SPEC_ENV_NAMES`, the `SPEC_ENV_DEEP_QA` names, every `SPEC_ENV_PREFIX` name, the
+    variables `names` (the scope's references) and a `HOME` of its own. Nothing else of the controller's environment: a spec reads
     `process.env` and may send what it finds to the app under test."""
-    env = {name: environ[name] for name in SPEC_ENV_NAMES if name in environ}
-    env.update({name: value for name, value in environ.items() if name.startswith("DEEP_QA_") and not name.startswith(SPEC_ENV_WITHHELD)})
+    env = {name: environ[name] for name in SPEC_ENV_NAMES + SPEC_ENV_DEEP_QA if name in environ}
+    env.update({name: value for name, value in environ.items() if name.startswith(SPEC_ENV_PREFIX)})
     env.update({name: environ[name] for name in names if name in environ})
     env["HOME"] = str(home)
     return env
@@ -836,7 +840,7 @@ def cmd_test(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
             held = scanrun.hold_scanner(root, args.run, RESET_HOLDER)
         except scanrun.Stop as exc:                # a held lock, a missing run or a lock file that cannot be used: the message says which; nothing was reset or run
             raise Refused("%s (--reset-between needs this run's scanner lock: nothing was reset or run)" % exc.message, 4)
-    names = referenced_names(root, flow)
+    names = referenced_names(root)
     try:                                           # open at once: whatever raises from here on, the lock is let go
         if shared and args.reset_between and not sandboxed:
             _warn("warning: --reset-between has nothing to reset: the run has no sandbox; the attempts do not start from a clean state")

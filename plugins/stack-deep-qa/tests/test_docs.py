@@ -2293,8 +2293,8 @@ class WebLaneDocs(unittest.TestCase):                                           
     def test_an_id_is_handed_from_one_flow_to_the_next_through_the_environment(self):   # W16
         refs = self.refs()
         self.has(refs, "## Handing an id from one flow to the next")
-        self.has(refs, "export DEEP_QA_ORDER_ID=\"$ORDER_ID\" python3")
-        self.has(refs, "`DEEP_QA_*` variables of the call reach the spec")
+        self.has(refs, "export DEEP_QA_DATA_ORDER_ID=\"$ORDER_ID\" python3")
+        self.has(refs, "`DEEP_QA_DATA_*` variables of the call reach the spec")
 
     def test_a_second_role_is_another_flow_and_the_refused_calls_are_named(self):        # A3
         refs = self.refs()
@@ -2789,7 +2789,7 @@ class FwWebLane(unittest.TestCase):                                             
                            "deep-qa/references/remote.md"):
                 self.has(text, needle)
         refs = self.flat("references/flows-and-specs.md")
-        for needle in ("### What the spec runs as", "`DEEP_QA_LEASE*` and `DEEP_QA_KVM*`", "`PLAYWRIGHT_BROWSERS_PATH`",
+        for needle in ("### What the spec runs as", "`DEEP_QA_DATA_*`", "`DEEP_QA_MAC_SUDO_PASSWORD`", "`DEEP_QA_SSH_KEY`", "A name that only a flow's steps carry reaches nothing", "`PLAYWRIGHT_BROWSERS_PATH`",
                        "`{\"spec_files\": {\"specs/<flow>.spec.ts\": \"<hex>\"}}`", "`import { readFileSync } from 'node:fs'`",
                        "`import * as fs from 'node:fs'`", "`require` and `fetch` used as a value"):
             self.has(refs, needle)
@@ -2814,8 +2814,11 @@ class FwWebLane(unittest.TestCase):                                             
         refs = self.flat("references/flows-and-specs.md")
         for name in pw_project.SPEC_ENV_NAMES + ("PLAYWRIGHT_BROWSERS_PATH",):
             self.has(refs, "`%s`" % name)
-        for prefix in pw_project.SPEC_ENV_WITHHELD:
-            self.has(refs, "`%s*`" % prefix)
+        for name in pw_project.SPEC_ENV_DEEP_QA:
+            self.has(refs, "`%s`" % name)
+        self.has(refs, "`%s*`" % pw_project.SPEC_ENV_PREFIX)
+        for name in ("DEEP_QA_LEASE*", "DEEP_QA_KVM_SSH", "DEEP_QA_MAC_SSH", "DEEP_QA_MAC_SUDO_PASSWORD", "DEEP_QA_SSH_KEY"):   # the withheld names the docs list
+            self.has(refs, "`%s`" % name)
         for name in pw_project.PROJECT_FOLDERS:
             self.has(refs, "`%s/`" % name)
 
