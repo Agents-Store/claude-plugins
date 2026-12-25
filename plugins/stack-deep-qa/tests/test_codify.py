@@ -1094,6 +1094,67 @@ class McpCodify(unittest.TestCase):
         plan = codify.plan(self.root, RUN)
         self.assertEqual((plan["files"], plan["mcp"]), ([], {"unsupported": [], "notes": []}))
 
+    def both(self):
+        self.project(dict(self.PYTHON, **self.TYPESCRIPT))
+        self.confirm(("command-injection", "query_db", "sql"))
+
+    def test_with_several_mcp_frameworks_the_plan_names_the_flag_and_the_choices_and_the_flag_picks_one(self):          # C5
+        self.both()
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["files"], [])
+        (row,) = plan["mcp"]["unsupported"]
+        for word in ("--mcp-framework", "mcp-python", "mcp-ts"):
+            self.assertIn(word, row["reason"])
+        self.assertNotIn("in the scope", row["reason"])                                                  # nothing in the scope can name it
+        self.assertEqual(self.main("plan", "--run", RUN, "--mcp-framework", "mcp-python"), 0, self.err)
+        self.assertEqual([f["dst"] for f in json.loads(self.out)["files"]], ["tests/deep_qa/test_mcp_demo_server.py"])
+        self.assertEqual(json.loads(self.out)["mcp"]["unsupported"], [])
+        self.assertEqual(self.main("plan", "--run", RUN, "--mcp-framework", "mcp-ts"), 0, self.err)
+        self.assertEqual([f["dst"] for f in json.loads(self.out)["files"]], ["tests/deep-qa/mcp-demo-server.test.ts"])
+
+    def test_write_takes_the_flag_too(self):
+        self.both()
+        self.assertEqual(self.main("write", "--run", RUN, "--mcp-framework", "mcp-python", "--yes"), 0, self.err)
+        self.assertEqual(sorted(git(self.root, "show", "--name-only", "--format=", "deep-qa/" + RUN).split()), ["tests/deep_qa/test_mcp_demo_server.py"])
+
+    def test_a_framework_that_detection_does_not_report_is_refused_with_the_flag_and_the_choices(self):
+        self.both()
+        self.assertEqual(self.main("plan", "--run", RUN, "--mcp-framework", "mcp-go"), 2)
+        for word in ("--mcp-framework", "mcp-go", "mcp-python", "mcp-ts"):
+            self.assertIn(word, self.err)
+        self.assertEqual(self.main("write", "--run", RUN, "--mcp-framework", "mcp-go", "--yes"), 2)
+        self.assertFalse(git(self.root, "branch", "--list", "deep-qa/" + RUN).strip())
+        self.project(self.PYTHON)                                                                        # one framework: only that one is a choice
+        self.assertEqual(self.main("plan", "--run", RUN, "--mcp-framework", "mcp-ts"), 2)
+        self.assertIn("mcp-python", self.err)
+
+    def test_the_flag_is_not_needed_with_one_framework_and_is_harmless_when_it_agrees(self):
+        self.project(self.PYTHON)
+        self.assertEqual(self.main("plan", "--run", RUN), 0)
+        first = json.loads(self.out)["files"]
+        self.assertEqual(self.main("plan", "--run", RUN, "--mcp-framework", "mcp-python"), 0, self.err)
+        self.assertEqual(json.loads(self.out)["files"], first)
+
+    def test_a_framework_without_an_in_process_client_is_unsupported_with_the_reason(self):
+        self.project(dict(self.PYTHON, **self.GO))
+        self.confirm(("command-injection", "query_db", "sql"))
+        self.assertEqual(self.main("plan", "--run", RUN, "--mcp-framework", "mcp-go"), 0, self.err)
+        plan = json.loads(self.out)
+        self.assertEqual(plan["files"], [])
+        self.assertIn("in-process test client", plan["mcp"]["unsupported"][0]["reason"])
+
+    def test_a_run_without_an_mcp_inventory_says_the_flag_was_not_used(self):
+        self.project(self.PYTHON)
+        shutil.rmtree(str(self.run_dir / "mcp"))
+        self.assertEqual(self.main("plan", "--run", RUN, "--mcp-framework", "mcp-python"), 0, self.err)
+        self.assertTrue(any("--mcp-framework" in note for note in json.loads(self.out)["mcp"]["notes"]))
+
+    def test_the_flag_is_an_option_of_plan_and_write(self):
+        parser = codify.build_parser()
+        self.assertEqual(parser.parse_args(["plan", "--run", RUN, "--mcp-framework", "mcp-ts"]).mcp_framework, "mcp-ts")
+        self.assertEqual(parser.parse_args(["write", "--run", RUN, "--mcp-framework", "mcp-ts", "--yes"]).mcp_framework, "mcp-ts")
+        self.assertIsNone(parser.parse_args(["plan", "--run", RUN]).mcp_framework)
+
     def test_a_pulled_run_gets_its_generated_mcp_file_without_one_byte_written_into_the_copy(self):          # C6
         self.project(self.PYTHON)
         pulled = self.root / ".deep-qa/remote/lease-1/runs" / (RUN + ".2")

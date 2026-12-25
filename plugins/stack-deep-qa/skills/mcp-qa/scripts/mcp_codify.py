@@ -58,6 +58,10 @@ _FILE_NAME = re.compile(r"[^A-Za-z0-9]+")
 _ROUTE = re.compile(r"tools/call:([A-Za-z0-9_-]{1,64})")
 
 
+class FrameworkChoice(ValueError):
+    """The framework `--mcp-framework` names is not one that `detect.py` reports for the project's MCP servers; the message names the flag and the choices."""
+
+
 class Plan:
     """What `build` found: `files` is `[(project-relative path, text)]`, `unsupported` is `[{target, reason}]`, `dev_dependencies` the pins the files need, `notes` anything left out."""
 
@@ -70,16 +74,23 @@ class Plan:
 
 # ---------------------------------------------------------------- the language and the server object
 
-def language_of(root: Path, name: str) -> Tuple[Optional[str], str]:
-    """`(language, why)`: `python` or `ts` when `detect` finds exactly that MCP framework for the server `name` (else for the project's only MCP framework), `None` with the reason otherwise."""
+def language_of(root: Path, name: str, framework: Optional[str] = None) -> Tuple[Optional[str], str]:
+    """`(language, why)`: `python` or `ts` when `detect` finds exactly that MCP framework for the server `name` (else for the project's only MCP framework), `None` with the reason otherwise. `framework`
+    (`codify.py --mcp-framework`) names the framework when the project holds several: it must be one `detect` reports for the project's MCP servers (`FrameworkChoice` otherwise, naming the flag and the choices)."""
     found = [s for s in detect.detect(Path(root)).get("surfaces", []) if isinstance(s, dict) and s.get("surface") == "mcp"]
     named = [s for s in found if isinstance(s.get("ids"), dict) and s["ids"].get("mcp") == name]
     pool = named or found
     frameworks = sorted({str(s.get("framework")) for s in pool})
+    if framework is not None:
+        choices = sorted({str(s.get("framework")) for s in found})
+        if framework not in choices:
+            raise FrameworkChoice("--mcp-framework %s is not a framework detect.py finds for the MCP servers of this project (%s)"
+                                  % (plain_text(framework, 60), "choose one of: " + ", ".join(choices) if choices else "it finds none"))
+        frameworks = [framework]
     if not frameworks:
         return None, "detect.py finds no MCP server framework in the project, so the language of the server is not known"
     if len(frameworks) > 1:
-        return None, "the project holds MCP servers in several frameworks (%s): name one in the scope" % ", ".join(frameworks)
+        return None, "the project holds MCP servers in several frameworks (%s): name one with --mcp-framework" % ", ".join(frameworks)
     framework = frameworks[0]
     if framework in PY_LANGUAGE:
         return PY_LANGUAGE[framework], framework
@@ -609,12 +620,14 @@ def render_ts(name: str, run: str, revision: str, era: str, tools: Sequence[Mapp
 
 # ---------------------------------------------------------------- the build
 
-def build(root: Path, run_dir: Path, run_id: str) -> Plan:
-    """The MCP test files of one run, or why there are none. A run with no MCP inventory has nothing for this source (no note); a run whose tools list is incomplete is a note and no file: an
-    incomplete list is not an empty server."""
+def build(root: Path, run_dir: Path, run_id: str, framework: Optional[str] = None) -> Plan:
+    """The MCP test files of one run, or why there are none. A run with no MCP inventory has nothing for this source (no note, except that a `framework` that was given is said to be unused); a run whose
+    tools list is incomplete is a note and no file: an incomplete list is not an empty server. `framework` is `--mcp-framework` (see `language_of`; `FrameworkChoice` for one that detection does not report)."""
     plan = Plan()
     folder = Path(run_dir) / "mcp"
     if not (folder / "inventory" / "tools.json").is_file():
+        if framework is not None:
+            plan.notes.append("--mcp-framework %s was given but the run has no MCP inventory: nothing was generated for it" % plain_text(framework, 60))
         return plan
     endpoint = None
     try:
@@ -640,7 +653,7 @@ def build(root: Path, run_dir: Path, run_id: str) -> Plan:
         plan.notes.append("the MCP inventory of the tools is incomplete (%s): no MCP test was written" % "; ".join(problems or ["no initialize"]))
         return plan
     tools = [t for t in document.get("tools", []) if isinstance(t, dict) and isinstance(t.get("name"), str)]
-    language, why = language_of(Path(root), name)
+    language, why = language_of(Path(root), name, framework)
     if language is None:
         plan.unsupported.append({"target": target, "reason": why})
         return plan
