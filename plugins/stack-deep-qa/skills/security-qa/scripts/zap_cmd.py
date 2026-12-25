@@ -26,6 +26,12 @@ second) backs it for every job, the spiders and the OpenAPI import included. Tha
 a target whose scope rate is under 1 a second is refused: exit 4, a ledger note `{"scanner": "zap", "status": "refused",
 "skipped": reason}`, no plan and no container. Raise the rate of that target in scope.yml, or use Nuclei.
 
+A role whose credential the API may not take is named before the scan: when the OpenAPI file given with `--openapi` declares `components.securitySchemes` and none of them
+can carry the `Authorization: <scheme> <token>` header the role sends (an `apiKey` in a query, a cookie or a header other than `Authorization`; an `http` scheme
+that is neither `bearer` nor the role's word), standard error says `zap: role R sends an Authorization <scheme> header, but the spec declares <schemes>: the scan may stop at
+the authentication layer` (`spec_auth_mismatch`; a JSON spec is read with `json`, a YAML one by a line scan of the block; a spec URL, a block it cannot read and an
+entry it cannot tell say nothing). The scan itself is not stopped.
+
 Secrets: ZAP reads its authentication header only from its process environment. `--role ROLE` puts
 `ZAP_AUTH_HEADER_VALUE=<scheme> <token>` (the scheme word of the login recipe, Bearer by default) and `ZAP_AUTH_HEADER_SITE=<target host>` into a private file (mode 0600, outside
 `.deep-qa/`) that `docker run --env-file` reads; the file is removed when the run ends, SIGTERM and SIGHUP included (`cmdkit.run_main` unwinds on them; only SIGKILL
@@ -457,6 +463,114 @@ def _say_cut(state: Mapping[str, object]) -> None:
         cmdkit.warn("zap: the scan is %s (%s): a run with no finding is not a pass" % ("not complete" if state["complete"] is False else "not verified as complete", state["unverified"]))
 
 
+# ---------------------------------------------------------------- the spec's security schemes against the role's header
+
+_BEARER_WORDS = ("bearer", "jwt", "token")             # the scheme words of a role's login recipe (`common.valid_scheme`): all three ride in `Authorization`
+_YAML_COMMENT_RE = re.compile(r"\s+#.*$")
+_YAML_KEY_RE = re.compile(r"^([^\s#:][^:]*):(?:\s+(.*))?$")
+
+
+def _yaml_value(text: str) -> str:
+    return _YAML_COMMENT_RE.sub("", text or "").strip().strip("'\"")
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _yaml_schemes(text: str) -> Optional[List[Dict[str, object]]]:
+    """The `components.securitySchemes` of a YAML spec by a plain line scan (the block, its entries and each entry's `type`, `scheme`, `in` and `name` fields),
+    or None when there is no such block. An entry written in flow style or as a `$ref` has no fields here, so it is unknown to the caller."""
+    lines = [l.rstrip() for l in text.splitlines() if l.strip() and not l.lstrip().startswith("#")]
+    start = next((i for i, l in enumerate(lines) if _indent(l) == 0 and re.match(r"components:\s*(#.*)?$", l)), None)
+    if start is None:
+        return None
+    block: List[str] = []
+    for line in lines[start + 1:]:
+        if _indent(line) == 0:
+            break
+        block.append(line)
+    heads = [i for i, l in enumerate(block) if re.match(r"securitySchemes:\s*(#.*)?$", l.strip()) and _indent(l) == min(_indent(x) for x in block)]
+    if not heads:
+        return None
+    inner: List[str] = []
+    for line in block[heads[0] + 1:]:
+        if _indent(line) <= _indent(block[heads[0]]):
+            break
+        inner.append(line)
+    if not inner:
+        return None
+    entry_indent = min(_indent(l) for l in inner)
+    schemes: List[Dict[str, object]] = []
+    field_indent: Optional[int] = None
+    for line in inner:
+        found = _YAML_KEY_RE.match(line.strip())
+        if found is None:
+            continue
+        if _indent(line) == entry_indent:
+            schemes.append({} if not _yaml_value(found.group(2) or "") else {"type": None})      # `key: {type: ...}` or a scalar: flow style, unknown
+            field_indent = None
+        elif schemes:
+            if field_indent is None:
+                field_indent = _indent(line)
+            if _indent(line) == field_indent and found.group(1) in ("type", "scheme", "in", "name"):
+                schemes[-1][found.group(1)] = _yaml_value(found.group(2) or "")
+    return schemes
+
+
+def _declared_schemes(text: str) -> Optional[List[Dict[str, object]]]:
+    """The security schemes a spec declares, as dicts of what the entry says (`type`, `scheme`, `in`, `name`), or None when the text has none or is not a spec."""
+    try:
+        document = json.loads(text)
+    except ValueError:
+        return _yaml_schemes(text)
+    components = document.get("components") if isinstance(document, dict) else None
+    schemes = components.get("securitySchemes") if isinstance(components, dict) else None
+    if not isinstance(schemes, dict) or not schemes:
+        return None
+    return [value if isinstance(value, dict) else {} for value in schemes.values()]
+
+
+def spec_auth_mismatch(text: str, scheme: str) -> Optional[str]:
+    """The declared security schemes of the OpenAPI spec `text`, as a short list, when none of them can carry the `Authorization: <scheme> <token>` header a
+    role sends; None when one can, when there is no `components.securitySchemes`, and when any entry cannot be told (an unknown type, a missing field, a
+    `$ref`, flow style in YAML). An `apiKey` in a query, a cookie or a header other than `Authorization` cannot; an `http` scheme can when it is the role's
+    word or `bearer` (the three scheme words ride alike); `oauth2` and `openIdConnect` send a bearer token and can."""
+    declared = _declared_schemes(text) if isinstance(text, str) else None
+    if not declared:
+        return None
+    word = str(scheme).lower()
+    said: List[str] = []
+    for entry in declared:
+        kind = entry.get("type")
+        if kind == "apiKey" and isinstance(entry.get("in"), str) and isinstance(entry.get("name"), str) and entry["in"] and entry["name"]:
+            if entry["in"] == "header" and str(entry["name"]).lower() == "authorization":
+                return None
+            said.append("apiKey in %s %s" % (plain_text(str(entry["in"]), 20), plain_text(str(entry["name"]), 40)))
+        elif kind == "http" and isinstance(entry.get("scheme"), str) and entry["scheme"]:
+            name = str(entry["scheme"]).lower()
+            if name == word or (name == "bearer" and word in _BEARER_WORDS):
+                return None
+            said.append("http %s" % plain_text(str(entry["scheme"]), 20))
+        else:
+            return None                    # oauth2 and openIdConnect (a bearer token), or an entry that cannot be told: nothing is said
+    return ", ".join(dict.fromkeys(said))
+
+
+def _say_spec_auth(spec: Optional[Path], role: Optional[str], scheme: str) -> None:
+    """Before the scan: one line when the role's `Authorization` header has no scheme of the spec to be taken as (the pilot's scan was answered 401 throughout)."""
+    if spec is None or not role:
+        return
+    try:
+        text = spec.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return
+    declared = spec_auth_mismatch(text, scheme)
+    if declared:
+        cmdkit.warn("zap: role %s sends an Authorization %s header, but the spec declares %s: the scan may stop at the authentication layer"
+                    % (plain_text(role, 60), plain_text(scheme, 20), declared))
+
+
 def found_no_page(log: str, *, openapi: bool, graphql: bool, ajax: bool) -> bool:
     """True when the run's log says that every job of the plan that finds URLs (the spider, the OpenAPI import, the AJAX spider) added none: each of their
     tests failed. Only a failed test says it (the test is what counts the URLs), so a log without those lines, a plan with a GraphQL import (which has no
@@ -552,6 +666,7 @@ def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
             token = role_token(scope, args.role, environ, root, args.run)
         except ValueError as exc:
             raise Stop(2, plain_text(str(exc), 200))
+    _say_spec_auth(spec, args.role, common.auth_scheme(run_dir, args.role) if args.role else "Bearer")
     route = _route(root, args.run, scope, urls, flow)
     dry = args.dry_run
     if not dry and not image_present(root, ZAP_TOOL, lock, environ, RUNNER):

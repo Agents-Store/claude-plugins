@@ -252,6 +252,80 @@ class SpiderStatistic(unittest.TestCase):
         self.assertNotIn("tests:", text)
 
 
+class SpecAuth(unittest.TestCase):
+    """plan 6 pilot fix D2 (a): the spec's security schemes against the header a role sends."""
+
+    def spec(self, schemes):
+        return json.dumps({"openapi": "3.0.0", "info": {"title": "t", "version": "1"}, "paths": {},
+                           "components": {"securitySchemes": schemes}})
+
+    def say(self, text, scheme="Bearer"):
+        return zap_cmd.spec_auth_mismatch(text, scheme)
+
+    def test_a_spec_with_only_schemes_that_cannot_carry_the_header_is_named(self):
+        for schemes, said in (
+                ({"key": {"type": "apiKey", "in": "query", "name": "api_key"}}, "apiKey in query api_key"),
+                ({"key": {"type": "apiKey", "in": "cookie", "name": "sid"}}, "apiKey in cookie sid"),
+                ({"key": {"type": "apiKey", "in": "header", "name": "X-API-Key"}}, "apiKey in header X-API-Key"),
+                ({"b": {"type": "http", "scheme": "basic"}}, "http basic"),
+                ({"a": {"type": "apiKey", "in": "query", "name": "k"}, "b": {"type": "http", "scheme": "basic"}}, "apiKey in query k, http basic")):
+            self.assertEqual(self.say(self.spec(schemes)), said, schemes)
+
+    def test_a_scheme_that_can_carry_it_says_nothing(self):
+        for schemes in ({"b": {"type": "http", "scheme": "bearer"}}, {"b": {"type": "http", "scheme": "Bearer", "bearerFormat": "JWT"}},
+                        {"k": {"type": "apiKey", "in": "header", "name": "Authorization"}},
+                        {"k": {"type": "apiKey", "in": "header", "name": "authorization"}},
+                        {"o": {"type": "oauth2", "flows": {}}}, {"o": {"type": "openIdConnect", "openIdConnectUrl": "https://auth.example.test/.well-known"}},
+                        {"a": {"type": "apiKey", "in": "query", "name": "k"}, "b": {"type": "http", "scheme": "bearer"}}):
+            self.assertIsNone(self.say(self.spec(schemes)), schemes)
+
+    def test_the_role_scheme_word_decides_for_a_plain_http_scheme(self):
+        self.assertIsNone(self.say(self.spec({"b": {"type": "http", "scheme": "basic"}}), "Basic"))        # a word the role does send
+        self.assertEqual(self.say(self.spec({"b": {"type": "http", "scheme": "basic"}}), "Token"), "http basic")
+        self.assertIsNone(self.say(self.spec({"b": {"type": "http", "scheme": "bearer"}}), "Token"))      # bearer-like words share the header
+
+    def test_what_cannot_be_told_says_nothing(self):
+        for text in ("", "not a spec", "[]", "{}", json.dumps({"openapi": "3.0.0"}), self.spec({}), self.spec([]), self.spec({"k": "apiKey"}),
+                     self.spec({"k": {"$ref": "#/components/securitySchemes/other"}}), self.spec({"k": {"type": "mutualTLS"}, "q": {"type": "apiKey", "in": "query", "name": "k"}}),
+                     self.spec({"k": {"type": "apiKey"}}), self.spec({"k": {"type": "http"}}), self.spec({"k": {"type": 7}})):
+            self.assertIsNone(self.say(text), text)
+
+    YAML = """openapi: 3.0.3
+info:
+  title: Demo
+  version: "1"
+paths:
+  /a:
+    get:
+      security:
+        - key: []
+components:
+  securitySchemes:
+%s
+  schemas:
+    Thing:
+      type: object
+"""
+
+    def test_a_yaml_spec_is_read_by_a_line_scan_of_the_security_schemes_block(self):
+        cases = (("    key:\n      type: apiKey\n      in: query\n      name: api_key", "apiKey in query api_key"),
+                 ("    key:\n      type: apiKey   # a note\n      name: 'X-Key'\n      in: \"header\"", "apiKey in header X-Key"),
+                 ("    b:\n      type: http\n      scheme: basic", "http basic"),
+                 ("    a:\n      type: apiKey\n      in: cookie\n      name: sid\n    b:\n      type: http\n      scheme: basic", "apiKey in cookie sid, http basic"),
+                 ("    b:\n      type: http\n      scheme: bearer", None),
+                 ("    k:\n      type: apiKey\n      in: header\n      name: Authorization", None),
+                 ("    o:\n      type: oauth2\n      flows: {}", None),
+                 ("    k: {type: apiKey, in: query, name: k}", None),                     # flow style: it cannot tell
+                 ("    k:\n      $ref: '#/components/securitySchemes/x'", None),
+                 ("    k:\n      type: apiKey\n      in: query", None))                      # a name is missing: it cannot tell
+        for block, said in cases:
+            self.assertEqual(self.say(self.YAML % block), said, block)
+
+    def test_a_yaml_spec_without_the_block_says_nothing(self):
+        self.assertIsNone(self.say("openapi: 3.0.3\ninfo:\n  title: a\n  version: '1'\npaths: {}\n"))
+        self.assertIsNone(self.say("openapi: 3.0.3\nsecuritySchemes:\n  key:\n    type: apiKey\n    in: query\n    name: k\n"))       # not under components
+
+
 class ReplayPlan(unittest.TestCase):
     """The plan of a replay: one URL, one rule (the plugin of the candidate), nothing else."""
     URL = "http://shop.example.test/rest/products/search?q=apple&lang=en"
@@ -795,6 +869,45 @@ class Zap(unittest.TestCase):
         summary = self.last_summary(out)
         self.assertEqual((rc, summary["complete"], summary["cut_by"], summary["cut"]), (0, True, None, []))
         self.assertNotIn("not complete", err.getvalue())
+
+    # ---- a role whose credential the spec cannot take (plan 6 pilot fix D2 a)
+
+    def warn_text(self, spec, *extra, dry=False):
+        (self.root / "api-spec.json").write_text(spec)
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            rc, out = self.main(*self.zap("--openapi", "api-spec.json", *extra), dry=dry)
+        self.assertEqual(rc, 0, out)
+        return err.getvalue()
+
+    KEYED = json.dumps({"openapi": "3.0.0", "info": {"title": "t", "version": "1"}, "paths": {},
+                        "components": {"securitySchemes": {"key": {"type": "apiKey", "in": "query", "name": "api_key"}}}})
+    BEARER = json.dumps({"openapi": "3.0.0", "info": {"title": "t", "version": "1"}, "paths": {},
+                         "components": {"securitySchemes": {"b": {"type": "http", "scheme": "bearer"}}}})
+
+    def test_a_role_scan_warns_before_the_scan_when_the_spec_has_no_scheme_for_the_header(self):
+        text = self.warn_text(self.KEYED, "--role", "alice")
+        self.assertIn("zap: role alice sends an Authorization Bearer header, but the spec declares apiKey in query api_key: "
+                      "the scan may stop at the authentication layer", text)
+        self.assertEqual(text.count("may stop at the authentication layer"), 1)
+
+    def test_the_warning_comes_in_a_dry_run_too_and_names_no_token(self):
+        text = self.warn_text(self.KEYED, "--role", "alice", dry=True)
+        self.assertIn("may stop at the authentication layer", text)
+        self.assertNotIn("tok-alice-example", text)
+
+    def test_no_warning_without_a_role_or_with_a_scheme_that_fits_or_a_spec_url(self):
+        self.assertNotIn("authentication layer", self.warn_text(self.KEYED))
+        self.assertNotIn("authentication layer", self.warn_text(self.BEARER, "--role", "alice"))
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            self.main(*self.zap("--openapi", BASE + "/openapi.json", "--role", "alice"))
+        self.assertNotIn("authentication layer", err.getvalue())
+
+    def test_the_scheme_word_of_the_roles_login_recipe_is_the_one_named(self):
+        common.write_login(self.run_dir, "alice", {"path": "/login", "fields": ["email"], "token_field": "token", "scheme": "Token", "service": "web",
+                                                   "port": 3000, "target": None, "flow": None})
+        self.assertIn("sends an Authorization Token header", self.warn_text(self.KEYED, "--role", "alice"))
 
     # ---- a scan that found no page is not a clean one (plan 6 pilot fix D3)
 

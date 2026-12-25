@@ -2145,6 +2145,13 @@ class P5DynDocs(unittest.TestCase):                                            #
         for needle in ("`automation.spider.urls.added`", "`openapi.urls.added`", "`spiderAjax.urls.added`", "the GraphQL job has no statistic"):
             self.assertIn(needle, reference)
 
+    def test_the_security_docs_name_the_role_spec_warning(self):                                              # D2 (a)
+        text = "zap: role R sends an Authorization <scheme> header, but the spec declares <schemes>: the scan may stop at the authentication layer"
+        for doc in ("skills/security-qa/SKILL.md", "skills/security-qa/references/zap.md"):
+            self.assertIn(text, flat(PLUGIN / doc), doc)
+        self.assertIn("role %s sends an Authorization %s header, but the spec declares %s: the scan may stop at the authentication layer",
+                      (PLUGIN / "skills/security-qa/scripts/zap_cmd.py").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
