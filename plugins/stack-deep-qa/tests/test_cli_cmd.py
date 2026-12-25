@@ -378,6 +378,35 @@ class Usage(Base):
         self.assertEqual([(r["kind"], r["input"]) for r in self.records()], [("help", "benign"), ("example", "benign"), ("run", "unknown"), ("run", "malformed")])
 
 
+class BinaryWorkdir(Base):
+    """A `binary` target (the default scope of `Base`) with an explicit `--workdir`: the run's own copy of the binary is mounted read-only and the working folder is the one asked for."""
+
+    def setUp(self):
+        super().setUp()
+        self.seam.ps = "abcdef123456\n"
+        self.seam.answer = lambda words, n: (0, b"ok\n", b"")
+
+    def inner(self):
+        return [c for c in self.seam.calls if c.get("words") is not None][-1]["inner"]
+
+    def test_a_binary_target_with_a_workdir_runs_the_runs_own_copy_in_that_folder(self):                       # mobile-mcp-cli-telegram-M6
+        self.assertEqual(self.main("run", "--run", RUN, "--repeat", "1", "--workdir", "/scratch", "--", "status"), 0, self.err.getvalue())
+        inner = self.inner()
+        self.assertEqual([inner[i + 1] for i, word in enumerate(inner) if word == "--workdir"], ["/scratch"])        # one working folder, the one asked for
+        copy = self.run_dir / "targets" / "shopctl" / "shopctl"
+        self.assertTrue(copy.is_file())                                                                             # the run's own copy, never the project's path
+        self.assertIn("%s:/qa/bin/shopctl:ro" % copy, inner)
+        self.assertNotIn("%s:/qa/bin/shopctl:ro" % (self.root / "dist/shopctl"), inner)
+        self.assertLess(inner.index("--workdir"), next(i for i, word in enumerate(inner) if word.startswith("--entrypoint=")))
+        self.assertEqual(self.records()[0]["workdir"], "/scratch")
+
+    def test_a_binary_target_without_one_keeps_the_project_folder(self):
+        self.assertEqual(self.main("run", "--run", RUN, "--repeat", "1", "--", "status"), 0, self.err.getvalue())
+        inner = self.inner()
+        self.assertEqual([inner[i + 1] for i, word in enumerate(inner) if word == "--workdir"], ["/project"])
+        self.assertNotIn("workdir", self.records()[0])                                                              # the record keeps it only when it was given
+
+
 class EnvAndWorkdir(Base):
     """Pilot gap p1-a #22: `run` and a plan example take `--env NAME=VALUE` and `--workdir PATH`; the runner (`target_run.argv`) already supported both."""
 
