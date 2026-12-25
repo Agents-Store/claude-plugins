@@ -93,6 +93,9 @@ STATE_FOLDER = ".deep-qa/codify"
 FIXTURE = "deep-qa-fixture.ts"
 POLICY = "policy.ts"
 PROJECT = "web/project"
+WEB_RESULTS = PROJECT + "/results"       # `pw_project.py test` writes results/<flow>-<n>.json, one Playwright JSON report per attempt
+MAX_WEB_REPORT_BYTES = 32 * 1024 * 1024  # the bound `pw_results.py` reads a report with
+MAX_WEB_TESTS = 5000
 CONFIG_NAMES = ("playwright.config.ts", "playwright.config.js", "playwright.config.mjs", "playwright.config.cjs")
 PINNED = ("@playwright/test", "@axe-core/playwright")
 COMMIT_MESSAGE = "test(deep-qa): regression tests from run %s"
@@ -278,6 +281,95 @@ def _passed_hurl(run_dir: Path) -> Tuple[Dict[str, Tuple[bool, Optional[str]]], 
                     if len(notes) < 20:
                         notes.append("%s: api/hurl/%s and api/hurl/%s hold different files of this name; the newest (api/hurl/%s) decides" % (name, where[name], number, where[name]))
     return decided, skipped, notes
+
+
+def web_spec(flow: Mapping[str, Any]) -> str:
+    """The spec that a web flow names: its own `spec`, else the conventional `specs/<flow id>.spec.ts`. This is the rule of the runner (`pw_project._spec_path`: `flow.get("spec") or "specs/%s.spec.ts" % flow["id"]`);
+    a session that never passed `flows.py status --spec` still ran that file, so codify takes it the same way."""
+    return flow.get("spec") or "specs/%s.spec.ts" % flow["id"]
+
+
+def _playwright_verdict(document: object) -> Optional[str]:
+    """None when a Playwright JSON report says every test passed, else why not: a report that is no report, one with no test, a test whose every result is not `passed` (a failed first attempt that passed on a retry
+    is `flaky`, and a flaky test is not a pass), a skipped test, a run error, or a count of `unexpected`, `flaky` or `skipped` tests in `stats`."""
+    if not isinstance(document, dict) or not isinstance(document.get("suites"), list):
+        return "its newest result is not a Playwright report"
+    stack: List[Tuple[object, int]] = [(suite, 0) for suite in reversed(document["suites"])]
+    tests = 0
+    while stack:
+        suite, depth = stack.pop()
+        if not isinstance(suite, dict) or depth > MAX_REPORT_DEPTH:
+            return "its newest result is not a Playwright report"
+        for spec in suite.get("specs") if isinstance(suite.get("specs"), list) else []:
+            for test in spec.get("tests") if isinstance(spec, dict) and isinstance(spec.get("tests"), list) else []:
+                tests += 1
+                if tests > MAX_WEB_TESTS:
+                    return "its newest result holds more than %d tests" % MAX_WEB_TESTS
+                test = test if isinstance(test, dict) else {}
+                statuses = [r.get("status") if isinstance(r, dict) else None for r in test["results"]] if isinstance(test.get("results"), list) else []
+                bad = [status for status in statuses if status != "passed"]
+                if not statuses or bad or test.get("status") in ("unexpected", "flaky", "skipped"):
+                    word = bad[0] if bad else (test.get("status") or "no result")
+                    return "its newest result has a test that did not pass (%s)" % plain_text(str(word), 20)
+        for child in suite.get("suites") if isinstance(suite.get("suites"), list) else []:
+            stack.append((child, depth + 1))
+    if tests == 0:
+        return "its newest result holds no test"
+    if document.get("errors"):
+        return "its newest result reports a run error"
+    stats = document.get("stats")
+    if isinstance(stats, dict):
+        for key in ("unexpected", "flaky", "skipped"):
+            count = stats.get(key)
+            if isinstance(count, (int, float)) and not isinstance(count, bool) and count > 0:
+                return "its newest result counts %d %s test(s)" % (int(count), key)
+    return None
+
+
+def _web_unproven(run_dir: Path, flow_id: str, names: Sequence[str]) -> Optional[str]:
+    """None when the newest Playwright result of the flow says it passed, else why not. The newest is the highest `<n>` of `web/project/results/<flow>-<n>.json` (numbers are compared as numbers, and they do not have
+    to start at 1: they continue across calls); a result that cannot be read (a link, too big, not JSON) is not a pass, and no older result decides in its place."""
+    pattern = re.compile(re.escape(flow_id) + r"-([0-9]{1,9})\.json", re.ASCII)
+    found = [(int(m.group(1)), n) for n in names for m in [pattern.fullmatch(n)] if m is not None]
+    if not found:
+        return "no result: %s/%s-<n>.json is not there, so nothing says the flow passed" % (WEB_RESULTS, plain_text(flow_id, 60))
+    number, name = max(found)
+    rel = "%s/%s" % (WEB_RESULTS, name)
+    path = _regular(run_dir, rel)
+    if path is None:
+        return "its newest result (%s) is a link or not a regular file" % plain_text(rel, 100)
+    try:
+        document = read_bounded_json(path, MAX_WEB_REPORT_BYTES, MAX_REPORT_DEPTH)
+    except (ValueError, OSError, RecursionError):
+        return "its newest result (%s) cannot be read" % plain_text(rel, 100)
+    return _playwright_verdict(document)
+
+
+def _web_specs(run_dir: Path, document: dict) -> Tuple[List[str], List[Dict[str, str]]]:
+    """`(specs, not_passed)`: the spec of every web flow whose status is `passed` and whose newest Playwright result passed (`_web_unproven`), and each passed flow that is left out with its reason. A spec that a
+    flow names is a plain path under the run (Exit 4 otherwise) and a missing one is refused by `write`; the conventional spec of a flow that names none is taken only when it is a regular file of the spec project."""
+    names = _listing(run_dir / WEB_RESULTS) or []
+    chosen: List[str] = []
+    left: List[Dict[str, str]] = []
+    for flow in document["flows"]:
+        if flow["surface"] != "web" or flow["status"] != "passed":
+            continue
+        named = bool(flow.get("spec"))
+        spec = web_spec(flow)
+        if not _clean_rel(spec):
+            raise Exit(4, "a passed flow names a spec path that is not a plain relative path: %s" % mask_text(repr(spec))[:100])
+        reason: Optional[str] = None
+        if not spec.startswith("specs/"):
+            reason = "its spec is not under specs/"
+        elif not named and _regular(run_dir, "%s/%s" % (PROJECT, spec)) is None:
+            reason = "no spec file: %s/%s is missing, or is a link or not a regular file" % (PROJECT, spec)
+        else:
+            reason = _web_unproven(run_dir, flow["id"], names)
+        if reason is not None:
+            left.append({"flow": mask_text(str(flow["id"]))[:100], "reason": reason})
+            continue
+        chosen.append(spec)
+    return chosen, left
 
 
 def _passed_maestro(run_dir: Path, names: Sequence[str]) -> Tuple[Dict[str, str], int]:
@@ -921,12 +1013,8 @@ def plan(root: Path, run_id: str) -> dict:
             taken.add(dst)
             files.append({"src": src, "dst": dst, **extra})
 
-    chosen = [f["spec"] for f in document["flows"] if f["surface"] == "web" and f["status"] == "passed"
-              and f.get("spec") is not None]
-    for spec in chosen:
-        if not _clean_rel(spec):
-            raise Exit(4, "a passed flow names a spec path that is not a plain relative path: %s" % mask_text(repr(spec))[:100])
-    specs = sorted({spec for spec in chosen if spec.startswith("specs/")})
+    chosen, web_left = _web_specs(run_dir, document)
+    specs = sorted(set(chosen))
     for spec in specs:
         add("%s/%s" % (PROJECT, spec), "%s/%s" % (base, spec))
         for helper in pw_project.spec_helpers(run_dir / PROJECT, spec):      # what the spec imports from specs/, kept as laid out
@@ -977,7 +1065,7 @@ def plan(root: Path, run_id: str) -> dict:
     pins.update(telegram_deps)
     branch = BRANCH_PREFIX + run_id
     return {"branch": branch, "worktree": str(root / STATE_FOLDER / run_id), "files": files,
-            "dev_dependencies": pins, "skipped": skipped, "refused": refused, "hurl": {"notes": hurl_notes}, "mcp": {"unsupported": unsupported, "notes": mcp_notes}, "bats": bats, "telegram": telegram}
+            "dev_dependencies": pins, "skipped": skipped, "refused": refused, "web": {"not_passed": web_left}, "hurl": {"notes": hurl_notes}, "mcp": {"unsupported": unsupported, "notes": mcp_notes}, "bats": bats, "telegram": telegram}
 
 
 # ---------------------------------------------------------------- the checks of `write`

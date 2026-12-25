@@ -17,6 +17,7 @@ from unittest import mock
 from helpers import *  # noqa: F401,F403
 import codify
 import maestro_cmd
+import pw_project
 from scope import draft_text
 
 RUN = "20261204-101500-abcd"
@@ -30,6 +31,16 @@ ASSETS = WEBQA.parent / "assets"
 def git(root, *args):
     return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=True,
                           env={**os.environ, **GIT_ENV}).stdout
+
+
+def pw_report(*statuses, errors=(), stats=True):
+    """A Playwright JSON report of one spec: one test per status in `statuses` (each the status of its one result), as `pw_project.py test` leaves it in `results/<flow>-<n>.json`."""
+    tests = [{"title": "t%d" % i, "ok": status == "passed", "tests": [{"status": "expected" if status == "passed" else "unexpected", "results": [{"status": status, "errors": []}]}]}
+             for i, status in enumerate(statuses)]
+    document = {"config": {}, "suites": [{"title": "checkout.spec.ts", "file": "checkout.spec.ts", "specs": tests}], "errors": list(errors)}
+    if stats:
+        document["stats"] = {"expected": statuses.count("passed"), "unexpected": len(statuses) - statuses.count("passed")}
+    return json.dumps(document)
 
 
 class Codify(unittest.TestCase):
@@ -49,12 +60,19 @@ class Codify(unittest.TestCase):
         (self.run_dir / "flows.json").write_text(json.dumps({"schema": "deep-qa/flows@1", "flows": [
             dict(flow, id="checkout", status="passed", result="ok", spec="specs/checkout.spec.ts", **{"class": "observe"}),
             dict(flow, id="refund", status="failed", result="500", spec="specs/refund.spec.ts", **{"class": "mutate"})]}))
+        self.web_result("checkout", 1)
         (self.run_dir / "api/flows").mkdir(parents=True)
         (self.run_dir / "api/flows/orders.hurl").write_text("GET {{base_url}}/orders\nHTTP 200\n")
         self.report(1, {"/in/orders.hurl": True})
         self.calls = []
         self.err = ""
         self.out = ""
+
+    def web_result(self, flow, number, *statuses, raw=None):
+        """`web/project/results/<flow>-<n>.json`, the report of one `pw_project.py test` attempt: by default one passed test."""
+        folder = self.run_dir / "web/project/results"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / ("%s-%d.json" % (flow, number))).write_text(raw if raw is not None else pw_report(*(statuses or ("passed",))))
 
     def report(self, number, results, raw=None):
         folder = self.run_dir / "api/hurl" / str(number)
@@ -488,6 +506,129 @@ class Codify(unittest.TestCase):
         plan = codify.plan(self.root, RUN)
         self.assertEqual(plan["skipped"], 1)
         self.assertEqual(sorted(self.hurl_dsts()), ["tests/hurl/deep-qa/orders.hurl"])
+
+    # ---- C1: a passed web flow with no spec names the conventional one, as the runner does
+
+    def flow_without_spec(self, flow_id="login"):
+        document = json.loads((self.run_dir / "flows.json").read_text())
+        document["flows"].append(dict(document["flows"][0], id=flow_id, spec=None))
+        (self.run_dir / "flows.json").write_text(json.dumps(document))
+        return document["flows"][-1]
+
+    def test_a_passed_web_flow_with_no_spec_takes_the_conventional_one_when_the_file_is_there(self):
+        self.flow_without_spec("login")
+        (self.run_dir / "web/project/specs/login.spec.ts").write_text(SPEC)
+        self.web_result("login", 1)
+        plan = codify.plan(self.root, RUN)
+        self.assertIn({"src": "web/project/specs/login.spec.ts", "dst": "tests/e2e/deep-qa/specs/login.spec.ts"}, plan["files"])
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertIn("tests/e2e/deep-qa/specs/login.spec.ts", self.committed())
+        generated = [json.loads(c[c.index("--detail") + 1])["path"] for c in self.calls if "test.generated" in c]
+        self.assertIn("tests/e2e/deep-qa/specs/login.spec.ts", generated)
+
+    def test_a_passed_web_flow_with_no_spec_and_no_conventional_file_is_listed_and_not_copied(self):
+        self.flow_without_spec("login")
+        self.web_result("login", 1)
+        plan = codify.plan(self.root, RUN)
+        self.assertNotIn("tests/e2e/deep-qa/specs/login.spec.ts", [f["dst"] for f in plan["files"]])
+        reasons = {row["flow"]: row["reason"] for row in plan["web"]["not_passed"]}
+        self.assertIn("specs/login.spec.ts", reasons["login"])
+        (self.run_dir / "web/project/specs/login.spec.ts").symlink_to(self.run_dir / "web/project/specs/checkout.spec.ts")     # a link is not a regular file
+        self.assertIn("login", {row["flow"] for row in codify.plan(self.root, RUN)["web"]["not_passed"]})
+
+    def test_codifys_spec_rule_and_the_runners_name_the_same_spec(self):
+        for flow in ({"id": "login", "spec": None}, {"id": "login", "spec": ""}, {"id": "a.b-c_1"}, {"id": "login", "spec": "specs/own.spec.ts"},
+                     {"id": "login", "spec": "specs/sub/own.spec.ts"}):
+            self.assertEqual(codify.web_spec(flow), pw_project._spec_path(flow), flow)
+        self.assertEqual(codify.web_spec({"id": "login", "spec": None}), "specs/login.spec.ts")
+
+    def test_an_explicit_spec_that_is_missing_is_still_a_refusal(self):          # the rule before C1 stays for a spec the flow names
+        self.set_spec("specs/gone.spec.ts")
+        self.assert_refused_before_git()
+
+    # ---- C2: a passed web flow is codified only when its newest result passed
+
+    def not_passed(self):
+        return {row["flow"]: row["reason"] for row in codify.plan(self.root, RUN)["web"]["not_passed"]}
+
+    def specs_in_plan(self):
+        return [f["dst"] for f in codify.plan(self.root, RUN)["files"] if f["dst"].endswith(".spec.ts")]
+
+    def test_a_passed_flow_whose_newest_result_failed_is_not_copied_and_the_plan_says_why(self):
+        self.web_result("checkout", 2, "passed", "failed")
+        self.assertEqual(self.specs_in_plan(), [])
+        self.assertIn("failed", self.not_passed()["checkout"])
+        self.assertEqual(codify.plan(self.root, RUN)["dev_dependencies"], {})
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)           # the Hurl file goes, the spec does not
+        self.assertEqual(self.committed(), ["tests/hurl/deep-qa/orders.hurl"])
+
+    def test_a_passed_flow_with_no_result_is_not_copied_and_the_plan_says_why(self):
+        (self.run_dir / "web/project/results/checkout-1.json").unlink()
+        self.assertEqual(self.specs_in_plan(), [])
+        self.assertIn("no result", self.not_passed()["checkout"])
+        (self.run_dir / "web/project/results").rmdir()
+        self.assertIn("no result", self.not_passed()["checkout"])
+
+    def test_the_highest_number_decides_and_numbers_are_compared_as_numbers(self):
+        self.web_result("checkout", 9, "failed")
+        self.web_result("checkout", 10, "passed")
+        self.assertEqual(self.specs_in_plan(), ["tests/e2e/deep-qa/specs/checkout.spec.ts"])
+        self.web_result("checkout", 11, "failed")
+        self.assertEqual(self.specs_in_plan(), [])
+
+    def test_numbers_that_continue_across_calls_are_read_as_they_are(self):          # the first attempt of a second call is not 1
+        (self.run_dir / "web/project/results/checkout-1.json").unlink()
+        self.web_result("checkout", 4, "passed")
+        self.assertEqual(self.specs_in_plan(), ["tests/e2e/deep-qa/specs/checkout.spec.ts"])
+
+    def test_an_unreadable_newest_result_is_not_a_pass_and_an_older_pass_does_not_decide(self):
+        for raw in ("{ not json", "[]", "{}", json.dumps({"suites": "x"})):
+            self.web_result("checkout", 2, raw=raw)
+            self.assertEqual(self.specs_in_plan(), [], raw)
+            self.assertIn("checkout", self.not_passed(), raw)
+
+    def test_a_linked_result_is_not_read(self):
+        folder = self.run_dir / "web/project/results"
+        outside = self.root / "outside.json"
+        outside.write_text(pw_report("passed"))
+        (folder / "checkout-1.json").unlink()
+        (folder / "checkout-1.json").symlink_to(outside)
+        self.assertEqual(self.specs_in_plan(), [])
+        self.assertIn("checkout", self.not_passed())
+
+    def test_a_report_with_no_test_a_skipped_test_a_flaky_one_or_a_run_error_is_not_a_pass(self):
+        flaky = json.loads(pw_report("passed"))
+        flaky["suites"][0]["specs"][0]["tests"][0]["results"].insert(0, {"status": "failed", "errors": []})
+        flaky["suites"][0]["specs"][0]["tests"][0]["status"] = "flaky"
+        for label, raw in (("no test", pw_report()), ("a skipped test", pw_report("passed", "skipped")), ("a flaky test", json.dumps(flaky)),
+                           ("a timed out test", pw_report("timedOut")), ("a run error", pw_report("passed", errors=[{"message": "global setup failed"}])),
+                           ("an unexpected count", json.dumps(dict(json.loads(pw_report("passed")), stats={"unexpected": 1})))):
+            self.web_result("checkout", 2, raw=raw)
+            self.assertEqual(self.specs_in_plan(), [], label)
+            self.assertIn("checkout", self.not_passed(), label)
+        self.web_result("checkout", 2, "passed", "passed")
+        self.assertEqual(self.specs_in_plan(), ["tests/e2e/deep-qa/specs/checkout.spec.ts"])
+
+    def test_the_result_of_another_flow_does_not_count(self):
+        (self.run_dir / "web/project/results/checkout-1.json").unlink()
+        self.web_result("checkout-1", 1)                  # `checkout-1-1.json` belongs to a flow called `checkout-1`
+        self.web_result("other", 1)
+        self.assertEqual(self.specs_in_plan(), [])
+        self.assertIn("no result", self.not_passed()["checkout"])
+
+    def test_a_flow_that_is_not_passed_is_not_listed_as_a_loss_and_a_failed_result_of_it_changes_nothing(self):
+        self.web_result("refund", 1, "passed")
+        self.assertEqual(self.specs_in_plan(), ["tests/e2e/deep-qa/specs/checkout.spec.ts"])
+        self.assertNotIn("refund", self.not_passed())
+
+    def test_two_flows_that_share_a_spec_copy_it_when_one_of_them_passed(self):
+        self.flow_without_spec("clone")
+        document = json.loads((self.run_dir / "flows.json").read_text())
+        document["flows"][-1]["spec"] = "specs/checkout.spec.ts"
+        (self.run_dir / "flows.json").write_text(json.dumps(document))
+        self.web_result("clone", 1, "failed")
+        self.assertEqual(self.specs_in_plan(), ["tests/e2e/deep-qa/specs/checkout.spec.ts"])
+        self.assertIn("clone", self.not_passed())
 
     def test_nothing_to_codify_is_refused(self):
         self.report(1, {"/in/orders.hurl": False})
