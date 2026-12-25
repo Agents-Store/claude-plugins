@@ -800,7 +800,7 @@ class Down(Base):
         self.assertFalse(folder.exists())
         self.assertFalse(devstate.forget_authority(self.root, self.run_id) is False)         # nothing to remove is nothing left
 
-    def test_down_of_a_leased_host_says_the_machine_still_runs(self):
+    def test_down_says_it_does_not_delete_the_lease_and_how_to_delete_it(self):                 # plan 6 pilot gap: "still runs and is billed" read as a fault when the run deletes the machine anyway
         key = make_project(self, {"id_demo": ""}) / "id_demo"
         lease.save_record(self.root, {"id": "lease-one", "kind": lease.KIND_METAL, "zone": "fr-par-2", "run_id": self.run_id, "server_id": "srv-1",
                                       "name": "deepqa-%s-abcd" % self.run_id, "ip": LEASED_HOST, "ssh_user": "ubuntu", "prepared_at": "2026-12-10T12:00:00Z"})
@@ -809,8 +809,16 @@ class Down(Base):
         self.main("up", "--run", self.run_id, "--backend", "remote-kvm", "--lease", "lease-one", environ=environ)
         code, out, err = self.main("down", "--run", self.run_id, environ=environ)
         self.assertEqual(code, 0, out + err)
-        self.assertIn("lease.py delete --lease lease-one", out)
+        self.assertEqual(out.splitlines()[0], "device stopped")
+        self.assertIn("down does not delete the leased machine lease-one: it is billed until it is deleted (lease.py delete --lease lease-one)", out)
+        self.assertNotIn("still runs", out + err)                                           # a statement that is true whether or not a later step deletes the machine
         self.assertNotIn(LEASED_HOST, out + err)
+        self.up()                                                                           # a device with no lease says neither
+        code, out, err = self.main("down", "--run", self.run_id)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(out, "device stopped\n")
+        self.assertNotIn("does not delete", out + err)
+        self.assertNotIn("lease.py delete", out + err)
 
     def test_a_down_that_cannot_stop_the_emulator_keeps_the_record_for_a_second_try(self):
         self.up()

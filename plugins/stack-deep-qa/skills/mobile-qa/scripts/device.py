@@ -424,7 +424,7 @@ def cmd_down(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     _note(root, args.run, "down", dev)
     sys.stdout.write("device stopped\n")
     if dev.lease:
-        sys.stdout.write("the leased machine still runs and is billed: delete it with lease.py delete --lease %s\n" % dev.lease)
+        sys.stdout.write("down does not delete the leased machine %s: it is billed until it is deleted (lease.py delete --lease %s)\n" % (dev.lease, dev.lease))
     return 0
 
 
