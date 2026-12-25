@@ -100,6 +100,9 @@ export const test = base.extend<{ _deepQa: State }>({
     { auto: true },
   ],
 
+  // The HAR keeps method, URL, status and headers, no bodies. It records secrets too, so after each attempt, before anything reads
+  // the file, pw_project.py removes the values of Authorization, Proxy-Authorization, Cookie and Set-Cookie headers (and a few
+  // other credential headers) and of every cookie.
   contextOptions: async ({ contextOptions }, use, testInfo) => {
     await use({
       ...contextOptions,

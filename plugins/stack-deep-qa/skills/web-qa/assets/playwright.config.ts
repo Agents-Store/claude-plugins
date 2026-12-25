@@ -22,6 +22,7 @@ export default defineConfig({
     baseURL: process.env.DEEP_QA_BASE_URL,
     actionTimeout,
     // no trace and no video: they hold typed values and request headers, and nothing outside the project folder may keep them
+    // (the fixture's HAR is kept: pw_project.py empties its secret header values and cookies after each attempt)
     trace: 'off',
     video: 'off',
     screenshot: 'only-on-failure',

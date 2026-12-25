@@ -17,9 +17,20 @@ policy: it takes `request`, `browser` or `playwright` from the test arguments, o
 fixture, a helper inside `specs/` or a Node builtin that cannot reach the network (`@playwright/test` included;
 `import type` is allowed), loads a module with a non-literal `require(` or `import(`, or calls Node's global `fetch`,
 `XMLHttpRequest` or `new WebSocket(` outside the first argument of `page.evaluate` and its relatives, or names `process`
-(other than `process.env`), `module`, `eval`, `Function`, `getBuiltinModule`, `binding`, `createRequire` or `import.meta`. The spec
-filter given to Playwright is the exact path, anchored. The scan
-skips comments and string text; it is a small scanner, not a parser. When the guard asks for an approval or refuses to start the spec, the loop stops and that exit code (3, 4 or 125) is
+(other than `process.env`), `module`, `eval`, `Function`, `getBuiltinModule`, `binding`, `createRequire` or `import.meta`; it uses `require`
+or `fetch` as a value, a computed member of `globalThis` or `global`, or `globalThis` or `global` as a value, or takes a builtin that
+reaches a file, a process or a socket whole (`import * as`, a default import, `require('fs')`, `import('node:fs')` of `fs`, `child_process`,
+`net`, `http`, `https`, `dgram`, `worker_threads`, `vm`). The spec filter given to Playwright is the exact path, anchored. The scan
+skips comments and string text; it is a small scanner, not a parser, and a lint for honest mistakes, not a boundary: a spec runs as Node on
+the controller host. What limits it is its environment, built by `spec_environment` (`PATH`, `LANG`, `LC_ALL`, `TZ`, a fresh `HOME` under
+the run's `web/home/`, `PLAYWRIGHT_BROWSERS_PATH`, the `DEEP_QA_*` names but those of a lease or a KVM host, and the `${VAR}` names the scope
+and the flow's steps reference: nothing else of the controller's), and a target you do not trust belongs on a rented Docker host. Before the scan
+`test` also refuses (exit 2, naming the file) a project whose copied files (`ASSET_FILES`, `package.json`) differ from `assets/` by SHA-256, whose
+`node_modules` is not the link to the provisioned install, that holds a link under `specs/` or a file outside `specs/`, `results/`,
+`test-results/` and `heal/`; `init` restores the copies. Before the first attempt it writes one ledger note on the web surface,
+`{"spec_files": {"<path under the project>": "<SHA-256 of the bytes the scan read>"}}`, for the spec and every helper it read. After each attempt
+the fixture's `network.har` loses the values of its Authorization, Proxy-Authorization, Cookie and Set-Cookie headers (and a few other
+credential headers) and of every cookie. When the guard asks for an approval or refuses to start the spec, the loop stops and that exit code (3, 4 or 125) is
 returned. Other exit codes: 1 an attempt failed, 2 usage, 4 a tool is not installed or the base URL is outside the scope, 5 bad state.
 """
 from __future__ import annotations
@@ -31,6 +42,7 @@ sys.dont_write_bytecode = True
 import argparse
 import base64
 import binascii
+import hashlib
 import json
 import os
 import posixpath
@@ -38,22 +50,27 @@ import re
 import shutil
 import stat
 from pathlib import Path
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 _HERE = Path(__file__).resolve().parent
 for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from common import guard_argv, paths, read_json, write_json_atomic  # noqa: E402
+from common import LedgerNoteError, guard_argv, note, paths, read_json, write_json_atomic  # noqa: E402
 import flows  # noqa: E402
 import origins  # noqa: E402
 import provision  # noqa: E402
+import qa_guard  # noqa: E402
 import scanrun  # noqa: E402
+import scope as scope_module  # noqa: E402
 import secrets_scrub  # noqa: E402
 
 ASSETS = _HERE.parent / "assets"
 ASSET_FILES = ("playwright.config.ts", "deep-qa-fixture.ts", "policy.ts")
+PACKAGE_JSON = {"private": True}
+PACKAGE_JSON_TEXT = json.dumps(PACKAGE_JSON, indent=2) + "\n"        # the bytes `init` writes (write_json_atomic's format) and `test` expects
+PROJECT_FOLDERS = ("specs", "results", "test-results", "heal")      # the only folders of the spec project besides the node_modules link
 META_SCHEMA = "deep-qa/web-project@1"
 META_FILE = "project.json"
 DEFAULT_ATTEMPTS = 3
@@ -64,6 +81,14 @@ RESET_HOLDER = "pw-project-reset"           # what the scanner lock names while 
 ATTEMPT_TIMEOUT = 1800.0
 MAX_LOG_BYTES = 262144
 MAX_SPEC_BYTES = 2097152
+MAX_HAR_BYTES = 64 * 1024 * 1024
+MAX_SCOPE_READ = 1024 * 1024
+# the environment of the spec child (ruling C1): these names of the controller's, the `DEEP_QA_*` names but those of a lease or a
+# KVM host, and the `${VAR}` names the scope and the flow reference; nothing else of the controller's environment reaches a spec
+SPEC_ENV_NAMES = ("PATH", "LANG", "LC_ALL", "TZ")
+SPEC_ENV_WITHHELD = ("DEEP_QA_LEASE", "DEEP_QA_KVM")
+HAR_SECRET_HEADERS = frozenset(("authorization", "proxy-authorization", "cookie", "set-cookie",
+                                "x-csrf-token", "x-xsrf-token", "x-api-key", "x-auth-token"))
 SOURCE_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
 PW_EXIT_CODES = (3, 4, 125)                  # the guard's ask (3), deny or unavailable (4) and refusal (125), as a wrapped Playwright run ends
 NODE_TOOL, BROWSER_TOOL = "web-node", "playwright-chromium"
@@ -137,7 +162,7 @@ def cmd_init(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
     (project / "results").mkdir(exist_ok=True)
     for name in ASSET_FILES:
         shutil.copyfile(str(ASSETS / name), str(project / name))
-    write_json_atomic(project / "package.json", {"private": True})
+    write_json_atomic(project / "package.json", PACKAGE_JSON)
     link = project / "node_modules"
     if link.is_symlink() or link.exists():
         link.unlink()
@@ -289,9 +314,19 @@ _TYPE_ONLY = re.compile(r"(?:import|export)\s+type\s+(?:[{*]|(?!from\b)[A-Za-z_$
 _IN_BROWSER = re.compile(r"\.\s*(?:evaluate|evaluateHandle|addInitScript|evaluateAll|\$eval|\$\$eval|waitForFunction)"
                          r"\s*(?:<[^()]*>)?\s*\(")
 _NODE_GLOBALS = ((re.compile(r"(?<![\w$.])fetch\s*\("), "fetch("),
+                 (re.compile(r"(?<![\w$.])fetch\b(?!\s*\()"), "fetch (used as a value)"),
                  (re.compile(r"\b(?:globalThis|global)\s*\.\s*fetch\b"), "globalThis.fetch"),
                  (re.compile(r"\bXMLHttpRequest\b"), "XMLHttpRequest"),
                  (re.compile(r"\bnew\s+WebSocket\s*\("), "new WebSocket("))
+# Bypass forms of the literal-token checks (final review, ruling C2): `require` or `fetch` used as a value (`const r = require`,
+# `(0, require)(...)`, `[require][0](...)`), computed member access on `globalThis` and `global` (`process[` is the `process` rule's) and a
+# `globalThis` or `global` taken as a value; and the whole-module forms of the Node builtins that reach a file, a process or a socket
+_REQUIRE_VALUE = re.compile(r"(?<![\w$.])require\b(?!\s*\()")
+_GLOBAL_COMPUTED = re.compile(r"(?<![\w$.])(globalThis|global)\s*\[")
+_GLOBAL_VALUE = re.compile(r"(?<![\w$.])(globalThis|global)\b(?!\s*(?:\.\s*[A-Za-z_$]|\[))")
+_STAR_IMPORT = re.compile(r"\b(?:import|export)\s*\*(?:\s*as\s+[\w$]+)?\s*from\s*" + _MARKER)
+_DEFAULT_IMPORT = re.compile(r"\bimport\s+(?!type\b)(?![{*])[A-Za-z_$][\w$]*\s*(?:,[^;]*?)?\s*from\s*" + _MARKER)
+NAMESPACE_MODULES = frozenset(("fs", "child_process", "net", "http", "https", "dgram", "worker_threads", "vm"))
 FIXTURE_MODULES = ("deep-qa-fixture", "deep-qa-fixture.ts", "deep-qa-fixture.js")
 NODE_NETWORK = frozenset(("http", "https", "http2", "net", "tls", "dgram", "dns", "child_process", "worker_threads",
                           "cluster", "vm", "inspector", "module", "process", "v8"))
@@ -361,6 +396,29 @@ def _import_sources(scan: "_Code", code: str) -> Tuple[List[Tuple[int, str]], Op
     return sources, None
 
 
+def _namespace_module(source: str) -> bool:
+    """Whether `source` is one of the Node builtins (`NAMESPACE_MODULES`) that a spec may use only by the names it needs."""
+    name = source[5:] if source.startswith("node:") else source
+    return name.split("/", 1)[0] in NAMESPACE_MODULES
+
+
+def _namespace_token(scan: "_Code", code: str) -> Optional[str]:
+    """The first whole-module use of a builtin in `NAMESPACE_MODULES`: `import * as x from`, `import x from`, `require('x')` or
+    `import('x')`. A named import (`import { readFileSync } from 'node:fs'`) is the way to use one."""
+    hits: List[Tuple[int, str]] = []
+    for kind, pattern in (("namespace import", _STAR_IMPORT), ("default import", _DEFAULT_IMPORT)):
+        for found in pattern.finditer(code):
+            source = scan.strings[int(found.group(1))] or ""
+            if _namespace_module(source):
+                hits.append((found.start(), "%s of '%s' (name what you need: import { readFileSync } from '%s')" % (kind, _clip(source), _clip(source))))
+    for found in _LOAD.finditer(code):
+        literal = _LITERAL_ARGUMENT.match(code, found.end())
+        source = "" if literal is None else scan.strings[int(literal.group(1))] or ""
+        if source and _namespace_module(source):
+            hits.append((found.start(), "%s of '%s'" % ("dynamic import" if code.startswith("import", found.start()) else "require", _clip(source))))
+    return min(hits)[1] if hits else None
+
+
 def _module_token(scan: "_Code", code: str, directory: str) -> Optional[str]:
     sources, nonliteral = _import_sources(scan, code)
     if nonliteral is not None:
@@ -369,7 +427,7 @@ def _module_token(scan: "_Code", code: str, directory: str) -> Optional[str]:
         problem = _module_problem(source, directory)
         if problem is not None:
             return problem
-    return None
+    return _namespace_token(scan, code)
 
 
 def _node_global_token(code: str) -> Optional[str]:
@@ -388,8 +446,9 @@ def _node_global_token(code: str) -> Optional[str]:
 
 def refused_token(text: str, directory: str = "specs") -> Optional[str]:
     """The first way `text` reaches around the browser policy, or None. Not a parser: it reads code with
-    comments and string text skipped, so a name built at run time (`page['req' + 'uest']`) is not seen; the
-    run-time denial in the fixture and the Chromium resolver rule are the other layers. `directory` is the
+    comments and string text skipped, so a name built at run time (`page['req' + 'uest']`) is not seen. It is a lint for
+    honest mistakes and not a boundary: a spec runs as Node on the controller host with only the allow-listed environment
+    of `spec_environment`, and a target you do not trust is tested in a session on a rented Docker host. `directory` is the
     folder of the file, relative to the project, for judging relative imports."""
     scan = _Code(text)
     code = "".join(scan.out)
@@ -414,9 +473,13 @@ def refused_token(text: str, directory: str = "specs") -> Optional[str]:
 
 def _node_escape_token(code: str) -> Optional[str]:
     """A name through which Node-side code reaches the network or a process, or None: `process` unless it is
-    `process.env`, `import.meta` and `_NODE_ESCAPE_NAMES`. The scan reads code, not strings or comments."""
+    `process.env`, `import.meta`, `_NODE_ESCAPE_NAMES`, `require` as a value and `globalThis` or `global` as a value or with a
+    computed member. The scan reads code, not strings or comments."""
     found = [(m.start(), "process") for m in _PROCESS_NOT_ENV.finditer(code)]
     found += [(m.start(), "import.meta") for m in _IMPORT_META.finditer(code)]
+    found += [(m.start(), "require (used as a value)") for m in _REQUIRE_VALUE.finditer(code)]
+    found += [(m.start(), "%s[ (computed member access)" % m.group(1)) for m in _GLOBAL_COMPUTED.finditer(code)]
+    found += [(m.start(), "%s (used as a value)" % m.group(1)) for m in _GLOBAL_VALUE.finditer(code)]
     for name in _NODE_ESCAPE_NAMES:
         found += [(m.start(), name) for m in re.finditer(r"(?<![\w$])%s(?![\w$])" % name, code)]
     return min(found)[1] if found else None
@@ -494,16 +557,67 @@ def _scan_files(project: Path, spec: str) -> List[Path]:
     return [p for p in chosen if p.is_file()]
 
 
-def check_spec(project: Path, spec: str) -> None:
-    """Refuse (Refused, code 2) when the spec or a helper reaches around the browser policy."""
+def scan_spec(project: Path, spec: str) -> Dict[str, str]:
+    """Refuse (Refused, code 2) when the spec or a helper reaches around the browser policy. Returns the SHA-256 (hex) of the bytes
+    the scan read, for the spec and every helper it read, by path relative to the project (posix)."""
+    digests: Dict[str, str] = {}
     for path in _scan_files(project, spec):
         if path.stat().st_size > MAX_SPEC_BYTES:
             raise Refused("%s is larger than %d bytes" % (path.name, MAX_SPEC_BYTES))
         relative = path.relative_to(project)
-        token = refused_token(path.read_bytes().decode("utf-8", "replace"), relative.parent.as_posix())
+        data = path.read_bytes()
+        token = refused_token(data.decode("utf-8", "replace"), relative.parent.as_posix())
         if token is not None:
             raise Refused("%s reaches around the browser policy (%s): import test and expect from the deep-qa "
                           "fixture (deep-qa-fixture.ts) and drive the app through the page" % (relative, token))
+        digests[relative.as_posix()] = hashlib.sha256(data).hexdigest()
+    return digests
+
+
+def check_spec(project: Path, spec: str) -> None:
+    """Refuse (Refused, code 2) when the spec or a helper reaches around the browser policy."""
+    scan_spec(project, spec)
+
+
+def _sha256_file(path: Path) -> Optional[str]:
+    """The SHA-256 (hex) of a regular file reached without a link, or None when it is not one or cannot be read."""
+    try:
+        if not stat.S_ISREG(os.lstat(str(path)).st_mode):
+            return None
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def check_project(project: Path, install: Path) -> None:
+    """Refuse (Refused, code 2) a spec project that is not the one `init` made: a copied file (the `ASSET_FILES` and
+    `package.json`) that differs from `assets/` or is missing, a `node_modules` that is not the link to the provisioned install, a
+    link inside `specs/`, or anything in the project folder but `specs/`, `results/`, `test-results/`, `heal/` and those. Playwright
+    runs the config, the fixture and `package.json` on the host without the spec scan, so they must be the plugin's own bytes. The
+    message names the file; `init` restores the copied files."""
+    expected = {name: hashlib.sha256((ASSETS / name).read_bytes()).hexdigest() for name in ASSET_FILES}
+    expected["package.json"] = hashlib.sha256(PACKAGE_JSON_TEXT.encode("utf-8")).hexdigest()
+    for name, digest in expected.items():
+        if _sha256_file(project / name) != digest:
+            raise Refused("%s differs from the plugin's copy (or is missing): run pw_project.py init to restore the copied files" % name)
+    link = project / "node_modules"
+    try:
+        points_there = stat.S_ISLNK(os.lstat(str(link)).st_mode) and os.readlink(str(link)) == str(install / "node_modules")
+    except OSError:
+        points_there = False
+    if not points_there:
+        raise Refused("node_modules is not the link to the provisioned %s install: run pw_project.py init to restore it" % NODE_TOOL)
+    allowed = set(expected) | set(PROJECT_FOLDERS) | {"node_modules"}
+    for name in sorted(os.listdir(str(project))):
+        if name not in allowed:
+            raise Refused("%s is in the spec project but is not one of its files (specs/, results/, test-results/, heal/ and the copied "
+                          "files): remove it" % _clip(name))
+        if name in PROJECT_FOLDERS and not stat.S_ISDIR(os.lstat(str(project / name)).st_mode):
+            raise Refused("%s must be a folder, not a file or a link" % name)
+    for here, dirs, files in os.walk(str(project / "specs"), followlinks=False):
+        for name in sorted(dirs + files):
+            if os.path.islink(os.path.join(here, name)):
+                raise Refused("%s is a link: a spec project holds no links under specs/" % Path(here, name).relative_to(project).as_posix())
 
 
 def _spec_filter(spec: str) -> str:
@@ -543,10 +657,58 @@ def _scrub_bodies(node: object, changed: List[bool]) -> object:
     return out
 
 
+def _redact_har(document: object) -> bool:
+    """Empty, in place, the values of the secret headers (`HAR_SECRET_HEADERS`) and of every cookie in a parsed HAR, request and
+    response; the names, the URLs, the statuses and the other headers stay. True when something changed."""
+    changed = False
+    log = document.get("log") if isinstance(document, dict) else None
+    entries = log.get("entries") if isinstance(log, dict) else None
+    for entry in entries if isinstance(entries, list) else ():
+        for side in (entry.get(k) for k in ("request", "response")) if isinstance(entry, dict) else ():
+            if not isinstance(side, dict):
+                continue
+            for header in side.get("headers") if isinstance(side.get("headers"), list) else ():
+                if (isinstance(header, dict) and isinstance(header.get("name"), str) and header["name"].lower() in HAR_SECRET_HEADERS
+                        and header.get("value")):
+                    header["value"] = ""
+                    changed = True
+            for cookie in side.get("cookies") if isinstance(side.get("cookies"), list) else ():
+                if isinstance(cookie, dict) and cookie.get("value"):
+                    cookie["value"] = ""
+                    changed = True
+    return changed
+
+
+def _redact_hars(folder: Path, done: "secrets_scrub.ScrubReport") -> None:
+    """Remove the secret header and cookie values from every `*.har` below `folder` (the fixture records them with the headers: only the
+    values of the scope are known by name, a session cookie the app set is not). A HAR that cannot be parsed or rewritten is removed,
+    never kept."""
+    if not folder.is_dir() or folder.is_symlink():
+        return
+    for here, dirs, files in os.walk(str(folder), followlinks=False):
+        dirs.sort()
+        for name in sorted(files):
+            path = Path(here) / name
+            if not name.endswith(".har") or path.is_symlink():
+                continue
+            label = path.relative_to(folder).as_posix()
+            try:
+                if path.stat().st_size > MAX_HAR_BYTES:
+                    raise ValueError("larger than %d bytes" % MAX_HAR_BYTES)
+                document = json.loads(path.read_text(encoding="utf-8"))
+                if _redact_har(document):
+                    write_json_atomic(path, document)
+                    done.record(label, "scrubbed")
+            except (ValueError, OSError, RecursionError):
+                outcome, why = secrets_scrub.remove(path, "its header values could not be removed")
+                done.record(label, outcome, why)
+
+
 def scrub_attempt(project: Path, flow: str, n: int, root: Path, run_id: str) -> "secrets_scrub.ScrubReport":
     """Hide the role and target secret values in what attempt `n` of `flow` left in the spec project: the JSON report (also
     inside its base64 bodies), the other files of `results/` and the attempt's own `test-results/<flow>-<n>/` (screenshots, the
-    HAR the fixture records). A text file that holds a value is rewritten with `***`; a binary file that holds one, or a file too
+    HAR the fixture records: its Authorization, Proxy-Authorization, Cookie and Set-Cookie values and its cookies are emptied first,
+    whatever the scope names). A text file that holds a value is rewritten with `***`; a binary file that holds one, or a file too
     large to scrub, is removed and recorded as a ledger note of the run. A report whose bodies cannot be scrubbed (not JSON,
     over `MAX_REPORT_BYTES`, or a rewrite that failed) is removed too, never kept: a value inside a base64 body is the one
     case the plain-text pass cannot reach. A file that cannot be removed is in `failed`, and the caller stops."""
@@ -567,6 +729,7 @@ def scrub_attempt(project: Path, flow: str, n: int, root: Path, run_id: str) -> 
             except (ValueError, OSError, RecursionError):
                 outcome, why = secrets_scrub.remove(report_file, "its attachment bodies could not be scrubbed")
                 done.record("results/%s" % report_file.name, outcome, why)
+        _redact_hars(project / "test-results" / ("%s-%d" % (flow, n)), done)
         done.extend(secrets_scrub.scrub_tree(project / "results", root))
         done.extend(secrets_scrub.scrub_tree(project / "test-results" / ("%s-%d" % (flow, n)), root))
     secrets_scrub.note_removed(root, run_id, "web", "playwright %s attempt %d" % (flow, n), done)
@@ -584,9 +747,45 @@ def _used_numbers(project: Path, flow: str) -> set:
             continue
         for name in names:
             match = pattern.fullmatch(name)
-            if match and (folder.name == "results" or name == match.group(0)):
+            if match:
                 found.add(int(match.group(1)))
     return found
+
+
+def _read_scope_text(root: Path) -> str:
+    try:
+        with open(str(paths.scope_file(root)), "rb") as handle:
+            return handle.read(MAX_SCOPE_READ).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def referenced_names(root: Path, flow: Mapping[str, object]) -> Set[str]:
+    """The `${VAR}` names a spec of `flow` may read besides the `DEEP_QA_*` ones: every name the scope file references (the roles' and the
+    targets' own: the guard resolves the targets' from its environment and fails without them) except one that only an ownership token
+    holds, and every name in the data of the flow's steps. Names only, never values."""
+    names = set(scope_module.VAR_RE.findall(_read_scope_text(root)))
+    try:
+        scope = qa_guard.load_state(root).scope
+    except Exception:                                  # a damaged scope has no roles to name: the guard refuses the run itself
+        scope = None
+    if scope is not None:
+        held = {n for role in scope.roles for value in role.values() if isinstance(value, str) for n in scope_module.VAR_RE.findall(value)}
+        tokens = {n for t in scope.targets if t.ownership is not None for n in scope_module.VAR_RE.findall(t.ownership.token)}
+        names -= tokens - held
+    names.update(scope_module.VAR_RE.findall(json.dumps(flow.get("steps", []))))
+    return names
+
+
+def spec_environment(environ: Mapping[str, str], names: Iterable[str], home: Path) -> Dict[str, str]:
+    """The environment the spec child gets (ruling C1): `SPEC_ENV_NAMES`, every `DEEP_QA_*` name but `SPEC_ENV_WITHHELD`, the variables
+    `names` (the scope's and the flow's references) and a `HOME` of its own. Nothing else of the controller's environment: a spec reads
+    `process.env` and may send what it finds to the app under test."""
+    env = {name: environ[name] for name in SPEC_ENV_NAMES if name in environ}
+    env.update({name: value for name, value in environ.items() if name.startswith("DEEP_QA_") and not name.startswith(SPEC_ENV_WITHHELD)})
+    env.update({name: environ[name] for name in names if name in environ})
+    env["HOME"] = str(home)
+    return env
 
 
 def cmd_test(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
@@ -618,8 +817,9 @@ def cmd_test(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
     spec = _spec_path(flow)
     if not (project / spec).is_file():
         _warn("warning: %s does not exist yet" % spec)
-    check_spec(project, spec)
+    spec_files = scan_spec(project, spec)
     install = _node_install(environ)
+    check_project(project, install)
     browsers = _browsers_path(environ)
     if not browsers.is_dir():
         _warn("warning: %s is not installed: run provision.py install --tool %s --yes" % (BROWSER_TOOL, BROWSER_TOOL))
@@ -636,6 +836,7 @@ def cmd_test(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
             held = scanrun.hold_scanner(root, args.run, RESET_HOLDER)
         except scanrun.Stop as exc:                # a held lock, a missing run or a lock file that cannot be used: the message says which; nothing was reset or run
             raise Refused("%s (--reset-between needs this run's scanner lock: nothing was reset or run)" % exc.message, 4)
+    names = referenced_names(root, flow)
     try:                                           # open at once: whatever raises from here on, the lock is let go
         if shared and args.reset_between and not sandboxed:
             _warn("warning: --reset-between has nothing to reset: the run has no sandbox; the attempts do not start from a clean state")
@@ -649,6 +850,10 @@ def cmd_test(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
                  "--root", str(root), "reset", "--run", args.run]
         done: List[Dict[str, object]] = []
         code = 0
+        try:                                       # what the scan read, before the spec runs: the interface `codify.py` reads
+            note(root, args.run, {"spec_files": spec_files}, surface="web")
+        except LedgerNoteError as exc:
+            raise Refused(exc.message, exc.code)
         for n in range(first, first + attempts):
             if n > first and resetting:
                 reset_code, _out, err = RUNNER(reset, env=dict(environ), cwd=str(root), timeout=ATTEMPT_TIMEOUT)
@@ -657,7 +862,9 @@ def cmd_test(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
                     code = 4
                     break
             report = project / "results" / ("%s-%d.json" % (args.flow, n))
-            env = dict(environ)
+            home = web / "home" / ("%s-%d" % (args.flow, n))
+            home.mkdir(parents=True, exist_ok=True, mode=0o700)
+            env = spec_environment(environ, names, home)
             env.update({"DEEP_QA_POLICY": str(policy_file), "DEEP_QA_BASE_URL": base,
                         "PLAYWRIGHT_BROWSERS_PATH": str(browsers), "PLAYWRIGHT_JSON_OUTPUT_FILE": str(report)})
             argv = guard_argv("--root", str(root), "run", "--target", base, "--class", cls, "--run", args.run,

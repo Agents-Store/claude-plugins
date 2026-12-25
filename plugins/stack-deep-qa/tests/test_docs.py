@@ -2294,7 +2294,7 @@ class WebLaneDocs(unittest.TestCase):                                           
         refs = self.refs()
         self.has(refs, "## Handing an id from one flow to the next")
         self.has(refs, "export DEEP_QA_ORDER_ID=\"$ORDER_ID\" python3")
-        self.has(refs, "`pw_project.py test` passes the environment of the call to the spec")
+        self.has(refs, "`DEEP_QA_*` variables of the call reach the spec")
 
     def test_a_second_role_is_another_flow_and_the_refused_calls_are_named(self):        # A3
         refs = self.refs()
@@ -2771,6 +2771,53 @@ class FwSafetyLane(unittest.TestCase):                                          
         self.assertIn("`ftp://host` is port 21", text)
         for path in (self.SKILL, self.CONTRACT):
             self.assertIn("PGP private key block", flat(path), path.name)
+
+
+class FwWebLane(unittest.TestCase):                                               # plan 6, final review fix lane fw-web (C1, C2, I2, I3)
+    WEB = pathlib.Path(PLUGIN) / "skills/web-qa"
+
+    def flat(self, relative: str) -> str:
+        return " ".join((self.WEB / relative).read_text(encoding="utf-8").split())
+
+    def has(self, text: str, needle: str) -> None:
+        self.assertTrue(needle in text, needle)
+
+    def test_the_docs_say_the_scan_is_a_lint_and_what_a_spec_runs_as(self):          # C2
+        for relative in ("SKILL.md", "references/flows-and-specs.md"):
+            text = self.flat(relative)
+            for needle in ("not a boundary", "as Node on the controller host", "allow-listed environment", "rented Docker host",
+                           "deep-qa/references/remote.md"):
+                self.has(text, needle)
+        refs = self.flat("references/flows-and-specs.md")
+        for needle in ("### What the spec runs as", "`DEEP_QA_LEASE*` and `DEEP_QA_KVM*`", "`PLAYWRIGHT_BROWSERS_PATH`",
+                       "`{\"spec_files\": {\"specs/<flow>.spec.ts\": \"<hex>\"}}`", "`import { readFileSync } from 'node:fs'`",
+                       "`import * as fs from 'node:fs'`", "`require` and `fetch` used as a value"):
+            self.has(refs, needle)
+
+    def test_no_document_still_claims_a_spec_cannot_start_a_process_or_send_a_request(self):   # C2: the sentence was false
+        for path in list(self.WEB.rglob("*.md")) + [pathlib.Path(PLUGIN) / "README.md"]:
+            text = " ".join(path.read_text(encoding="utf-8").split())
+            self.assertFalse("A spec cannot start a process or send a request from Node" in text, str(path))
+            self.assertFalse("passes the environment of the call to the spec" in text, str(path))
+
+    def test_the_project_checks_and_the_har_rule_are_written_down(self):             # I3, I2
+        refs = self.flat("references/flows-and-specs.md")
+        for needle in ("Nothing outside the spec project's own places", "compared by SHA-256", "`pw_project.py init` restores the copied files",
+                       "`specs/`, `results/`, `test-results/`, `heal/`"):
+            self.has(refs, needle)
+        source = (self.WEB / "scripts/pw_project.py").read_text(encoding="utf-8")
+        for needle in ("Authorization, Proxy-Authorization, Cookie and Set-Cookie", "{\"spec_files\": {"):
+            self.has(" ".join(source.split()), needle)
+
+    def test_every_name_the_docs_list_for_the_spec_environment_is_in_the_code(self):   # the sentence is true
+        import pw_project
+        refs = self.flat("references/flows-and-specs.md")
+        for name in pw_project.SPEC_ENV_NAMES + ("PLAYWRIGHT_BROWSERS_PATH",):
+            self.has(refs, "`%s`" % name)
+        for prefix in pw_project.SPEC_ENV_WITHHELD:
+            self.has(refs, "`%s*`" % prefix)
+        for name in pw_project.PROJECT_FOLDERS:
+            self.has(refs, "`%s/`" % name)
 
 
 if __name__ == "__main__":

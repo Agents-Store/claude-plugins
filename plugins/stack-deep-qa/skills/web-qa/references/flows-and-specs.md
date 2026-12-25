@@ -35,7 +35,12 @@ spec `pw_project.py test` uses `specs/<flow>.spec.ts`. A spec path that does not
 - **No `request` fixture** (and no `.request` property, no destructured `request`, `browser` or `playwright`): a spec drives the app through the `page`, never by an API call of its own. To make an object through the API, use `api_cmd.py hurl`.
 - **No `newContext`, `launch`, `launchPersistentContext` or `connectOverCDP`**: the run's one browser context carries the guard's routes. Another role is another flow.
 - **No Node-side network or code escape:** `fetch(`, `XMLHttpRequest` and `new WebSocket(` are allowed only inside the first argument of `page.evaluate` (which runs in the page); `process` is allowed only as `process.env`; `eval`, `Function`, `module`, `createRequire`,
-  `getBuiltinModule`, `binding` and `import.meta` are refused. A name that is built at run time is not seen by the scan, and the fixture and the browser's own rules deny it again when it runs.
+  `getBuiltinModule`, `binding` and `import.meta` are refused. So are `require` and `fetch` used as a value (`const r = require`, `(0, require)(...)`, `[fetch][0](...)`), a computed member of `globalThis` or `global` (`globalThis['proc' + 'ess']`) or either of them taken as a value, and the whole-module forms of `fs`, `child_process`, `net`, `http`, `https`, `dgram`, `worker_threads` and `vm`: `import * as fs from 'node:fs'`, `import fs from 'node:fs'`, `require('fs')` and `import('node:fs')`. Name what you need instead: `import { readFileSync } from 'node:fs'`.
+- **Nothing outside the spec project's own places.** Before every `test` the project must be the one `init` made: `playwright.config.ts`, `deep-qa-fixture.ts`, `policy.ts` and `package.json` must equal the plugin's copies (compared by SHA-256), `node_modules` must be the link `init` made to the provisioned install, `specs/` holds no link, and the project folder holds nothing but `specs/`, `results/`, `test-results/`, `heal/` and those files. The command refuses (exit 2) and names the file; `pw_project.py init` restores the copied files, and anything else you remove. Edit the config or the fixture in the plugin, never in a run's project.
+
+### What the spec runs as
+
+The scan above is a lint for honest mistakes, not a boundary. A name built at run time (`page['req' + 'uest']`, `globalThis[name]`) is not seen by a scanner that reads code, so a spec that wants to can still start a process, read or write a file or send a request from Node. A spec runs as Node on the controller host, as the user who runs `pw_project.py`, and Playwright loads it in-process. What the plugin does limit is what that Node can read: the spec child gets only `PATH`, a fresh `HOME` under the run's `web/home/`, `LANG`, `LC_ALL`, `TZ`, `PLAYWRIGHT_BROWSERS_PATH`, the `DEEP_QA_*` variables (except `DEEP_QA_LEASE*` and `DEEP_QA_KVM*`) and the variables the scope and the flow's steps reference by `${VAR}`. Nothing else of the controller's environment (cloud keys, tokens, other roles' passwords) reaches it. Before every `test` the scan writes one ledger note on the web surface that lists the SHA-256 of the spec and of every helper it read (`{"spec_files": {"specs/<flow>.spec.ts": "<hex>"}}`), so a later change shows. A target you do not trust (an app of unknown origin, a repository whose text steers the explorer) is not tested from the controller host: run the session on a rented Docker host and test it there ([remote](../../deep-qa/references/remote.md)).
 
 ## Roles and credentials
 
@@ -46,7 +51,7 @@ const email = process.env.QA_BUYER_EMAIL!;
 const password = process.env.QA_BUYER_PASSWORD!;
 ```
 
-`pw_project.py test` passes the environment of the call to the spec, so the variables must be set where the agent runs.
+`pw_project.py test` gives the spec an allow-listed environment (see [What the spec runs as](#what-the-spec-runs-as)): the variables the scope's roles and the flow's steps name as `${VAR}` reach it, so they must be set where the agent runs. Any other variable of the controller is absent from `process.env` in the spec.
 A spec never prints, attaches or asserts on a credential, and never calls `context.storageState()` or writes a state file:
 it logs in with the form every time, in a helper under `specs/` if several flows need it. Another role is another flow
 (and another context): never reuse one role's session for another.
@@ -109,11 +114,11 @@ export DEEP_QA_ORDER_ID="$ORDER_ID"
 python3 "${CLAUDE_SKILL_DIR}/scripts/pw_project.py" --root "$ROOT" test --run "$RUN" --flow admin-orders --attempts 1
 ```
 
-`pw_project.py test` passes the environment of the call to the spec through `qa_guard.py run`, so the spec reads `process.env.DEEP_QA_ORDER_ID`. An id is not a secret, but it belongs to this run: never commit it, and never write it into the spec as a literal that outlives the run. Without the environment, write the literal id into the second spec for this run only.
+`DEEP_QA_*` variables of the call reach the spec (`pw_project.py test` builds the spec's environment from an allow-list: [What the spec runs as](#what-the-spec-runs-as)), so the spec reads `process.env.DEEP_QA_ORDER_ID`. An id is not a secret, but it belongs to this run: never commit it, and never write it into the spec as a literal that outlives the run. Without the environment, write the literal id into the second spec for this run only.
 
 ## One-time codes
 
-A spec cannot start a process or send a request from Node, so it cannot call `totp.py` or `sandbox.py mail`.
+A spec does not call `totp.py` or `sandbox.py mail` (the scan refuses a process or a request from Node, and a spec that got around it would be outside the plugin's rules), so it computes or reads what it needs.
 
 - **TOTP**: compute the code inside the spec with `node:crypto` from the secret variable (a helper such as the one below,
   which gives the same code as `totp.py code --secret-env NAME`; compare them once for the account in question). During

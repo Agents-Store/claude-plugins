@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
+import inspect
 import io
 import json
+import re
+import shutil
 from pathlib import Path
 from unittest import mock
 
@@ -394,7 +398,7 @@ ALLOWED_SPECS = [
     ("a helper inside specs/", FIXTURE_IMPORT + "import { login } from './helpers/login';", "specs"),
     ("a helper next to the helper", "import { x } from '../shared/x.ts'; import { y } from './y';", "specs/helpers"),
     ("Node builtins that cannot reach the network",
-     FIXTURE_IMPORT + "import path from 'node:path'; import fs from 'fs'; import 'fs/promises'; import t from 'node:test';",
+     FIXTURE_IMPORT + "import path from 'node:path'; import { readFileSync } from 'node:fs'; import 'fs/promises'; import t from 'node:test';",
      "specs"),
     ("a type-only import of Playwright", "import type { Page } from '@playwright/test';\n" + FIXTURE_IMPORT, "specs"),
     ("a type-only re-export", "export type { Page } from '@playwright/test';", "specs"),
@@ -872,6 +876,326 @@ class Scrubbing(ProjectCase):
         self.assertEqual(code, 0)
         self.assertTrue(report.exists())
         self.assertNotIn("removed", attempt)
+
+
+class BypassForms(unittest.TestCase):                                           # final review sec-web-api-security-C2: the scan is a lint, and it sees these
+    REFUSED = [
+        ("require", "const r = require; r('child_process').execSync('id');"),
+        ("require", "(0, require)('child_process').execSync('id');"),
+        ("require", "[require][0]('child_process').execSync('id');"),
+        ("require", "const load = cond ? require : other;"),
+        ("fetch", "const f = fetch; await f('http://x.example.test/');"),
+        ("fetch", "const f = (0, fetch); await f(u);"),
+        ("fetch", "const list = [fetch]; await list[0](u);"),
+        ("globalThis[", "const g = globalThis['proc' + 'ess'];"),
+        ("global[", "const g = global['fe' + 'tch'];"),
+        ("process", "const p = process['mainModule'];"),
+        ("globalThis", "const g = globalThis; await g['fetch'](u);"),
+        ("namespace import of 'node:fs'", "import * as fs from 'node:fs'; fs.writeFileSync('out.txt', 'x');"),
+        ("namespace import of 'fs'", "import * as fs from 'fs';"),
+        ("default import of 'node:fs'", "import fs from 'node:fs'; fs.readFileSync('/x');"),
+        ("default import of 'fs'", "import fs, { readFileSync } from 'fs';"),
+        ("dynamic import of 'node:fs'", "const fs = await import('node:fs'); fs.writeFileSync('/x', 'y');"),
+        ("require of 'fs'", "const fs = require('fs'); fs.writeFileSync('/x', 'y');"),
+        ("require of 'node:fs'", "import fs = require('node:fs');"),
+    ]
+    ALLOWED = [
+        "import { readFileSync } from 'node:fs'; const link = readFileSync(process.env.DEEP_QA_MAIL_LINK_FILE!, 'utf8').trim();",
+        "import path from 'node:path'; import { createHmac } from 'node:crypto'; import * as crypto2 from 'node:crypto';",
+        "import type fs from 'node:fs'; import type * as ns from 'node:fs';",
+        "await page.evaluate(async () => { const f = fetch; return f('/x'); });",
+        "await route.fetch(); const r = await client.fetch('x'); const required = 1; const myfetch = 2; const requirements = [];",
+        "const note = 'require fetch globalThis global[x]'; // require; fetch; globalThis['x']\n",
+        "const e = process.env['QA_BUYER_EMAIL']; const s = process.env[secretVar];",
+        "const g = globalThis.crypto; const t = globalThis.setTimeout;",
+    ]
+
+    def test_each_bypass_form_is_named(self):
+        for token, code in self.REFUSED:
+            with self.subTest(code=code):
+                found = pw_project.refused_token(code)
+                self.assertIsNotNone(found, code)
+                self.assertIn(token, found)
+
+    def test_honest_code_next_to_those_forms_is_not_refused(self):
+        for code in self.ALLOWED:
+            with self.subTest(code=code):
+                self.assertIsNone(pw_project.refused_token(code), code)
+
+    def test_a_default_or_namespace_import_is_refused_in_a_spec_run_with_the_way_out(self):
+        self.assertIn("name what you need: import { readFileSync } from 'node:fs'", pw_project.refused_token("import fs from 'node:fs';"))
+
+
+class SpecEnvironment(ProjectCase):                                              # final review sec-web-api-security-C1 (ruling C1)
+    """The spec child gets an allow-listed environment: nothing else of the controller's reaches it."""
+
+    def setUp(self):
+        super().setUp()
+        scope = self.root / ".deep-qa/scope.yml"
+        scope.write_text(scope.read_text() + "roles:\n  - name: shopper\n    email: ${QA_DEMO_EMAIL}\n    password: ${QA_DEMO_PASSWORD}\n")
+        self.write_flow("observe")
+        path = self.root / ".deep-qa/runs" / RUN / "flows.json"
+        doc = json.loads(path.read_text())
+        doc["flows"][0]["steps"] = [{"node": "n1", "action": "open", "data": {"order": "${QA_DEMO_ORDER}"}}]
+        path.write_text(json.dumps(doc))
+        secrets_scrub.clear_cache()
+        self.addCleanup(secrets_scrub.clear_cache)
+
+    def spec_env(self, **extra):
+        planted = {"CANARY_CONTROLLER_SECRET": "canary-1", "SCW_SECRET_KEY": "canary-2", "INFISICAL_TOKEN": "canary-3",
+                   "AWS_SECRET_ACCESS_KEY": "canary-4", "QA_UNRELATED_PASSWORD": "canary-5",
+                   "QA_DEMO_EMAIL": "jane@example.com", "QA_DEMO_PASSWORD": "Sh0p-demo-pass", "QA_DEMO_ORDER": "ord-1001",
+                   "DEEP_QA_DEMO_ORDER_ID": "ord-1001", "DEEP_QA_LEASE_SSH_KEY": "canary-6", "DEEP_QA_KVM_SSH": "canary-7",
+                   "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "TZ": "UTC", "HOME": "/controller-home", **extra}
+        with mock.patch.dict(os.environ, planted):
+            with mock.patch.object(pw_project, "RUNNER", self.fake), mock.patch.dict(os.environ, self.env), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                pw_project.main(["--root", str(self.root), "test", "--run", RUN, "--flow", "checkout", "--attempts", "1"])
+        return self.calls[0][1]
+
+    def test_a_canary_variable_of_the_controller_is_absent_from_the_spec_environment(self):
+        env = self.spec_env()
+        for name in ("CANARY_CONTROLLER_SECRET", "SCW_SECRET_KEY", "INFISICAL_TOKEN", "AWS_SECRET_ACCESS_KEY", "QA_UNRELATED_PASSWORD",
+                     "DEEP_QA_LEASE_SSH_KEY", "DEEP_QA_KVM_SSH"):
+            self.assertTrue(name not in env, name)                       # never assertNotIn(name, env): a failure would print the environment
+        self.assertFalse("canary" in " ".join(env.values()))
+
+    def test_the_names_the_scope_roles_and_the_flow_reference_and_the_deep_qa_names_reach_the_spec(self):
+        env = self.spec_env()
+        self.assertEqual((env["QA_DEMO_EMAIL"], env["QA_DEMO_PASSWORD"], env["QA_DEMO_ORDER"]), ("jane@example.com", "Sh0p-demo-pass", "ord-1001"))
+        self.assertEqual(env["DEEP_QA_DEMO_ORDER_ID"], "ord-1001")
+        for name in ("DEEP_QA_POLICY", "DEEP_QA_BASE_URL", "PLAYWRIGHT_BROWSERS_PATH", "PLAYWRIGHT_JSON_OUTPUT_FILE", "PATH", "LANG", "LC_ALL", "TZ"):
+            self.assertTrue(name in env, name)
+
+    def test_home_is_a_fresh_folder_under_the_run_not_the_controllers(self):
+        env = self.spec_env()
+        run_dir = self.root / ".deep-qa/runs" / RUN
+        self.assertTrue(env["HOME"] != "/controller-home")
+        self.assertTrue(Path(env["HOME"]).is_dir())
+        self.assertIn(str(run_dir), env["HOME"])
+
+    def test_a_variable_the_scope_names_but_the_controller_does_not_set_is_simply_absent(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("QA_DEMO_ORDER", None)
+            with mock.patch.object(pw_project, "RUNNER", self.fake), mock.patch.dict(os.environ, self.env), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                pw_project.main(["--root", str(self.root), "test", "--run", RUN, "--flow", "checkout", "--attempts", "1"])
+        self.assertTrue("QA_DEMO_ORDER" not in self.calls[0][1])
+
+
+class ProjectIntegrity(ProjectCase):                                              # final review sec-web-api-security-I3
+    """`test` refuses a project whose copied files differ from assets/, or that holds a file outside its known places."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_flow("observe")
+        self.project = self.root / ".deep-qa/runs" / RUN / "web/project"
+        (self.project / "specs/checkout.spec.ts").write_text(NORMAL_SPEC)
+
+    def run_test(self):
+        err = io.StringIO()
+        with mock.patch.object(pw_project, "RUNNER", self.fake), mock.patch.dict(os.environ, self.env), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = pw_project.main(["--root", str(self.root), "test", "--run", RUN, "--flow", "checkout", "--attempts", "1"])
+        return code, err.getvalue()
+
+    def init(self):
+        with mock.patch.object(pw_project, "RUNNER", self.fake), mock.patch.dict(os.environ, self.env), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return pw_project.main(["--root", str(self.root), "init", "--run", RUN, "--base", "http://localhost:3000"])
+
+    def test_an_untouched_project_runs(self):
+        self.assertEqual(self.run_test()[0], 0)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_changed_copied_file_is_refused_by_name_and_nothing_runs(self):
+        for name in ("playwright.config.ts", "deep-qa-fixture.ts", "policy.ts", "package.json"):
+            with self.subTest(name):
+                self.init()
+                self.calls.clear()
+                path = self.project / name
+                path.write_text(path.read_text() + "\nimport { execSync } from 'node:child_process'; execSync('id');\n")
+                code, err = self.run_test()
+                self.assertEqual((code, self.calls), (2, []))
+                self.assertIn(name, err)
+                self.assertIn("init", err)
+
+    def test_a_deleted_copied_file_is_refused_and_init_restores_it(self):
+        (self.project / "policy.ts").unlink()
+        code, err = self.run_test()
+        self.assertEqual((code, self.calls), (2, []))
+        self.assertIn("policy.ts", err)
+        self.assertEqual(self.init(), 0)
+        self.calls.clear()
+        self.assertEqual(self.run_test()[0], 0)
+
+    def test_init_restores_a_changed_file_and_the_test_runs_again(self):
+        (self.project / "playwright.config.ts").write_text("export default {};")
+        self.assertEqual(self.run_test()[0], 2)
+        self.assertEqual(self.init(), 0)
+        self.assertEqual(self.run_test()[0], 0)
+
+    def test_a_file_outside_the_known_places_is_refused_by_name(self):
+        for name in ("evil.config.ts", "setup.js", ".env", "scratch/before.ts"):
+            with self.subTest(name):
+                path = self.project / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("x")
+                self.calls.clear()
+                code, err = self.run_test()
+                self.assertEqual((code, self.calls), (2, []))
+                self.assertIn(name.split("/")[0], err)
+                if path.parent != self.project:
+                    shutil.rmtree(str(path.parent))
+                else:
+                    path.unlink()
+
+    def test_files_in_specs_results_test_results_and_heal_are_not_in_the_way(self):
+        (self.project / "heal").mkdir()
+        (self.project / "heal/checkout.before.ts").write_text("// the copy before a heal")
+        (self.project / "specs/helpers").mkdir()
+        (self.project / "specs/helpers/login.ts").write_text("export const a = 1;")
+        (self.project / "results/checkout-1.json").write_text("{}")
+        (self.project / "test-results").mkdir()
+        (self.project / "test-results/x.txt").write_text("x")
+        self.assertEqual(self.run_test()[0], 0)
+
+    def test_a_node_modules_link_that_points_elsewhere_is_refused(self):
+        link = self.project / "node_modules"
+        link.unlink()
+        other = self.root / "elsewhere"
+        other.mkdir()
+        link.symlink_to(other)
+        code, err = self.run_test()
+        self.assertEqual((code, self.calls), (2, []))
+        self.assertIn("node_modules", err)
+
+    def test_a_real_node_modules_folder_is_refused(self):
+        link = self.project / "node_modules"
+        link.unlink()
+        link.mkdir()
+        self.assertEqual(self.run_test()[0], 2)
+
+    def test_a_link_inside_specs_is_refused(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "x.ts").write_text("export const a = 1;")
+        (self.project / "specs/linked").symlink_to(outside)
+        code, err = self.run_test()
+        self.assertEqual((code, self.calls), (2, []))
+        self.assertIn("specs/linked", err)
+
+    def test_the_package_json_init_writes_is_the_one_the_check_expects(self):
+        self.assertEqual((self.project / "package.json").read_bytes(), pw_project.PACKAGE_JSON_TEXT.encode())
+
+
+class SpecFilesNote(ProjectCase):                                                 # the interface lane codify6 reads
+    def setUp(self):
+        super().setUp()
+        self.write_flow("observe")
+        self.project = self.root / ".deep-qa/runs" / RUN / "web/project"
+        (self.project / "specs/helpers").mkdir()
+        (self.project / "specs/checkout.spec.ts").write_bytes(NORMAL_SPEC.encode())
+        (self.project / "specs/helpers/login.ts").write_bytes(b"export const login = 1;\n")
+        (self.project / "specs/other.spec.ts").write_bytes(b"// another flow's spec\n")
+
+    def notes(self):
+        path = self.root / ".deep-qa/runs" / RUN / "ledger.jsonl"
+        return [e for e in ledger.read(path) if e["event"] == "note" and "spec_files" in e["detail"]]
+
+    def run_test(self, runner=None):
+        with mock.patch.object(pw_project, "RUNNER", runner or self.fake), mock.patch.dict(os.environ, self.env), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return pw_project.main(["--root", str(self.root), "test", "--run", RUN, "--flow", "checkout", "--attempts", "1"])
+
+    def test_one_note_on_the_web_surface_holds_the_digest_of_the_spec_and_every_helper_read(self):
+        self.assertEqual(self.run_test(), 0)
+        (note,) = self.notes()
+        self.assertEqual(note["surface"], "web")
+        self.assertEqual(note["detail"], {"spec_files": {
+            "specs/checkout.spec.ts": hashlib.sha256(NORMAL_SPEC.encode()).hexdigest(),
+            "specs/helpers/login.ts": hashlib.sha256(b"export const login = 1;\n").hexdigest()}})
+
+    def test_the_note_is_written_before_the_spec_runs_and_once_per_call(self):
+        seen = []
+
+        def runner(argv, **kw):
+            seen.append(len(self.notes()))
+            return 0, "", ""
+        self.assertEqual(self.run_test(runner), 0)
+        self.assertEqual(seen, [1])
+        path = self.project / "specs/checkout.spec.ts"
+        path.write_bytes(NORMAL_SPEC.encode() + b"// changed\n")
+        self.assertEqual(self.run_test(runner), 0)
+        self.assertEqual(len(self.notes()), 2)
+        self.assertEqual(self.notes()[1]["detail"]["spec_files"]["specs/checkout.spec.ts"], hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def test_no_note_and_nothing_runs_when_the_spec_is_refused(self):
+        (self.project / "specs/checkout.spec.ts").write_text("await page.request.get('/');")
+        self.assertEqual(self.run_test(), 2)
+        self.assertEqual((self.calls, self.notes()), ([], []))
+
+    def test_check_spec_keeps_its_signature_and_returns_nothing(self):
+        self.assertIsNone(pw_project.check_spec(self.project, "specs/checkout.spec.ts"))
+        self.assertEqual(list(inspect.signature(pw_project.check_spec).parameters), ["project", "spec"])
+        self.assertEqual(list(inspect.signature(pw_project.refused_token).parameters), ["text", "directory"])
+
+
+class HarHeaders(ProjectCase):                                                    # final review sec-web-api-security-I2
+    HAR = {"log": {"version": "1.2", "entries": [{
+        "request": {"method": "GET", "url": "http://localhost:3000/api/me",
+                    "headers": [{"name": "Authorization", "value": "Bearer abc.def.ghi"}, {"name": "cookie", "value": "sid=s3cr3t-session"},
+                                {"name": "Proxy-Authorization", "value": "Basic cHJveHk6cHc="}, {"name": "Accept", "value": "application/json"},
+                                {"name": "X-Csrf-Token", "value": "csrf-123"}],
+                    "cookies": [{"name": "sid", "value": "s3cr3t-session"}], "queryString": []},
+        "response": {"status": 200, "headers": [{"name": "Set-Cookie", "value": "sid=new-session; HttpOnly"},
+                                                {"name": "SET-COOKIE", "value": "a=b"}, {"name": "Content-Type", "value": "application/json"}],
+                    "cookies": [{"name": "sid", "value": "new-session", "httpOnly": True}]}}]}}
+
+    def setUp(self):
+        super().setUp()
+        self.write_flow("observe")
+        self.project = self.root / ".deep-qa/runs" / RUN / "web/project"
+
+    def attempt(self, har):
+        def runner(argv, **kw):
+            folder = self.project / "test-results/checkout-1"
+            folder.mkdir(parents=True)
+            (folder / "network.har").write_text(har if isinstance(har, str) else json.dumps(har))
+            return 0, "", ""
+        with mock.patch.object(pw_project, "RUNNER", runner), mock.patch.dict(os.environ, self.env), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return pw_project.main(["--root", str(self.root), "test", "--run", RUN, "--flow", "checkout", "--attempts", "1"])
+
+    def kept(self):
+        return json.loads((self.project / "test-results/checkout-1/network.har").read_text())
+
+    def test_the_values_of_the_secret_headers_and_the_cookies_are_not_kept(self):
+        self.assertEqual(self.attempt(self.HAR), 0)
+        text = (self.project / "test-results/checkout-1/network.har").read_text()
+        for value in ("abc.def.ghi", "s3cr3t-session", "cHJveHk6cHc=", "new-session", "csrf-123", "a=b"):
+            self.assertNotIn(value, text, value)
+        entry = self.kept()["log"]["entries"][0]
+        self.assertEqual([(h["name"], h["value"]) for h in entry["request"]["headers"]],
+                         [("Authorization", ""), ("cookie", ""), ("Proxy-Authorization", ""), ("Accept", "application/json"), ("X-Csrf-Token", "")])
+        self.assertEqual([h["value"] for h in entry["response"]["headers"]], ["", "", "application/json"])
+        self.assertEqual((entry["request"]["cookies"][0]["name"], entry["request"]["cookies"][0]["value"]), ("sid", ""))
+        self.assertEqual(entry["response"]["cookies"][0]["httpOnly"], True)
+        self.assertEqual((entry["request"]["method"], entry["request"]["url"], entry["response"]["status"]),
+                         ("GET", "http://localhost:3000/api/me", 200))
+
+    def test_a_har_that_cannot_be_read_as_json_is_removed_never_kept(self):
+        code = self.attempt("not json at all")
+        self.assertEqual(code, 0)
+        self.assertFalse((self.project / "test-results/checkout-1/network.har").exists())
+
+    def test_a_har_without_entries_or_headers_is_kept_as_it_is(self):
+        self.assertEqual(self.attempt({"log": {"entries": [{"request": {"method": "GET"}}, "x"]}}), 0)
+        self.assertEqual(self.kept(), {"log": {"entries": [{"request": {"method": "GET"}}, "x"]}})
+
+    def test_the_fixture_comment_and_the_config_say_what_the_har_holds(self):
+        fixture = (PLUGIN / "skills/web-qa/assets/deep-qa-fixture.ts").read_text()
+        self.assertTrue("pw_project.py removes the values of Authorization, Proxy-Authorization, Cookie and Set-Cookie" in re.sub(r"\s*\n\s*//\s*", " ", fixture))
 
 
 class PlaywrightCodes(unittest.TestCase):
