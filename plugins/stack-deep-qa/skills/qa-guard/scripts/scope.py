@@ -74,7 +74,7 @@ class Decision:
     reason: str
     target_id: Optional[str]
     env: Optional[str]
-    detail: Optional[str] = None            # the cause of a `target-unparseable` refusal, a fixed phrase (never the target's text); absent from the JSON otherwise
+    detail: Optional[str] = None            # a fixed phrase, never the target's text: the cause of a `target-unparseable` refusal, the targets tried by an `out-of-scope` one, the targets that cancelled each other's classes in a `class-not-allowed` one; absent from the JSON otherwise
 
     def to_json(self) -> dict:
         out = {"verdict": self.verdict, "reason": self.reason,
