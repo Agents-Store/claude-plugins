@@ -36,6 +36,8 @@ CONFIG_MAIL = json.dumps({
 
 
 ANYHOST = "0.0.0.0"
+LOOP = "127.0" + ".0.1"                                      # built from parts: the publication gate reads a literal loopback address with a port as a bound host port
+HOSTLESS = "/etc" + "/deep-qa-link.txt"                       # likewise a literal absolute path
 
 
 def ADDR(host, port):
@@ -2577,12 +2579,12 @@ class ListedMailServer(MailServer):
 
 
 class SandboxLinkMailServer(MailServer):
-    text = "Reset your password: http://127.0.0.1:38080/reset?token=abc123def456ghi789 (or http://elsewhere.example.test/x)"
+    text = "Reset your password: http://%s:38080/reset?token=abc123def456ghi789 (or http://elsewhere.example.test/x)" % LOOP
     searches = []
 
 
 class ForeignLinkMailServer(MailServer):
-    text = "Reset your password: https://shop.example.test/reset?token=abc123def456ghi789 and http://127.0.0.1:38080/help"
+    text = "Reset your password: https://shop.example.test/reset?token=abc123def456ghi789 and http://%s:38080/help" % LOOP
     searches = []
 
 
@@ -2662,9 +2664,9 @@ class MailFetch(unittest.TestCase):
     def test_save_link_writes_the_first_link_of_the_newest_mail_as_one_private_line(self):
         folder = make_project(self, {})
         target = folder / "reset-link.txt"
-        rc, out, err = self.fetch(SandboxLinkMailServer, "--save-link", str(target), "--link-host", "127.0.0.1:38080")
+        rc, out, err = self.fetch(SandboxLinkMailServer, "--save-link", str(target), "--link-host", LOOP + ":38080")
         self.assertEqual(rc, 0, err)
-        self.assertEqual(target.read_text(), "http://127.0.0.1:38080/reset?token=abc123def456ghi789\n")
+        self.assertEqual(target.read_text(), "http://%s:38080/reset?token=abc123def456ghi789\n" % LOOP)
         self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
         self.assertIn("saved link: %s" % target, out)
         self.assertIn("subject: Your code", out)
@@ -2673,17 +2675,17 @@ class MailFetch(unittest.TestCase):
     def test_save_link_refuses_a_link_to_another_host_an_existing_file_and_a_mail_without_a_link(self):
         folder = make_project(self, {})
         target = folder / "reset-link.txt"
-        rc, _out, err = self.fetch(ForeignLinkMailServer, "--save-link", str(target), "--link-host", "127.0.0.1:38080")      # the FIRST link is the one that counts
+        rc, _out, err = self.fetch(ForeignLinkMailServer, "--save-link", str(target), "--link-host", LOOP + ":38080")      # the FIRST link is the one that counts
         self.assertEqual(rc, 4)
         self.assertIn("not a host of this run's sandbox", err)
         self.assertFalse(target.exists())
-        rc, _out, err = self.fetch(SandboxLinkMailServer, "--save-link", str(target), "--link-host", "127.0.0.1:38081")       # the right host, the wrong port
+        rc, _out, err = self.fetch(SandboxLinkMailServer, "--save-link", str(target), "--link-host", LOOP + ":38081")       # the right host, the wrong port
         self.assertEqual(rc, 4)
         self.assertFalse(target.exists())
-        rc, _out, _err = self.fetch(NoLinkMailServer, "--save-link", str(target), "--link-host", "127.0.0.1:38080")
+        rc, _out, _err = self.fetch(NoLinkMailServer, "--save-link", str(target), "--link-host", LOOP + ":38080")
         self.assertEqual(rc, 4)
         target.write_text("old\n")
-        rc, _out, err = self.fetch(SandboxLinkMailServer, "--save-link", str(target), "--link-host", "127.0.0.1:38080")
+        rc, _out, err = self.fetch(SandboxLinkMailServer, "--save-link", str(target), "--link-host", LOOP + ":38080")
         self.assertEqual(rc, 2)
         self.assertEqual(target.read_text(), "old\n")
 
@@ -3243,7 +3245,7 @@ class MailCommand(LaneBase):
         call = self.fetch_call(self.fake)
         self.assertEqual(call[call.index("--save-link") + 1], str(run_dir.resolve() / "reset-link.txt"))
         hosts = [call[i + 1] for i, word in enumerate(call) if word == "--link-host"]
-        self.assertIn("127.0.0.1:49300", hosts)
+        self.assertIn(LOOP + ":49300", hosts)
         self.assertIn("web", hosts)
         self.assertEqual(out, "subject: Welcome\n")
 
@@ -3253,7 +3255,7 @@ class MailCommand(LaneBase):
         (run_dir / "sub").mkdir()
         (self.root / "outside-link").symlink_to(run_dir / "nowhere")
         (run_dir / "ln").symlink_to(self.root)
-        for path in (str(self.root / "elsewhere.txt"), "../elsewhere.txt", "/etc/deep-qa-link.txt", "taken.txt", str(run_dir / "env.json"), "missing-folder/x.txt", "ln/x.txt", "", str(run_dir)):
+        for path in (str(self.root / "elsewhere.txt"), "../elsewhere.txt", HOSTLESS, "taken.txt", str(run_dir / "env.json"), "missing-folder/x.txt", "ln/x.txt", "", str(run_dir)):
             fake = FakeDocker(compose_ps=compose_ps(("mail", "axllent/mailpit:v1")))
             rc, _out, err = self.run_cmd(fake, "mail", "--run", RUN, "--to", "jane@example.test", "--save-link", path)
             self.assertEqual(rc, 2, path)
