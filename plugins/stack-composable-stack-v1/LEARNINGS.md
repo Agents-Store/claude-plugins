@@ -1,5 +1,12 @@
 # LEARNINGS
 
+## 2026-12-26 — refresh: narrower private-network setting for NocoDB webhooks
+
+**Problem:** `nocodb-to-n8n` offered only `NC_WEBHOOK_ALLOW_PRIVATE_NETWORK=true` for a self-hosted NocoDB that calls n8n on a private network. That switch turns the address check off for every webhook. NocoDB 2026.12.0 added `NC_SSRF_ALLOWED_CIDRS`, which opens only the named ranges and keeps cloud metadata addresses refused. The same release dropped `createScript`, `createWorkflow`, `duplicateScript` and `duplicateWorkflow` from the MCP server, so the test snapshot still listed four tools that no longer exist.
+**Fix:** The skill names the range list first and the switch as the broader option. The four tools left the NocoDB snapshot; no skill used them. Checked with no other change needed: n8n 3.7.6, n8n-mcp 2.109.0, Trigger.dev 4.9.10, the prebuilt PostgreSQL tools of MCP Toolbox 1.21.0 (unchanged) and PostgREST 18.0 (its breaking changes touch nothing this plugin says). `[upstream]` pinned to these versions and to NocoDB 2026.12.0.
+**Source:** https://github.com/nocodb/nocodb/releases/tag/2026.12.0 ; https://nocodb.com/docs/self-hosting/environment-variables ; https://github.com/PostgREST/postgrest/releases/tag/v18.0 ; https://github.com/googleapis/mcp-toolbox/releases/tag/v1.21.0 (all read 2026-12-26)
+**Severity:** Minor
+
 ## 2026-12-13 — refresh: Node.js requirement of the two `npx` MCP servers
 
 **Problem:** `.mcp.json` starts `trigger.dev@latest mcp` and `n8n-mcp` through `npx`, and `init-project` said nothing about Node.js. The Trigger.dev CLI needs Node.js 22.22 or later since 4.9.7 (4.9.3 accepted 18.20), and `n8n-mcp` declares `^22.23.4 || ^24.22.1 || >=26.12.1`, so a machine on an older release can lose one or both servers with no hint in the skill.
