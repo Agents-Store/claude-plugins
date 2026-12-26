@@ -697,6 +697,7 @@ class Api(ApiBase):
                             ("-o", "/out"), ("--reportFormat", "JUNIT"), ("--paths", "/orders,/orders/{id}")):
             self.assertEqual(args[args.index(flag) + 1], value, flag)
         self.assertIn("--no-checkUpdate", args)
+        self.assertIn("--noProxy", args)                                              # CATS 16 would read HTTP_PROXY otherwise
         self.assertNotIn("-H", args)
         self.assertEqual(tail[tail.index("--workdir") + 1], "/out")
         text = " ".join(tail)
@@ -1918,6 +1919,7 @@ class Staging(ApiBase):
         args = self.after_image(argv, "debian@") if any(w.startswith("debian@") for w in tail) else tail[tail.index("/tools/cats/cats"):]
         self.assertEqual(args[args.index("--proxyHost") + 1], "qa-%s-egress" % RUN)       # CATS 15.6.0: --proxyHost and --proxyPort
         self.assertEqual(args[args.index("--proxyPort") + 1], "3128")
+        self.assertNotIn("--noProxy", args)
         self.assertEqual(args[args.index("-s") + 1], STAGING)
         self.assertEqual(args[args.index("--maxRequestsPerMinute") + 1], "120")
         self.assertNotIn("container:", " ".join(argv))

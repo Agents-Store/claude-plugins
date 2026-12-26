@@ -93,12 +93,12 @@ from cmdkit import Stop, container_name as _container_name, file_arg as _file_ar
 from cmdkit import need_run as _need_run, need_scope as _scope, warn as _warn  # noqa: E402,F401
 import secrets_scrub  # noqa: E402
 
-# Every fuzzer of `cats list --fuzzers` at 15.6.0 whose name holds `VeryLarge`, or `Large` with `Headers`, `Values`
-# or `Strings`: they send payloads whose size is the attack, not the input.
+# Every fuzzer of CATS 16.0.1 whose name holds `VeryLarge`, or `Large` with `Headers`, `Values` or `Strings`, and
+# `MultipartOversizedFile` (file parts of 10 MB): they send payloads whose size is the attack, not the input.
 PAYLOAD_BOMB_FUZZERS: Tuple[str, ...] = (
     "LargeNumberOfRandomAlphanumericHeaders", "LargeNumberOfRandomHeaders", "VeryLargeDecimalsInNumericFields",
     "VeryLargeIntegersInNumericFields", "VeryLargeStringsInFields", "VeryLargeStringsInHeaders",
-    "VeryLargeUnicodeStringsInFields", "VeryLargeUnicodeStringsInHeaders")
+    "VeryLargeUnicodeStringsInFields", "VeryLargeUnicodeStringsInHeaders", "MultipartOversizedFile")
 # TRACE is allowed since plan 6 task 11 (it is a `mutate` method, like every one that is not a read): a Schemathesis failure can be a
 # TRACE request, and its replay has to send that method. CONNECT stays refused (ruling M09).
 HURL_METHODS = ("GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE", "TRACE")
@@ -143,9 +143,9 @@ def _host_port_flags(proxy: str) -> List[str]:
 
 # The proxy option of each tool that may run against a host that is not the run's sandbox: the arguments that point it at the egress
 # proxy `http://qa-<run>-egress:3128`. Read at the pins (see the references):
-# - Schemathesis 4.34.4: `--proxy URL`, "Set the proxy for all network requests" (`src/schemathesis/cli/options.py` `PROXY`); the schema
+# - Schemathesis 4.36.5: `--proxy URL`, "Set the proxy for all network requests" (`src/schemathesis/cli/options.py` `PROXY`); the schema
 #   fetch takes it too (`config/_projects.py` `schema_request_kwargs`, `proxies`).
-# - CATS 15.6.0: `--proxyHost` and `--proxyPort` (`src/main/java/com/endava/cats/args/AuthArguments.java`; an HTTP `Proxy` handed to the
+# - CATS 16.0.1: `--proxyHost` and `--proxyPort` (`src/main/java/com/endava/cats/args/AuthArguments.java`; an HTTP `Proxy` handed to the
 #   OkHttp client in `io/ServiceCaller.java`).
 # - Hurl 8.1.0: `-x, --proxy <[PROTOCOL://]HOST[:PORT]>` (`docs/manual/hurl.md`; `packages/hurl/src/cli/options/commands.rs` `proxy()`).
 # A tool that is not in this table has no proxy option and is refused for staging: the internal network gives it no route anyway.
@@ -183,7 +183,7 @@ RUNNER = provision.RUNNER            # patchable, as in provision.py: runner(arg
 
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", re.ASCII)
 _CHECKS_RE = re.compile(r"(?:all|[a-z][a-z0-9_]*(?:,[a-z][a-z0-9_]*)*)", re.ASCII)
-LOGOUT_ROUTES = "(?i)/(log-?out|sign-?out|log_out|sign_out)(/|$)"     # --exclude-path-regex of a role run: Schemathesis 4.34.4 has `--exclude-path-regex` (cli/commands/run/filters.py)
+LOGOUT_ROUTES = "(?i)/(log-?out|sign-?out|log_out|sign_out)(/|$)"     # --exclude-path-regex of a role run: Schemathesis 4.36.5 has `--exclude-path-regex` (cli/commands/run/filters.py)
 HEARTBEAT_SECONDS = 60.0                                               # a run that prints nothing says it is alive this often (on standard error)
 _OPERATION_RE = re.compile(r"[A-Z]+ /[^\s]{0,298}", re.ASCII)
 _SPEC_PATH_RE = re.compile(r"/[^\s#]{0,300}", re.ASCII)
@@ -1142,7 +1142,7 @@ def cmd_cats(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         arguments += ["--paths", ",".join(paths_list)]
     if token is not None:
         arguments += ["-H", "Authorization=$$" + AUTH_ENV]
-    arguments += proxy_arguments
+    arguments += proxy_arguments or ["--noProxy"]  # CATS 16 reads HTTP_PROXY, HTTPS_PROXY and ALL_PROXY unless told not to
 
     def build(all_mounts: Sequence[Mount], network: str) -> List[str]:
         command = provision.docker_argv(CATS_IMAGE, arguments, lock=lock, network=network, mounts=all_mounts,

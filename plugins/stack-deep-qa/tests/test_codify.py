@@ -3666,7 +3666,7 @@ class CodifyCompanions(unittest.TestCase):
     def test_running_md_prints_the_dev_dependencies_the_node_floor_and_the_lockfile_sentence(self):
         text = self.write_rich()
         section = text.split("## Dev dependencies")[1].split("## What was not generated")[0]
-        self.assertIn("`@playwright/test`: 1.65.2", section)
+        self.assertIn("`@playwright/test`: 1.66.1", section)
         self.assertIn("`@axe-core/playwright`", section)
         self.assertRegex(section, r"need Node [0-9]+\.[0-9]+\.[0-9]+ or later")
         self.assertIn("project's own lockfile", section)

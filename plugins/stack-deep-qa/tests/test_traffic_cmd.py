@@ -1147,7 +1147,7 @@ class Remote(Base):
         self.assertIn("--listen-host %s " % LOOP, script)
         self.assertRegex(script, r"--listen-port [0-9]{5} ")
         self.assertIn('"$HOME"', script)
-        self.assertIn(".cache/deep-qa/tools/mitmproxy/12.3.1/.venv/bin/mitmdump", script)       # the pinned install on the host, not this machine's
+        self.assertIn(".cache/deep-qa/tools/mitmproxy/12.3.2/.venv/bin/mitmdump", script)       # the pinned install on the host, not this machine's
         self.assertNotIn(str(self.tools_dir), script)
         self.assertIn("exec timeout --signal=TERM %d " % int(30 + traffic_cmd.SETUP_S), script)      # the host ends the proxy by itself when the guard's limit does
         self.assertIn("allowlist_file=", script)
@@ -1881,7 +1881,7 @@ class Script(unittest.TestCase):
 class Pins(unittest.TestCase):
     def test_mitmproxy_needs_python_3_12_and_the_doctor_says_so(self):
         entry = LOCK["tools"]["mitmproxy"]
-        self.assertEqual((entry["source"], entry["python"], entry["version"]), ("pypi", "3.12", "12.3.1"))
+        self.assertEqual((entry["source"], entry["python"], entry["version"]), ("pypi", "3.12", "12.3.2"))
         self.assertEqual(entry["bins"]["mitmdump"], ".venv/bin/mitmdump")
         self.assertIn("android", entry["surfaces"])                                  # `lease.py prepare --surface android` installs it on the host
         import lease

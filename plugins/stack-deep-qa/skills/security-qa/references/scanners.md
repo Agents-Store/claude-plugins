@@ -15,13 +15,13 @@ project with an Android or iOS surface; it is in [Mobile](#mobile) below.
 
 | Tool (pin, licence) | Command after the image's entrypoint | Source at the tag |
 |---|---|---|
-| Opengrep 2.1.0, LGPL-2.1, release binary in `debian-slim` | `/tools/opengrep/opengrep scan --config /rules/<id>.json ... --sarif -o /out/opengrep.sarif /src` | `src/osemgrep/cli_scan/Scan_CLI.ml` (`--sarif`, `-o`/`--output`, `-c`/`--config`) |
-| OSV-Scanner 2.7.1, Apache-2.0 | `scan source -r --offline --format sarif --output-file /out/osv.sarif /src` | `cmd/osv-scanner/internal/helper/flags.go` (`--offline` sets `offline-vulnerabilities` and `no-resolve`; `--format`; `--output-file`; the cache folder is `--local-db-path` or `OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY`), `internal/reporter/format.go` (`sarif`) |
-| Syft 1.57.2, Apache-2.0 | `scan dir:/src -o cyclonedx-json=/out/sbom.cdx.json` | `cmd/syft/internal/options/output.go` (`-o <format>=<file>`), `options/update_check.go` and `test/cli/utils_test.go` (`SYFT_CHECK_FOR_APP_UPDATE=false`) |
+| Opengrep 2.2.0, LGPL-2.1, release binary in `debian-slim` | `/tools/opengrep/opengrep scan --config /rules/<id>.json ... --sarif -o /out/opengrep.sarif /src` | `src/osemgrep/cli_scan/Scan_CLI.ml` (`--sarif`, `-o`/`--output`, `-c`/`--config`) |
+| OSV-Scanner 2.8.1, Apache-2.0 | `scan source -r --offline --format sarif --output-file /out/osv.sarif /src` | `cmd/osv-scanner/internal/helper/flags.go` (`--offline` sets `offline-vulnerabilities` and `no-resolve`; `--format`; `--output-file`; the cache folder is `--local-db-path` or `OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY`), `internal/reporter/format.go` (`sarif`) |
+| Syft 1.58.0, Apache-2.0 | `scan dir:/src -o cyclonedx-json=/out/sbom.cdx.json` | `cmd/syft/internal/options/output.go` (`-o <format>=<file>`), `options/update_check.go` and `test/cli/utils_test.go` (`SYFT_CHECK_FOR_APP_UPDATE=false`) |
 | Trivy 0.69.3, Apache-2.0 | `fs --scanners vuln,misconfig --format sarif -o /out/trivy.sarif --cache-dir /cache --skip-db-update --skip-java-db-update --skip-check-update --offline-scan --disable-telemetry --skip-version-check /src` | `pkg/flag/db_flags.go`, `rego_flags.go`, `scan_flags.go`, `global_flags.go`, `report_flags.go`; `pkg/commands/app.go` (`fs` uses the memory cache) |
 | zizmor 1.33.1, MIT | `--offline --format sarif /src` (the report is on standard output; zizmor finds `.github/workflows` itself and writes each path relative to its input) | `crates/zizmor/src/cli.rs` (`--offline`, `--format`), `main.rs` (SARIF exits 0), `output/sarif.rs` |
 | Betterleaks 1.10.1, MIT | `dir /src --report-format sarif --report-path /out/betterleaks.sarif --no-banner --redact=100` | `cmd/root.go` (persistent flags; `--redact` has a bare default of 100), `report/sarif.go` |
-| TruffleHog 3.100.1, AGPL-3.0 | `filesystem /src --json --no-verification --no-update` with `--entrypoint trufflehog` (the report is on standard output) | `main.go` (`--json`, `--no-verification`, `--no-update`), `pkg/output/json.go`, `entrypoint.sh` |
+| TruffleHog 3.101.0, AGPL-3.0 | `filesystem /src --json --no-verification --no-update` with `--entrypoint trufflehog` (the report is on standard output) | `main.go` (`--json`, `--no-verification`, `--no-update`), `pkg/output/json.go`, `entrypoint.sh` |
 
 AGPL, GPL and LGPL tools (TruffleHog, Opengrep) run only as a downloaded image or binary; nothing of theirs is
 committed to the plugin.
@@ -32,7 +32,7 @@ committed to the plugin.
   (`Rule_file.is_valid_rule_filename`), so a folder of `.json` rules would load nothing. `scanner_argv` passes one
   `--config /rules/<id>.json` per rule. A file named on the command line is parsed whatever its extension
   (`Rule_fetching.load_rules_from_file`).
-- **No `--metrics=off` for Opengrep.** 2.1.0 has no such flag; it never contacts a server (`Scan_CLI.ml`: the version
+- **No `--metrics=off` for Opengrep.** 2.2.0 has no such flag; it never contacts a server (`Scan_CLI.ml`: the version
   check flags are inert, there is no metrics option). `DO_NOT_TRACK=1` is still set.
 - **Syft's update check** is off through `SYFT_CHECK_FOR_APP_UPDATE=false`: the application's config key
   `check-for-app-update` with the `SYFT_` prefix, as Syft's own CLI tests set it.

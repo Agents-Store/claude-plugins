@@ -139,11 +139,11 @@ class Policy(unittest.TestCase):
         self.assertEqual(cfg["browser"]["launchOptions"]["executablePath"], "/tmp/chromium/chrome")
 
     def test_find_chromium_needs_exactly_one_build(self):
-        tools = make_project(self, {"playwright-chromium/1.65.2/chromium-1200/chrome-linux64/chrome": ""})
+        tools = make_project(self, {"playwright-chromium/1.66.1/chromium-1200/chrome-linux64/chrome": ""})
         env = {"DEEP_QA_TOOLS_DIR": str(tools)}
         found = origins.find_chromium(env)
-        self.assertEqual(found, tools / "playwright-chromium/1.65.2/chromium-1200/chrome-linux64/chrome")
-        other = tools / "playwright-chromium/1.65.2/chromium-1300/chrome-linux64"
+        self.assertEqual(found, tools / "playwright-chromium/1.66.1/chromium-1200/chrome-linux64/chrome")
+        other = tools / "playwright-chromium/1.66.1/chromium-1300/chrome-linux64"
         other.mkdir(parents=True)
         (other / "chrome").write_text("")
         self.assertIsNone(origins.find_chromium(env))

@@ -22,7 +22,7 @@ judged against the scope. With tmux it is sent as hex bytes (`send-keys -H`), so
 
 `--driver auto` (the default) takes tui-test when it is installed and its container stays up, else tmux, else stops with the reason of each.
 
-- **tui-test** (Microsoft's, the pinned release archive, mounted read-only into the container; 0.1.1, a static musl binary that ran on `debian-slim` and on the fixture's `python-slim` with `--network none`, a read-only root and a
+- **tui-test** (Microsoft's, the pinned release archive, mounted read-only into the container; 0.1.2; a static musl binary that, at 0.1.1, ran on `debian-slim` and on the fixture's `python-slim` with `--network none`, a read-only root and a
   tmpfs `HOME`, with nothing else installed). Settled live (task 19, recordings in `tests/fixtures/tui/live/`):
   - **`run` spawns the session and returns.** The terminal lives in a daemon the first command starts (its pid lock and recording are under `HOME/.tui-test/`). The container's main process is therefore a plain `sleep`
     (`KEEP_ALIVE`), the program is started by `docker exec ... tui-test --session <run> run --cols 120 --rows 40 -- <program>`, and later commands are `docker exec` of one command each.
@@ -35,7 +35,7 @@ judged against the scope. With tmux it is sent as hex bytes (`send-keys -H`), so
     back on its input (the clipboard's content, empty here), and a colour query, a cursor position report and a device attributes request are answered too
     (`tests/fixtures/tui/live`, `tests/fixtures/cli/live/tui-test-query-answers.txt`). A program that sets the clipboard can therefore read it back; nothing outside the container's own pty sees any of it. The driver
     writes none of it to its own output: the live run checked that no escape sequence reached the plugin's stdout or stderr.
-  - **No signature** for the archives: the release of 0.1.1 (listed through the GitHub API on 2026-12-16) carries a `.sha256` sidecar only for its `tui-test-native-*` archives, none for the pinned
+  - **No signature** for the archives: the release of 0.1.2 (listed through the GitHub API on 2026-12-26) carries a `.sha256` sidecar only for its `tui-test-go` and `tui-test-native-*` archives, none for the pinned
     `tui-test-x86_64-unknown-linux-musl.tar.gz`, and no `.sig`, `.minisig` or attestation file for any asset: the lock's sha256 is the pin. tui-test made no network call that `--network none` showed as an error
     (it ran offline); a call that fails silently would not show, and the binary has no switch for telemetry (`--help` and `agent-context` list none).
 - **tmux** (fallback). Only when `tmux -V` in the image says 3.1 or later, else `unsupported: no tmux >= 3.1 in the image`. A private socket (`-L deepqa`), `-f /dev/null`, `set-clipboard off`,

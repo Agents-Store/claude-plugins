@@ -1,7 +1,7 @@
 # Exploring a web app with playwright-cli
 
 Exploration fills the app model (`app_model.py`) and finds the flows worth testing. It is done with `playwright-cli`
-(`@playwright/cli` 0.1.25, pinned in `tools.lock.json`), always through the guard. Command names below were checked
+(`@playwright/cli` 0.1.27, pinned in `tools.lock.json`), always through the guard. Command names below were checked
 against that version's README.
 
 ## The browser
@@ -51,6 +51,10 @@ is on):
   with a URL), and a `click` on an element the snapshot shows as a same-origin link.
 - `mutate`: any other interaction (`click`, `dblclick`, `fill`, `type`, `press`, `select`, `check`, `uncheck`, `upload`,
   `drag`, `dialog-accept`, `dialog-dismiss`) and everything that runs code in the page (`eval`, `route`). `run-code` and every `--filename` option run code in the driver's Node process, outside the browser policy: the guard refuses them (`driver-code`).
+  It refuses `route --upstream`, `route --allow-origin` (the driver fetches the response itself, outside the browser policy) and `route --body-file`
+  (reads any local file into the page) the same way; mock a response with `--status`, `--body` and `--content-type`.
+- The snapshot prints a link's URL relative to the page's base URI: with a `<base href>` or inside an iframe, resolve it against that base before you
+  call the link same-origin, and when unsure treat the click as `mutate`.
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" --root "$ROOT" run --target "$BASE" --class observe --run "$RUN" --surface web -- "$PWCLI" -s=qa-web goto "$BASE/pricing"
@@ -64,6 +68,7 @@ extend the scope, never reword the class. A `mutate` on production asks for an a
 
 - `state-save`, `state-load`, `cookie-*`, `localstorage-*`, `sessionstorage-*`: stored state holds credentials, and a
   spec never loads it.
+- `route` with `--upstream`, `--allow-origin` or `--body-file`: traffic and files the browser policy does not govern.
 - `attach`, `--extension`, `--cdp`, `--persistent`, `--profile`, `--headed`: they reach a browser or a profile that the
   policy and the guard do not govern.
 - A credential as an argument. Everything after `--` is a command line that the guard's ledger and the process list

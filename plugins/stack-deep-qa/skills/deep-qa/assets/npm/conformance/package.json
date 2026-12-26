@@ -4,6 +4,6 @@
   "private": true,
   "description": "Pinned MCP conformance suite of the deep-qa plugin; installed with npm ci and no install scripts.",
   "dependencies": {
-    "@modelcontextprotocol/conformance": "0.2.0-alpha.12"
+    "@modelcontextprotocol/conformance": "0.2.0"
   }
 }

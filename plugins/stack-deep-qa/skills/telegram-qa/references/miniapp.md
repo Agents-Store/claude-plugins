@@ -28,7 +28,7 @@ a target that is not a regular file is refused); `--dry-run` writes nothing.
 | `specs/tg-miniapp-<mode>.spec.ts` | the generated spec: a fixed template with two JSON literals, `TITLE` and `CONFIG` (the URL, the launch data, the steps) |
 | `specs/tg-miniapp-lib.ts` | the fixed library the spec imports: routes, init scripts, request watching, steps, the result. Scanned by `pw_project.py test` like any helper |
 | `miniapp/stub-webapp.js` | the stub of `telegram-web-app.js`: `window.Telegram.WebApp` with `initData`, `initDataUnsafe`, `version`, `platform`, `ready`, `expand`, `close`, `MainButton`, `BackButton`, `onEvent`, `themeParams`, `sendData` and the usual rest |
-| `miniapp/launch-env.js` | the launch environment of an SDK app: calls `mockTelegramEnv({ launchParams, onEvent, resetPostMessage })` once |
+| `miniapp/launch-env.js` | the launch environment of an SDK app: calls `mockTelegramEnv({ launchParams, onEvent, resetPostMessage })` once, then stores the launch parameters under the key an app on SDK 4.x reads |
 | `miniapp/tma-sdk.iife.js` | with `--sdk` only: the pinned SDK's browser build, copied from the `tma-node` install |
 
 **A generated file is code the user runs.** A value from the scope, the run, a steps file or the app (the URL, `start_param`, `chat_type`, `chat_instance`, selectors, typed text) enters a file only inside
@@ -114,7 +114,10 @@ is exported for `require` and for `import`, but a spec cannot load it in Node, b
 builtin. (The `createRequire` route that the preflight carried is closed for that reason.)
 
 `launch-env.js` calls `mockTelegramEnv` **once**: it wraps `postMessage` on every call, hence `resetPostMessage: true`. Its `onEvent` records the method and never calls `next`, so nothing is posted to a
-parent window. A page that runs the file twice still calls the SDK once. `--sdk` needs the `tma-node` install (`provision.py install --tool tma-node --yes`, the owner's yes); without it `write-project` exits
+parent window. A page that runs the file twice still calls the SDK once.
+The 3.3.0 mock keeps the launch parameters under `tapps/launchParams`; SDK 4.x (`@tma.js/bridge` 4.0.0, read in the published build, not run here) reads
+`sessionStorage['tma.js/launch-params']` as the raw string, so `launch-env.js` writes that key after the mock. The mock stays on 3.3.0: 4.0.0 renames `onEvent`
+to `onMethod` and drops `resetPostMessage`, and ignores the old names without an error. `--sdk` needs the `tma-node` install (`provision.py install --tool tma-node --yes`, the owner's yes); without it `write-project` exits
 4 and names the tool, and the script installs nothing. What is injected into the page must be the pinned file, so before it copies anything the command checks that the install marker names the pinned version, reads the file below the install folder with no link on the way, and compares its size and sha256 with the `files` pin of the `tma-node` entry of `tools.lock.json` (90,481 bytes of `dist/index.iife.js`, taken from the tarball whose integrity the lockfile holds); a file that differs is exit 5 and nothing is written. An app built with the SDK needs no `telegram-web-app.js` tag; an app that has both gets both.
 
 ## What a run checks

@@ -1,14 +1,14 @@
 {
  "recorded": "2026-12-14",
- "method": "Every value below was computed on 2026-12-14 from bytes downloaded for this purpose, never copied from the lock: the sha512 of each npm tarball the committed lockfiles name (npm-registry download of the `resolved` address), the sha256 of each wheel and source archive (PyPI download), the sha256 and members of each release archive (GitHub download), and the peeled commit of each git tag (git ls-remote). The `bin` maps are read from the package.json inside the downloaded tarballs. Nothing was installed and no script ran.",
+ "method": "Every value below was computed on 2026-12-14 from bytes downloaded for this purpose, never copied from the lock: the sha512 of each npm tarball the committed lockfiles name (npm-registry download of the `resolved` address), the sha256 of each wheel and source archive (PyPI download), the sha256 and members of each release archive (GitHub download), and the peeled commit of each git tag (git ls-remote). The `bin` maps are read from the package.json inside the downloaded tarballs. Nothing was installed and no script ran. The inspector, conformance, hypothesis and tui-test entries were computed the same way on 2026-12-26.",
  "npm": {
   "inspector": {
    "packages": 159,
-   "digest": "e75afb5300af6c3677bc8ce2afd5d6e830da79b04fa4b42c4ba4530c14395ac3",
+   "digest": "9c6d197c50cc41528b28e2fa2dc51f2a2ed4c4188d0b31fb437f977fe6e3c7bd",
    "top": {
     "@modelcontextprotocol/inspector": {
-     "version": "2.19.0",
-     "integrity": "sha512-ayxixjyC/fkoFxtjEyeZKpzutDx1sUhb3MGlUxg0VOIoxodlLYHg+U3cbwEbjH9AfTCDBuepoduoSPqS8xMmUw==",
+     "version": "2.21.0",
+     "integrity": "sha512-uc8NItm9Jxd9a8B4cGA7/ZDPhXyUmXWAc/kssxG6fTjYtUZpySfj4h9zq47/7XeqVjtzQRF4TgzG7i++1dks6w==",
      "bin": {
       "inspector": "./clients/launcher/build/index.js",
       "mcp-inspector": "./clients/launcher/build/index.js",
@@ -22,11 +22,11 @@
   },
   "conformance": {
    "packages": 119,
-   "digest": "fd96120b6c4073d55fc25f3aea15ced587be559aad954ea0bc6981e21da11d8c",
+   "digest": "1c892e2037bd878d0c48476ae4e97e6a17a7568722244b71defb8d91f6ef436a",
    "top": {
     "@modelcontextprotocol/conformance": {
-     "version": "0.2.0-alpha.12",
-     "integrity": "sha512-eXtZFgmtZiU5SsvXty+RGXGnyIqEVm3GLU/HZmg1wMjtKOocPZZgD9HQKd30oJhio5UB0wFJmsc6r8u48Q+EYA==",
+     "version": "0.2.0",
+     "integrity": "sha512-Z9uY8+/QmyzxQ48gC5dof0gsg3GVwbyOVF2AHe2GmHFzFLaRpz926sPqRkhjAJ9V6rMkqn76U/cnhgHSFKeXGg==",
      "bin": {
       "conformance": "dist/index.js"
      },
@@ -100,12 +100,11 @@
    }
   },
   "hypothesis": {
-   "hypothesis==6.173.2": {
+   "hypothesis==6.179.0": {
     "wheels": {
-     "hypothesis-6.173.2-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl": "ced5de32cfa133f9f8bf50bfb23ce043df65d050648e686b95693d1763f50e69",
-     "hypothesis-6.173.2-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": "8330ea612c68fd3df6fb942713ca4dbee8b7168d8dee2e6f7f1005b96ffe5fa6",
-     "hypothesis-6.173.2-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl": "7e609bed6399f32cc5f69c0dd040856a5d8747f427c496d6706f7fd7551501b9",
-     "hypothesis-6.173.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": "158eadbf2415ce36ed52bb88204d75d366cc5bcda494b8cbe7f178ce53066780"
+     "hypothesis-6.179.0-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl": "0c745ca6cb3b952b45e50b96bf93f3c235be0bc344eb4d50db8b858b6879346d",
+     "hypothesis-6.179.0-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": "21f267fb0177161ecbab67cfdff05fa3a041814c919d24e2b78548924b40a572",
+     "hypothesis-6.179.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl": "5612390fe2b4096d9dc48a3d63dbe18d02fca5acae89aceda72223b648b961a9"
     },
     "requires": [
      "sortedcontainers"
@@ -125,14 +124,14 @@
  "release": {
   "tui-test": {
    "linux-x86_64": {
-    "sha256": "7bc4b706abac448b0f7043c93ed66e39c40444da395564d80ac7c0462d377795",
+    "sha256": "ac66b85c4abccb520be37b80de03d36b8831021f2c4c54bb56baf0a9858daae8",
     "members": [
      "tui-test"
     ],
     "mode": "0o755"
    },
    "linux-aarch64": {
-    "sha256": "f041c826ebf23762613fec969611eb071f7b96bbe65bb2e2404d74445eae9bee",
+    "sha256": "13e43616416f51fe262d32b22aa6878bfb9c434b8f9a42c6cdb0059f38205e5e",
     "members": [
      "tui-test"
     ],

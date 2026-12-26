@@ -1,9 +1,11 @@
-// deep-qa launch environment for a Mini App that is built with @tma.js/sdk 3.3.0.
+// deep-qa launch environment for a Mini App that is built with @tma.js/sdk. The mock comes from the pinned 3.3.0.
 //
 // A generated spec injects, in this order, before any script of the page: the launch data (`window.__tgLaunch`), the pinned SDK's browser build
 // (`dist/index.iife.js`, which defines `window.tmajs.sdk`) and this file. This file calls `mockTelegramEnv({ launchParams, onEvent, resetPostMessage })`
 // exactly once. `resetPostMessage` is true because `mockTelegramEnv` wraps `postMessage` on every call. `onEvent` records each Mini Apps method the SDK
 // asks for in `window.__tgCalls` (as `sdk.<method>`, bounded like the stub's record) and never calls `next`, so nothing is posted to a parent window.
+// The 3.3.0 mock saves the launch parameters under its own sessionStorage key; an app built with 4.x reads `tma.js/launch-params` (the raw string), so
+// this file writes that key too.
 (function () {
   'use strict';
   var root = window;
@@ -34,6 +36,7 @@
       },
       resetPostMessage: true
     });
+    try { root.sessionStorage.setItem('tma.js/launch-params', launch.launchParams); } catch (error) { /* a page with no storage keeps the 3.x route only */ }
   } catch (error) {
     root.__tgLaunchError = 'mock-failed: ' + (text(error && error.message) || 'error');
   }

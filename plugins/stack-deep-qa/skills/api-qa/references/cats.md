@@ -1,6 +1,6 @@
 # CATS
 
-CATS 15.6.0 (tag `cats-15.6.0` of `Endava/cats`, pinned in `tools.lock.json`) is a native binary that the guard runs inside a
+CATS 16.0.1 (tag `cats-16.0.1` of `Endava/cats`, pinned in `tools.lock.json`) is a native binary that the guard runs inside a
 `debian-slim` container, mounted read-only at `/tools/cats`, at class `active-scan`, against a sandbox port or a staging host. Source
 paths below are relative to the repository root at that tag.
 
@@ -23,7 +23,7 @@ CATS needs a CPU with AVX2, BMI1, BMI2 and FMA (x86-64 only). The doctor's `cpu_
 | Flag | Meaning | Source |
 |---|---|---|
 | `-c/--contract`, `-s/--server` | the mounted spec and the sandbox base URL, or the `--target` origin | `args/ApiArguments.java` |
-| `--proxyHost H`, `--proxyPort P` | only for a staging host: `qa-<run>-egress` and `3128`. CATS builds an HTTP `Proxy` from the two and gives it to its OkHttp client, so every request goes to the proxy (the contract is a local file, so nothing is fetched). CATS has no `--proxy` URL option and ignores `HTTP_PROXY` | `args/AuthArguments.java` (`isProxySupplied`, `getProxy`); `io/ServiceCaller.java` (`.proxy(authArguments.getProxy())`), read at the tag `cats-15.6.0` |
+| `--proxyHost H`, `--proxyPort P` | only for a staging host: `qa-<run>-egress` and `3128`. CATS builds an HTTP `Proxy` from the two and gives it to its OkHttp client, so every request goes to the proxy (the contract is a local file, so nothing is fetched). CATS has no `--proxy` URL option. Since 16.0 it reads `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and the JVM proxy selector when no `--proxyHost` is given, so every other run passes `--noProxy` (`io/OkHttpClientFactory.java`, `io/EnvironmentProxySelector.java` at `cats-16.0.1`) | `args/AuthArguments.java` (`isProxySupplied`, `getProxy`); `io/ServiceCaller.java` (`.proxy(authArguments.getProxy())`), read at the tag `cats-15.6.0`, `--proxyHost` checked again at `cats-16.0.1` |
 | `--maxRequestsPerMinute` | the scope target's rate times 60 | `args/ApiArguments.java` |
 | `--profile security` | the security fuzzers | `args/FilterArguments.java`; `src/main/resources/fuzzer-profiles.yml` |
 | `--skipFuzzers A,B` | the payload-bomb fuzzers below (names are class names without `Fuzzer`) | `args/FilterArguments.java`; `util/ConsoleUtils.java` |
@@ -34,12 +34,12 @@ CATS needs a CPU with AVX2, BMI1, BMI2 and FMA (x86-64 only). The doctor's `cpu_
 
 ## Rulings
 
-- **Skipped fuzzers.** `PAYLOAD_BOMB_FUZZERS` are the 290 annotated fuzzer classes of the tag whose name holds `VeryLarge`, or
+- **Skipped fuzzers.** `PAYLOAD_BOMB_FUZZERS` are the fuzzers of the tag whose name holds `VeryLarge`, or
   `Large` together with `Headers`, `Values` or `Strings`: `LargeNumberOfRandomAlphanumericHeaders`,
   `LargeNumberOfRandomHeaders`, `VeryLargeDecimalsInNumericFields`, `VeryLargeIntegersInNumericFields`,
   `VeryLargeStringsInFields`, `VeryLargeStringsInHeaders`, `VeryLargeUnicodeStringsInFields`,
-  `VeryLargeUnicodeStringsInHeaders`. The list comes from the source and `cats list -f` of the pinned binary shows the same eight names (live run, plan 3
-  task 3); regenerate it at the next CATS pin.
+  `VeryLargeUnicodeStringsInHeaders`, and `MultipartOversizedFile`, new in 16.0, which sends file parts of 10 MB.
+  The list comes from the source at `cats-16.0.1`; the live `cats list -f` check of the first eight names was made at 15.6.0.
 - **Overflow fuzzers stay active.** `OverflowArraySizeFields` and `OverflowMapSizeFields` are size based but test whether the
   API enforces `maxItems`, which is a validation finding and not a payload bomb.
 - **Report format.** `HTML_ONLY`, `HTML_JS`, `HTML_JS_CLUSTERS` and `JUNIT` all write the summary and the test files. `WFC_REPORT`
@@ -69,7 +69,8 @@ only (a symlink or a special file under that name is skipped and counted). Each 
 
 - `result` `error` is a candidate, `warn` an observation (severity info), anything else (`success`, `skipped`) is ignored.
 - The route is the request method and the normalised `contractPath` (else `path`, else the URL's path).
-- A fuzzer whose name holds `BypassAuthentication` is security CWE-287, severity high; one holding `SecurityHeaders` is security
+- A fuzzer whose name holds `BypassAuthentication`, or an error whose `resultReason` is `HEAD bypassed GET authentication`, `Path normalization ACL bypass`
+  or `Protected endpoint accessible anonymously` (16.0, read in source, no recorded report yet), is security CWE-287, severity high; one holding `SecurityHeaders` is security
   CWE-693, severity low; any other error is a bug of medium severity. Security candidates carry evidence with header names only.
 - The oracle is `cats` and `rule_id` is the fuzzer, so two scanners that report one hole agree on the dedup key. The signature is
   `fuzzer|METHOD path|status class`.

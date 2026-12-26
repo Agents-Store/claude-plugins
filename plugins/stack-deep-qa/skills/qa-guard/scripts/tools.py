@@ -56,8 +56,8 @@ TOOL_MIN_CLASS: Dict[str, str] = {
     "maestro": "mutate",
     **{name: "observe" for name in ("mitmproxy", "mitmdump", "mitmweb")},
     # plan 5: the MCP, command-line and terminal tools. The names are the `bin` maps of the pinned packages (`npm view`: `inspector`, `mcp-inspector` and `mcpdo` of
-    # `@modelcontextprotocol/inspector@2.19.0`, `conformance` of `@modelcontextprotocol/conformance@0.2.0-alpha.12`, `mcp-proxy` of `mcp-proxy@6.11.8`, `bats` of bats-core;
-    # `@microsoft/tui-test@0.1.1` has no `bin`: its command is the release archive's `tui-test`). The class is the floor; the readers below raise it
+    # `@modelcontextprotocol/inspector@2.21.0`, `conformance` of `@modelcontextprotocol/conformance@0.2.0`, `mcp-proxy` of `mcp-proxy@6.11.8`, `bats` of bats-core;
+    # `@microsoft/tui-test@0.1.2` has no `bin`: its command is the release archive's `tui-test`). The class is the floor; the readers below raise it
     # (`inspector_class`, `tmux_class`, `tui_test_class`). `mcpdo` starts a local daemon and has no reader: it is `mutate`.
     "inspector": "observe",
     "mcp-inspector": "observe",
@@ -1411,7 +1411,7 @@ def adb_class(words: Sequence[str]) -> str:
 # Three readers in the manner of `adb_class`: the table row is the floor, the words after the program decide, and anything a reader has no row for is `mutate`.
 #
 # `inspector_class` reads the words after `inspector` (or `mcp-inspector`, the same launcher). The launcher reads its mode flag (`--web`, `--cli`, `--tui`) from a contiguous prefix of its arguments only, and
-# the default mode is the web interface (a local server and a browser): `parse-launcher-argv.js` of `@modelcontextprotocol/inspector@2.19.0`, read as text, never run. So a command is read as the
+# the default mode is the web interface (a local server and a browser): `parse-launcher-argv.js` of `@modelcontextprotocol/inspector@2.21.0`, read as text, never run. So a command is read as the
 # CLI only when `--cli` is the FIRST word after the program; every other form (`--method tools/list node server.js`, `node server.js --cli --method tools/list`, `--list-stored-auth`, no word at all) starts the
 # web interface and is `mutate`. The CLI itself (`clients/cli`, commander with `allowUnknownOption`, a variadic `[target...]`) then reads its flags: the ones the plugin's builder sets (`--transport`, `--server-url`,
 # `--protocol-era`, `--format`, `--connect-timeout`, `--header`) and the documented value flags of the methods (`--method`, `--tool-name`, `--prompt-name`, `--tool-args-json`, `--uri`, `--cursor`, `--event-name`,
@@ -2830,11 +2830,16 @@ def _is_driver_word(word: str) -> bool:
     return name == _DRIVER_PROGRAM or _DRIVER_FILE_RE.fullmatch(name) is not None or _DRIVER_PACKAGE_RE.fullmatch(word) is not None
 
 
-def driver_code_word(argv: Sequence[str]) -> Optional[str]:
-    """`run-code` or a `--filename` option (`--filename`, `--filename=FILE`) given to `playwright-cli`, else None.
+_DRIVER_CODE_OPTIONS = frozenset(("--filename", "--upstream", "--allow-origin", "--body-file"))
 
-    Those run a function or a script file in the driver's Node process, where `fetch` and `require` exist, so the browser's route
-    list, WebSocket handler and resolver rule do not govern what they send. The driver is any word whose basename is
+
+def driver_code_word(argv: Sequence[str]) -> Optional[str]:
+    """`run-code` or one of `--filename`, `--upstream`, `--allow-origin`, `--body-file` (bare or `--x=value`) given to `playwright-cli`, else None.
+
+    `run-code` and `--filename` run a function or a script file in the driver's Node process, where `fetch` and `require` exist;
+    `route --upstream` and `route --allow-origin` make that process fetch the response itself (redirects followed), and
+    `route --body-file` reads any local file and serves it into the page. The browser's route list, WebSocket handler and
+    resolver rule govern none of this. The driver is any word whose basename is
     `playwright-cli`, the package's entry file (`playwright-cli.js`, `.mjs`, `.cjs`, so `node .../playwright-cli.js
     run-code` too) or the package `@playwright/cli`; the words after it are looked at. Linear.
     """
@@ -2842,7 +2847,7 @@ def driver_code_word(argv: Sequence[str]) -> Optional[str]:
     for index, word in enumerate(words):
         if _is_driver_word(word):
             for later in words[index + 1:]:
-                if later == "run-code" or later == "--filename" or later.startswith("--filename="):
+                if later == "run-code" or later.split("=", 1)[0] in _DRIVER_CODE_OPTIONS:
                     return later
     return None
 

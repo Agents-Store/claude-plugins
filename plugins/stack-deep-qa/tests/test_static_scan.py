@@ -83,7 +83,7 @@ class Scan(unittest.TestCase):
         configs = [tail[i + 1] for i, w in enumerate(tail) if w == "--config"]
         self.assertEqual(sorted(configs), sorted("/rules/%s" % p.name for p in (SECQA.parent / "assets/opengrep").glob("*.json")))
         self.assertTrue(configs)                                      # a folder would skip every .json file
-        self.assertNotIn("--metrics", og)                             # 2.1.0 has no such flag
+        self.assertNotIn("--metrics", og)                             # 2.2.0 has no such flag
         self.assertEqual(tail[-4:], ["--sarif", "-o", "/out/opengrep.sarif", "/src"])
         osv = argv_of("osv-scanner", self.root)
         self.assertEqual(osv[osv.index("scan"):osv.index("scan") + 3], ["scan", "source", "-r"])

@@ -6,7 +6,7 @@ The plugin works the way a careful user and a penetration tester would work toge
 
 ## Status
 
-Release 1.0.0: all six plans are built, five pilots ran on real projects on rented machines, and the release gates of the spec are recorded in `LEARNINGS.md` (the section "the release gates of the spec, recorded"). The surfaces are web, Android, APIs and security, iOS (a simulator when a Mac is available, static checks otherwise), MCP servers, command-line and terminal programs, and Telegram bots. The Telegram surface runs its offline layers: the relay's record mode, handler seams, HTTP cases, code rules and Mini Apps. Live Telegram checks go through a driver that you bind to `~~tg-user` (the maintainers' own driver is a private adapter and is not part of this plugin); the live layer is not released.
+Release 1.0.1: all six plans are built, five pilots ran on real projects on rented machines, and the release gates of the spec are recorded in `LEARNINGS.md` (the section "the release gates of the spec, recorded"). The surfaces are web, Android, APIs and security, iOS (a simulator when a Mac is available, static checks otherwise), MCP servers, command-line and terminal programs, and Telegram bots. The Telegram surface runs its offline layers: the relay's record mode, handler seams, HTTP cases, code rules and Mini Apps. Live Telegram checks go through a driver that you bind to `~~tg-user` (the maintainers' own driver is a private adapter and is not part of this plugin); the live layer is not released. The tool pins moved on 2026-12-26; the live suites have not been re-run on the new ones.
 
 What works now:
 
@@ -110,22 +110,22 @@ Every external engine is listed once in `skills/deep-qa/tools.lock.json`; a vers
 
 | Tool | Version | Licence | Used for |
 |---|---|---|---|
-| `web-node` (Playwright Test, axe-core Playwright, Playwright CLI) | 1.65.2, 4.14.1, 0.1.25 | Apache-2.0, MPL-2.0 | browser exploration, specs, accessibility checks |
-| `playwright-chromium` | Playwright 1.65.2 | Apache-2.0 (browser build: BSD-3-Clause) | the browser itself |
-| `ast-grep` | 0.51.3 | MIT | structural code search for the app model |
+| `web-node` (Playwright Test, axe-core Playwright, Playwright CLI) | 1.66.1, 4.14.1, 0.1.27 | Apache-2.0, MPL-2.0 | browser exploration, specs, accessibility checks |
+| `playwright-chromium` | Playwright 1.66.1 | Apache-2.0 (browser build: BSD-3-Clause) | the browser itself |
+| `ast-grep` | 0.51.4 | MIT | structural code search for the app model |
 | `mitmproxy2swagger` | 0.15.0 | MIT | an OpenAPI draft from a HAR capture |
-| `schemathesis` | 4.34.4 | MIT | property-based API testing |
-| `cats` | 15.6.0 | Apache-2.0 | API contract fuzzing |
+| `schemathesis` | 4.36.5 | MIT | property-based API testing |
+| `cats` | 16.0.1 | Apache-2.0 | API contract fuzzing |
 | `hurl` | 8.1.0 | Apache-2.0 | scripted HTTP checks and replays |
-| `noir` | 1.5.0 | MIT | endpoint discovery from source |
-| `opengrep` | 2.1.0 | LGPL-2.1 | static rules; runs as a separate process or container, downloaded at run time |
-| `osv-scanner` | 2.7.1 | Apache-2.0 | known-vulnerable dependencies |
-| `syft` | 1.57.2 | Apache-2.0 | software bill of materials |
+| `noir` | 1.6.0 | MIT | endpoint discovery from source |
+| `opengrep` | 2.2.0 | LGPL-2.1 | static rules; runs as a separate process or container, downloaded at run time |
+| `osv-scanner` | 2.8.1 | Apache-2.0 | known-vulnerable dependencies |
+| `syft` | 1.58.0 | Apache-2.0 | software bill of materials |
 | `trivy` | 0.69.3 | Apache-2.0 | dependency, image and configuration scan |
 | `zizmor` | 1.33.1 | MIT | GitHub Actions workflow audit |
-| `betterleaks` | 1.10.1 | MIT | secrets in the working tree and history |
-| `trufflehog` | 3.100.1 | AGPL-3.0 | secrets in a source tree; runs as a separate process or container, downloaded at run time |
-| `yq` | 4.54.3 | MIT | reading and writing YAML |
+| `betterleaks` | 1.10.1 | MIT | secrets in the working tree (not the git history) |
+| `trufflehog` | 3.101.0 | AGPL-3.0 | secrets in a source tree; runs as a separate process or container, downloaded at run time |
+| `yq` | 4.55.1 | MIT | reading and writing YAML |
 | `python-slim` | 3.12-slim | PSF-2.0 | runs the loopback forwarder |
 | `debian-slim` | trixie-slim | DFSG-free (mixed licences) | runs release binaries and ast-grep |
 | `golang` | 1.27.4-bookworm | BSD-3-Clause | the base of the live Go Cobra fixture of the test suite (`tests/live`); no wrapper starts it |
@@ -140,23 +140,23 @@ Every external engine is listed once in `skills/deep-qa/tools.lock.json`; a vers
 | `docker-engine` | Docker Engine 29.10.2 and Compose plugin 5.8.1, from Docker's apt repository for Ubuntu 24.04 (key fingerprint pinned) | Apache-2.0 | installed only on a leased Docker host (`lease.py create --purpose docker-host`) by `assets/lease/prepare-docker.sh`, never on this machine; the daemon's TCP socket stays off and only ssh is open |
 | `temurin-jdk` | 17.0.21.1_2 | GPL-2.0 with Classpath Exception | the JDK that runs Maestro, jadx and Gradle; runs as a separate process or container, downloaded at run time |
 | `node` | 24.24.0 | MIT | Node 24 LTS for the Expo build of an app; a leased Docker host gets the same release (Node.js 24.24.0 and npm from the official tarball, sha256 checked) from `assets/lease/prepare-docker.sh`, because the tools installed there run `npm ci` |
-| `maestro` | 2.13.0 | Apache-2.0 | mobile UI flows (guard class `mutate`); analytics, update check and the AI commands are off or never used |
+| `maestro` | 2.14.0 | Apache-2.0 | mobile UI flows (guard class `mutate`); analytics, update check and the AI commands are off or never used |
 | `jadx` | 1.5.7 | Apache-2.0 | decompiles an APK for the static mobile checks |
 | `mobsfscan` | 1.2.0 | LGPL-3.0 | mobile source scan; runs from a hash-pinned virtual environment as a separate process or container, downloaded at run time |
 | `mobsf` | 4.7.1 | GPL-3.0 | mobile static analysis of an APK or IPA; runs only as the pinned container, offline, a separate process or container downloaded at run time |
-| `mitmproxy` | 12.3.1 | MIT | captures an app's traffic for the API model (guard class `observe`) |
+| `mitmproxy` | 12.3.2 | MIT | captures an app's traffic for the API model (guard class `observe`) |
 | `pnpm-10` | 10.34.10 | MIT | the package manager of an app that commits a `pnpm-lock.yaml` and names pnpm 10: `build_app.py` installs by that lockfile (`--frozen-lockfile --ignore-scripts`) and never makes one; plain JavaScript, installed with `--ignore-scripts` like every npm tool |
-| `pnpm-11` | 11.29.1 | MIT | the same for pnpm 11, and the fallback for a project that names another major or none; the 11 line is plain JavaScript (the 12 line needs an install script) |
+| `pnpm-11` | 11.29.1 | MIT | the same for pnpm 11, and the fallback for a project that names another major or none; the 11 line is plain JavaScript (the 12 line is a native build that an install script links) |
 | `yarn` | 1.22.22 | BSD-2-Clause | yarn classic, for an app that commits a `yarn.lock` of version 1 (yarn Berry is refused); same install rules as the pnpm pins |
-| `inspector` | 2.19.0 | Apache-2.0, MIT | the MCP Inspector's command-line mode (`--cli`): `initialize`, list and call methods against a server; runs in a container under the pinned Node (guard class `observe` for the list methods, `mutate` for a call) |
-| `conformance` | 0.2.0-alpha.12 | Apache-2.0, MIT | the MCP conformance suite, an alpha line: it sends active test traffic (guard class `active-scan`); runs in a container under the pinned Node |
+| `inspector` | 2.21.0 | Apache-2.0, MIT | the MCP Inspector's command-line mode (`--cli`): `initialize`, list and call methods against a server; runs in a container under the pinned Node (guard class `observe` for the list methods, `mutate` for a call) |
+| `conformance` | 0.2.0 | Apache-2.0, MIT | the MCP conformance suite: it sends active test traffic (guard class `active-scan`); runs in a container under the pinned Node |
 | `mcp-proxy` | 6.11.8 | MIT | bridges a stdio MCP server to HTTP on the loopback address, for the Inspector and the suite (guard class `mutate`); runs in a container under the pinned Node |
-| `tui-test` | 0.1.1 | MIT | drives a terminal program in a pseudo-terminal and reads the screen, the clipboard and the title (guard class `observe`; the plugin never runs a tape); the static musl release build |
+| `tui-test` | 0.1.2 | MIT | drives a terminal program in a pseudo-terminal and reads the screen, the clipboard and the title (guard class `observe`; the plugin never runs a tape); the static musl release build |
 | `bats` | 1.14.0 | MIT | the Bash test runner for the CLI regression tests the plugin writes (guard class `mutate`); one pinned git commit, never committed here |
 | `bats-support` | 0.3.0 | 0BSD | the helper library that `bats-assert` loads; one pinned git commit |
 | `bats-assert` | 2.2.4 | CC0-1.0 | the assertion library of the generated bats tests; one pinned git commit |
 | `telethon` | 1.46.0 | MIT | the MTProto user-account client of the plugin's own driver (its test-DC accounts layer is parked), with `rsa`, `pyasn1`, `python-socks` and `pyaes`; unpacked into a folder that a container mounts read-only |
-| `hypothesis` | 6.173.2 | MPL-2.0 | property-based argument generation for the CLI fuzz layer; runs only in a container, from a read-only folder, and nothing of it is copied into the plugin or your project |
+| `hypothesis` | 6.179.0 | MPL-2.0 | property-based argument generation for the CLI fuzz layer; runs only in a container, from a read-only folder, and nothing of it is copied into the plugin or your project |
 | `tma-node` (`@tma.js/sdk`, `@tma.js/init-data-node`) | 3.3.0, 2.0.8 | MIT | `mockTelegramEnv` and initData signing for the Mini App layer; no bin, loaded by a script under the pinned Node |
 
 Copyleft and source-available licences (AGPL, GPL, LGPL, SSPL, BUSL, FSL) are allowed only as a separate process or container downloaded at run time, never in the tree and never in the mirrors. Nothing of these tools is committed to the plugin; the plugin holds lockfiles, requirements files and the lock. TruffleHog (AGPL-3.0), Opengrep (LGPL-2.1) and Squid (GPL-2.0-or-later) run only as separate downloaded processes or images (Squid as an image only), are never linked or imported, and none of their code is copied. Trivy is held at 0.69.3 on purpose: the March 2026 supply-chain advisory (GHSA-69fq-xp46-6x23) names 0.69.4 to 0.69.6 as compromised, 0.69.3 is the last clean release, and it is pinned by digest. No newer Trivy may be written into the lock without checking the advisory again, and the nightly refresh does not watch it.
@@ -240,7 +240,7 @@ Read these before trusting a run.
 - The hash chain detects accidental and naive edits: an edited or removed entry in the middle of a ledger. It does not show a cut-off tail. The chain is not keyed: an actor who can write the file can recompute every hash, so a pulled ledger that verifies is complete and consistent, not authentic. On Claude Code, the hook's `ask` on ledger writes is what protects it.
 - **IP-literal redirect.** The guard reads command lines, not responses, so it cannot see a target in scope answering with a redirect to an IP literal (a private or metadata address). The browser's host-resolver rule lists every scope host, IP literals included, and sends every other name or address nowhere, so a hop out of the scope fails there; Hurl files may not set `location` or `location-trusted`. A tool that follows redirects by itself is held only by the network: its container joins an internal network, and a redirect to a host or port the guard did not allow gets nothing from the egress proxy, which carries only the allowed `host:port` pairs. A scope that lists an IP-literal host lets the browser reach that address on purpose.
 - **MCP tools the plugin does not wrap.** The plugin adds no MCP server of its own, and the guard cannot see MCP calls made by a client of yours. A Playwright or browser MCP server that the human configured acts outside the guard and its ledger; `web-qa` allows it only as an observe-only fallback with `--isolated` and the scope's origins, and those origin lists are a convenience, not a control. An MCP server under test is reached only through `mcp_cmd.py` (the Inspector's command line in a container, through the bridge); a client of your own that calls the same server is outside the guard too.
-- **The MCP conformance suite is an alpha line, and its scenarios are fixture-bound.** `conformance` is pinned at 0.2.0-alpha.12. A scenario that needs the suite's own reference tools is recorded `not_applicable`, never as a failure, and a harness error or an era mismatch is a failed run with a hint, never a candidate. A pass means "these scenarios held on this server in this era", not "the server conforms".
+- **The MCP conformance suite's scenarios are fixture-bound.** `conformance` is pinned at 0.2.0. A scenario that needs the suite's own reference tools is recorded `not_applicable`, never as a failure, and a harness error or an era mismatch is a failed run with a hint, never a candidate. A pass means "these scenarios held on this server in this era", not "the server conforms".
 - **The bridge hides what a server asks of its client.** `mcp-proxy` bridges a stdio server to HTTP for the Inspector and the suite; elicitation, sampling and roots, which a server requests from its client, are not offered through it, so a server's use of them is not tested.
 - **Probes and fuzz runs execute the target's code inside the runner.** A completion probe (`__complete`, argcomplete, clap), an MCP tool probe and a fuzz run start the target. They run only in the runner container (read-only root, no capabilities, `no-new-privileges`, never uid 0, no network by default, the project read-only), but it is the target's code: a target that escapes its container is stopped by nothing this plugin adds. A Python CLI fuzzed in-process shares the harness's process and scratch, so it can forge its own result.
 - **The relay is the one container with a route out, and it says little.** The Telegram relay is the only container of the Telegram surface with a route out; the publisher and a staging session's egress proxy have one too. It forwards Bot API calls only on the path `/bot<token>/test/<method>` and only for the token of the run's own test bot (it is told the id and the SHA-256 of that token, from a mode-0600 file, never the token; every other token is refused with a 403 and a masked line in `relay.refused.jsonl`, and until a bot is set it refuses all), and it opens TCP only to the three pinned test-DC addresses and their ports. SOCKS listens on the relay's own address on the driver's network alone (the relay starts only when that address lies inside the subnet the wrapper read from the engine for that network), so the bot under test, which reaches the relay's Bot API port, has no SOCKS listener to use. What is left: the bot that holds the run's own token can call any test-environment Bot API method as itself, and whether Telethon learns further addresses from `help.getConfig` is not shown (the relay logs what it refuses).
