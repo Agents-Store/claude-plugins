@@ -118,3 +118,10 @@
 **Fix:** Electric marked as present up to 4.9.4 in the stack lists; upgrade-notes table gained 4.9.5 and 4.9.6 rows and 4.9.6 joined the security releases; the redeploy note names 4.9.6; image tag examples moved to v4.9.6; the deploy auth section describes the two-hour deploy key. MCP tool count (55) and the `--readonly` list (23 tools) re-checked against the 4.9.6 package and unchanged.
 **Source:** https://github.com/triggerdotdev/trigger.dev/releases (v4.9.5, v4.9.6); `trigger.dev` 4.9.6 package (MCP tool registry).
 **Severity:** Major
+
+## 2026-12-26 — refresh: Trigger.dev 4.9.6 → 4.9.10
+
+**Problem:** 4.9.7 raised the CLI's Node.js floor to 22.22 (the plugin said 18.20+); 4.9.8 gave MCP tools new annotations (not every write tool is destructive) and made `deploy` read only build-available environment variables; 4.9.9 stopped the Vercel integration from setting `TRIGGER_SECRET_KEY` and added a server default TTL; 4.9.10 is a security release for `node-26`. The TTL text also said `ttl: 0` never expires and that the default is "10m" everywhere.
+**Fix:** Node.js floor in README, setup and the CI note; TTL defaults and the meaning of `ttl: 0`; annotation guidance; the build-variable behaviour of `deploy`; upgrade-notes rows for 4.9.7-4.9.10 and the security release; `initialize_project` without a dev key; image tags v4.9.10. MCP tool count (55) and the `--readonly` list (23 tools) re-checked against the 4.9.10 package and unchanged.
+**Source:** https://github.com/triggerdotdev/trigger.dev/releases (v4.9.7-v4.9.10); https://trigger.dev/docs/runs and /docs/limits (TTL); `trigger.dev` 4.9.6 and 4.9.10 packages (diffed).
+**Severity:** Major
