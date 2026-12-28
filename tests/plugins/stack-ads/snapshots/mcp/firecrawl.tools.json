@@ -392,7 +392,9 @@
     {
       "description": "",
       "inputSchema": {
-        "required": [],
+        "required": [
+          "objective"
+        ],
         "type": "object"
       },
       "name": "shopping_search"
