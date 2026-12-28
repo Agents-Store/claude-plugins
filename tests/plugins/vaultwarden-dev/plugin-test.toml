@@ -6,18 +6,18 @@ run = "python3 -W error::ResourceWarning -m unittest discover -s . -p 'test_*.py
 cwd = "tests/plugins/vaultwarden-dev"
 needs = ["python3"]
 
-# Vaultwarden: the plugin was verified against server 1.37.5 and bw 2026.11.1 (README, version-matrix, setup, admin-panel, LEARNINGS 2026-11-29).
+# Vaultwarden: the plugin was verified against server 1.38.0 and bw 2026.11.2 (README, version-matrix, setup, admin-panel, LEARNINGS 2026-12-27).
 # The libraries and MCP from sdk-patterns / mcp-patterns use the versions from their tables. No vendored paths: skip_paths is not needed.
 [upstream]
-reviewed = 2026-11-29
+reviewed = 2026-12-27
 [[upstream.source]]
 kind = "github-release"
 id = "dani-garcia/vaultwarden"
-pinned = "1.37.5"
+pinned = "1.38.0"
 [[upstream.source]]
 kind = "npm"
 id = "@bitwarden/cli"
-pinned = "2026.11.1"
+pinned = "2026.11.2"
 [[upstream.source]]
 kind = "npm"
 id = "@bitwarden/mcp-server"
@@ -25,7 +25,7 @@ pinned = "2026.7.0"
 [[upstream.source]]
 kind = "npm"
 id = "@icoretech/warden-mcp"
-pinned = "0.2.81"
+pinned = "0.2.96"
 [[upstream.source]]
 kind = "pypi"
 id = "python-vaultwarden"
