@@ -39,13 +39,13 @@ For an answer with citations instead of a list of links (`perplexity_search` abo
 ```
 perplexity_ask({ messages: [{ role: "user", content: "What is the market size for AI code assistants?" }] })
 ```
-Params: `messages` — an array of `{role, content}` (**not** `query`). `ask` and `reason` also take `search_recency_filter`, `search_domain_filter` and `search_context_size` (`low`/`medium`/`high`); `research` takes only `messages`.
+Params: `messages` — an array of `{role, content}` (**not** `query`). `ask` and `reason` also take `search_recency_filter`, `search_domain_filter` and a search-context budget, `max_tokens` / `max_tokens_per_page` (`search_context_size` is a deprecated shorthand); `research` takes only `messages`.
 
 ### search_web (Jina)
 ```
 search_web({ query: "...", num: 10, tbs: "qdr:m" })
 ```
-Params: `query` (a string or an array of up to 5), `num` (1-100, default 30), `gl`, `hl`, `location`, `tbs`
+Params: `query` (a string or an array of up to 5), `num` (1-10, default 10), `gl`, `hl`, `location`, `tbs`
 
 ### firecrawl_search
 ```
@@ -60,7 +60,7 @@ Params: `query` (required), `limit`, `sources` (`web`/`news`/`images`/`alexandri
 | Tool | Provider | Best for |
 |------|----------|----------|
 | `read_url` | Jina | Fast, clean markdown; PDFs; targeted passages via `question` |
-| `firecrawl_scrape` | Firecrawl | JS rendering, JSON extraction, screenshots, `query` format |
+| `firecrawl_scrape` | Firecrawl | JS rendering, CSS extraction (`parse`), screenshots |
 | `web_fetch_exa` | Exa | Last-resort page read |
 
 ### read_url (Jina)
@@ -78,12 +78,9 @@ read_url({ url: ["https://example.com/a", "https://example.com/b"], question: "W
 ```
 firecrawl_scrape({ url: "...", formats: ["markdown"], onlyMainContent: true, waitFor: 5000 })
 ```
-Params: `url` (required), `formats` (strings only: `markdown`, `html`, `rawHtml`, `screenshot`, `links`, `summary`, `json`, `query`, ...), `jsonOptions`, `queryOptions`, `onlyMainContent`, `waitFor`, `actions`, `proxy`, `parsers`, `maxAge`
+Params: `url` (required), `formats` (strings only: `markdown`, `html`, `rawHtml`, `screenshot`, `links`, `summary`, `parse`, ...), `parseOptions`, `onlyMainContent`, `waitFor`, `actions`, `proxy`, `parsers`, `maxAge`
 
-A targeted question to a page:
-```
-firecrawl_scrape({ url: "...", formats: ["query"], queryOptions: { prompt: "What is the rate limit?", mode: "directQuote" } })
-```
+It has no `json` or `query` format: for a question about one page use `read_url` with `question`, or read the markdown.
 
 ### web_fetch_exa
 ```
@@ -116,7 +113,7 @@ An array in `query` runs in parallel in a single call. If Jina is unavailable, m
 ```
 read_url({ url: ["https://example.com/1", "https://example.com/2"], question: "...", topk: 3 })
 ```
-If both are unavailable, make one `firecrawl_scrape` call per URL. Only `read_url` understands `question`; the fallbacks return whole pages (or `firecrawl_scrape` with `formats: ["query"]` for each URL).
+If both are unavailable, make one `firecrawl_scrape` call per URL. Only `read_url` understands `question`; the fallbacks return whole pages.
 
 ---
 
@@ -150,26 +147,27 @@ firecrawl_map({ url: "...", search: "API reference", limit: 100 })
 
 | Tool | Provider | Best for |
 |------|----------|----------|
-| `firecrawl_scrape` (`formats: ["json"]`) | Firecrawl | LLM extraction with JSON schema, one URL per call |
-| `firecrawl_agent` + `firecrawl_agent_status` | Firecrawl | Unknown URLs, data spread across several sites |
+| `~~scrape` + your own extraction | any | Known URLs: read the markdown and fill the schema yourself |
+| `firecrawl_scrape` (`formats: ["parse"]`) | Firecrawl | Deterministic CSS extraction from pages that share their markup, one URL per call |
+| `agent_run` (`outputSchema`) | Exa | Unknown URLs, data spread across several sites |
 
-There is no separate extract tool any more: structured data is taken through `firecrawl_scrape` with `formats: ["json"]`.
+There is no separate extract tool and `firecrawl_scrape` takes no `json` format.
 
-### firecrawl_scrape with JSON
+### firecrawl_scrape with parse
 ```
 firecrawl_scrape({
   url: "https://example.com/pricing",
-  formats: ["json"],
-  jsonOptions: { prompt: "Extract pricing plans", schema: { type: "object", properties: { plans: { type: "array", items: { type: "object" } } } } }
+  formats: ["parse"],
+  parseOptions: { rules: { title: "h1", plans: { selector: ".plan-name", type: "list" } } }
 })
 ```
-One call handles one URL; for several URLs, repeat the call.
+A rule is a CSS selector (`h1`, `a@href`) or `{ selector, type, output }`; the values come back in `parsed`. One call handles one URL; for several URLs, repeat the call.
 
-### firecrawl_agent
+### agent_run with a schema
 ```
-firecrawl_agent({ prompt: "Find the top 5 headless CMS with starting price", schema: {...}, effort: "medium", maxCredits: 500 })
+agent_run({ query: "Find the top 5 headless CMS with starting price, with sources", outputSchema: {...}, effort: "medium" })
 ```
-Params: `prompt` (required), `urls`, `schema`, `effort` (`low`/`medium`/`high`), `maxCredits`, `threadId`. Returns a job id — poll `firecrawl_agent_status({ id })` every 15-30 seconds until `completed` or `failed` (usually 1-3 minutes).
+See `~~deep_agent` below for how a long run is resumed.
 
 ---
 
@@ -190,14 +188,14 @@ firecrawl_research_search_papers({ query: "retrieval augmented generation evalua
 firecrawl_research_read_paper({ paperId: "arxiv:1706.03762", question: "What is the attention mechanism?", k: 4 })
 firecrawl_research_related_papers({ seed_ids: ["arxiv:1706.03762"], intent: "follow-up work on efficiency", mode: "citers" })
 ```
-Params: `search_papers` — `query`, `k`, `authors`, `categories`, `from`, `to`; `read_paper` — `paperId`, `question`, `k`; `related_papers` — `seed_ids` (1-10), `intent`, `mode` (`similar`/`citers`/`references`), `k`, `rerank`. `paperId` — `arxiv:…`, `doi:…`, `pmid:…`, `pmcid:…`.
+Params: `search_papers` — `query`, `k`, `authors`, `categories`, `from`, `to`; `read_paper` — `paperId`, `question`, `k`; `related_papers` — `seed_ids` (1-10) and `intent` (both required), `mode` (`similar`/`citers`/`references`), `k`, `rerank`. `paperId` — `arxiv:…`, `doi:…`, `pmid:…`, `pmcid:…`.
 
 ### search_arxiv / search_ssrn
 ```
-search_arxiv({ query: ["...", "..."], num: 20 })
-search_ssrn({ query: "...", num: 20 })
+search_arxiv({ query: ["...", "..."], num: 10 })
+search_ssrn({ query: "...", num: 10 })
 ```
-Params: `query` (a string or an array of up to 5), `num`, `tbs`
+Params: `query` (a string or an array of up to 5), `num` (1-10, default 10), `tbs`
 
 ---
 
@@ -228,11 +226,10 @@ Enabled through `ENABLED_TOOLS` on a local server or the `tools` parameter on a 
 
 | Tool | Provider | Notes |
 |------|----------|-------|
-| `agent_run` | Exa | Needs an API key or OAuth; opt-in on a local server. `query` or `runId` (to continue), `outputSchema`, `effort` |
-| `firecrawl_agent` + `firecrawl_agent_status` | Firecrawl | See above; limit `maxCredits` |
+| `agent_run` | Exa | Needs an API key or OAuth (listed by default once `EXA_API_KEY` is set). `query` or `runId` (to resume), `outputSchema`, `effort` |
 | `perplexity_research` | Perplexity | Takes only `messages`; slow, the most expensive Perplexity tool |
 
-Heavy calls run for minutes and spend credits: use them only for depth `deep`, as an additional pass, and check the result against the pages read through the regular chain.
+A run that reports `status: "running"` is resumed with `agent_run({ runId })`, never started again. Heavy calls run for minutes and spend credits: use them only for depth `deep`, as an additional pass, and check the result against the pages read through the regular chain.
 
 ---
 
@@ -251,7 +248,7 @@ Query expansion and text classification are steps the model performs itself; the
 
 | Tool | Purpose | Key Params |
 |------|---------|------------|
-| `extract_pdf` | Extract figures/tables/equations from PDF as images | `id` or `url`, `type` |
+| `extract_pdf` | Extract figures/tables/equations from PDF as images | `id` (arXiv) or `url` (arxiv.org, ssrn.com, openreview.net, aclanthology.org only), `type` |
 | `capture_screenshot_url` | Screenshot a page | `url`, `return_url: true` |
 | `guess_datetime_url` | Detect publication date | `url` |
 | `search_images` | Search images | `query`, `return_url: true` |

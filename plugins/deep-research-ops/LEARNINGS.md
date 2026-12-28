@@ -1,5 +1,17 @@
 # Learnings
 
+## 2026-12-28 — refresh: chains follow the Firecrawl, Jina and Exa tool changes
+
+**Problem:** (1) `firecrawl-mcp` 3.47.0 removed `firecrawl_agent` and `firecrawl_agent_status`; the `~~extract` and `~~deep_agent` chains, the content-extraction recipes and the tool reference still called them. (2) `firecrawl_scrape` no longer lists the `json` or `query` formats, so the one-URL extraction recipe and the targeted-read fallback did not validate. (3) Jina `search_web`, `search_arxiv` and `search_ssrn` take `num` 1-10, and `extract_pdf` accepts PDF URLs from four hosts only. (4) Perplexity made `search_context_size` a deprecated shorthand; Exa replaced the `fast` / `instant` search types with `lite` and lists `agent_run` by default once a key is set.
+
+**Fix:** `~~extract` reads each URL and fills the schema (`parse` format for shared markup), then Exa `agent_run` with `outputSchema`, then search plus scrape. `~~deep_agent` is `agent_run`, then `perplexity_research`. The targeted-read fallback is a full read. Tool reference, connectors, rules, skills and examples follow; `related_papers` now says `intent` is required.
+
+**Source:** https://github.com/firecrawl/firecrawl-mcp-server/blob/main/CHANGELOG.md (3.47.0, 2026-12-22), https://github.com/jina-ai/MCP, exa-mcp-server 3.7.0 package, tool lists in `tests/plugins/web-search-dev/snapshots/mcp/` (checked 2026-12-28).
+
+**Root cause:** `npx -y` starts the newest MCP server of `web-search-dev`, so a removed tool reaches this plugin's chains on the day it ships.
+
+**Severity:** Critical
+
 ## 2026-10-03 — plugin: fallback chains and tool reference moved to the live tools; web-search-dev declared as a dependency
 
 **Problem:** After the 3.0.0 split the plugin ran on the servers of `web-search-dev`, but its chains and `docs/tool_reference.md` still named tools that no longer exist: Jina `parallel_search_web` / `parallel_read_url` / `parallel_search_arxiv` / `parallel_search_ssrn`, `expand_query`, `classify_text`, `deduplicate_images`, `search_bibtex`, `show_api_key`; Firecrawl `firecrawl_extract` and `firecrawl_browser_*`; Exa `get_code_context_exa`. A chain whose first step is a missing tool wastes a call, and the "Jina parallel -> multiple Exa" fallbacks never reached a working tool for `~~batch_search` and `~~batch_scrape`. The reference also used the wrong Perplexity tool name (`search`), documented `web_search_exa` with parameters its strict schema rejects, gave `firecrawl_search` a `lang` / `country` the schema does not have, presented Perplexity as "Sonar Pro", and counted tools ("36", "38") the plugin no longer owns. The `~~code_search` capability pointed at an Exa tool that is REST-only. The plugin used `web-search-dev` without declaring it.

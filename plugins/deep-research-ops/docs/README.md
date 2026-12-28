@@ -14,10 +14,10 @@ The plugin describes actions through `~~capability` names (search, scrape, crawl
 | `~~batch_search` | Parallel search (up to 5 queries) | `search_web({query: [...]})` → one `web_search_exa` call per query → one `perplexity_search` call per query |
 | `~~batch_scrape` | Read several pages (up to 5 URLs) | `read_url({url: [...]})` → `web_fetch_exa` (`maxCharacters: 20000`) → one `firecrawl_scrape` call per URL; the fallbacks ignore `question` and return whole pages |
 | `~~crawl` | Site crawl | `firecrawl_crawl` → `firecrawl_map` + `~~batch_scrape` |
-| `~~extract` | Structured data | `firecrawl_scrape` (`formats: ["json"]`, `jsonOptions`) → `firecrawl_agent` for unknown URLs |
+| `~~extract` | Structured data | `~~scrape` + fill the schema yourself → `agent_run` (`outputSchema`) for unknown URLs |
 | `~~academic_search` | Scientific papers | `firecrawl_research_search_papers` → `search_arxiv` / `search_ssrn` → `perplexity_search` |
 | `~~code_search` | Code search | `firecrawl_developer_search` → `web_search_advanced_exa` (opt-in) → search + "github" |
-| `~~deep_agent` | "Heavy" tier for depth=deep | `agent_run` (Exa) → `firecrawl_agent` → `perplexity_research` |
+| `~~deep_agent` | "Heavy" tier for depth=deep | `agent_run` (Exa) → `perplexity_research` |
 
 See `CONNECTORS.md` for the full mapping.
 
@@ -25,8 +25,8 @@ See `CONNECTORS.md` for the full mapping.
 
 | Provider | Specialization |
 |-----------|---------------|
-| **Exa** | Semantic search, company and people search, page reading |
-| **Firecrawl** | Scraping, crawling, JSON extraction, developer search, scientific paper search, agent, browser (`firecrawl_interact`) |
+| **Exa** | Semantic search, company and people search, page reading, agent (`agent_run`) |
+| **Firecrawl** | Scraping, crawling, CSS extraction (`parse`), developer search, scientific paper search, browser (`firecrawl_interact`) |
 | **Jina** | Batch search and reading (arrays), targeted reading (`question`), arXiv/SSRN, PDF, ranking, deduplication |
 | **Perplexity** | Search (links), AI answers with citations — `~~answer` (Agent API presets `fast` / `medium` / `high`) |
 
