@@ -342,3 +342,17 @@
 **Fix:** The Performance Max sample sends `GENERATE_IMAGE_EXTRACTION` as `OPTED_OUT`, the Demand Gen video sample sends `OVERLAY_TEXT_ON_VIDEOS` as `OPTED_OUT`, and the Demand Gen table says Display is switched on the ad group only. The two opt-outs have not been through Google's validation on a live account: the first dry run is their test.
 **Source:** https://developers.google.com/ads/blog/posts/2026/10/upcoming-changes-to-image-extraction-in ; https://developers.google.com/google-ads/api/docs/release-notes (v26.2) ; https://developers.google.com/ads/blog/posts/2026/11/display-targeting-changes-in-demand-gen
 **Severity:** Major
+
+## 2026-12-28 — refresh: google-ads-mcp 0.0.7 writes negative keywords and needs Python 3.11
+
+**Problem:** (1) The plugin pinned `google-ads-mcp` 0.0.6 and said Python 3.10 is enough; 0.0.7 requires 3.11. (2) It said the Google Ads server cannot create or change keywords or campaigns; 0.0.7 adds `criteria_manage_negative_keywords` and `criteria_manage_shared_negative_sets`, which change what running campaigns match. (3) Report queries over a date range filtered out removed entities by their current status, which understates cost and conversions.
+**Fix:** Pin 0.0.7, Python 3.11, the two tools with their money risk in the references and server tables, and no status filter in date-range queries. The hook already asks for both tools; its test now names them.
+**Source:** github.com/googleads/google-ads-mcp release v0.0.7 (2026-12-14), PRs 146, 152, 153; the tool list of the 0.0.7 package, started on 2026-12-28.
+**Severity:** Major
+
+## 2026-12-28 — refresh: Firecrawl and Apify tool lists
+
+**Problem:** The stored tool names of two hosted servers no longer matched them: Firecrawl removed `firecrawl_agent` and its status tools and added batch and shopping tools; Apify renamed `report-problem` to `send-feedback`. No skill names these tools.
+**Fix:** Snapshots follow the servers.
+**Source:** firecrawl-mcp-server CHANGELOG 3.46.0 (2026-12-18) and 3.47.0 (2026-12-22), PR 804; apify-mcp-server release 0.25.0 (2026-12-14).
+**Severity:** Minor

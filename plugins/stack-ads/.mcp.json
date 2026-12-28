@@ -24,7 +24,7 @@
     },
     "google-ads": {
       "command": "pipx",
-      "args": ["run", "--spec", "google-ads-mcp==0.0.6", "google-ads-mcp"],
+      "args": ["run", "--spec", "google-ads-mcp==0.0.7", "google-ads-mcp"],
       "env": {
         "GOOGLE_CLOUD_PROJECT": "${GOOGLE_CLOUD_PROJECT}",
         "GOOGLE_APPLICATION_CREDENTIALS": "${GOOGLE_APPLICATION_CREDENTIALS}"
