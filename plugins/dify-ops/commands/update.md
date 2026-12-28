@@ -19,7 +19,7 @@ The Bash tool does not keep shell variables between calls. Step 2 prints `DIFY_R
 - a release tag such as `1.17.1`. Dify tags carry no `v` prefix; GitHub release titles read `v1.17.1`, so a leading `v` is dropped
 - `main` — merge `origin/main`. Its deployment files track development and can drift from the latest release; use it only when asked
 - empty — the latest stable tag (`MAJOR.MINOR.PATCH`). `rc`, `alpha` and `beta` tags are never picked
-- `--yes` — apply right after printing the plan, without the confirmation question. It never skips the Weaviate STOP, the dirty-tree question or conflict resolution
+- `--yes` — apply right after printing the plan, without the confirmation question. It never skips the Weaviate STOP, the KnowledgeFS question, the dirty-tree question or conflict resolution
 - `--weaviate-staged` — you already stepped the bundled Weaviate volume up to the version the target release pins (`1.39.2` for 1.17.1, `1.39.13` from 1.18.0) with the official runbook (Step 2, check 5). It lifts that one STOP and nothing else
 
 ## Step 1: Detect Working Directory
@@ -154,6 +154,8 @@ done
 
 Without `gh`, give the links `https://github.com/langgenius/dify/releases/tag/<tag>` instead. Summarise renamed or removed variables, changed defaults, new services, slow or irreversible migrations; the upgrade steps depend on the release.
 
+**KnowledgeFS (target 1.21.1 or newer).** Community Edition 1.21.1 removes the bundled KnowledgeFS services. When `grep -cE '^COMPOSE_PROFILES=.*knowledge-fs' "$DOCKER_DIR/.env"` is not 0, name in IMPACT that they will not start again, ask the user to back up the KnowledgeFS database if it lives outside `volumes/`, and get an explicit go, also with `--yes`. Keep the profiles until Step 4 has stopped the stack, so `down` still removes those containers.
+
 ## Step 3: Plan (dry run)
 
 Print the plan with all eight blocks, then stop and ask "Apply this plan?" unless `--yes` was given.
@@ -162,9 +164,9 @@ Print the plan with all eight blocks, then stop and ask "Apply this plan?" unles
 DIFY UPDATE PLAN   <CUR> -> <TARGET>
 TARGET    <DIFY_ROOT> · compose project <PROJECT_NAME> · merge <TARGET_REF> into dev
 PRECHECK  tree clean · Compose >= 2.35.0 · Weaviate gate: pass | n/a (<VECTOR_STORE>) · release notes read
-CHANGE    git merge <TARGET_REF> · env sync (.env, envs/) · docker compose pull && docker compose up -d
+CHANGE    git merge <TARGET_REF> · env sync (.env, envs/) · docker compose pull, one-off DB migration, up -d
 BACKUP    <backup-dir>: docker-compose.yaml, .env, volumes.tgz — the whole stack is down while volumes/ is archived
-IMPACT    downtime from down to up · start-up runs DB migrations, which are one-way · <changed env defaults, new services>
+IMPACT    downtime from stop to up · running jobs finish first · DB migrations are one-way · <changed env defaults, new or removed services>
 VALIDATE  docker compose ps · HTTP check · test retrieval in one knowledge base · model providers list
 ROLLBACK  restore <backup-dir>, put dev back at <DEV_TIP>, return to <START_BRANCH> (command below)
 APPLY     --yes, or the user's explicit go
@@ -181,6 +183,8 @@ export COMPOSE_PROJECT_NAME=<project> && cd <DOCKER_DIR> && docker compose down 
 ## Step 4: Backup, stack down
 
 Order matters: stop, archive, and only then change anything. The archive is taken from stopped containers, so postgres and Weaviate files are consistent.
+
+Drain the workers first (the 1.21.1 upgrade guide asks for it): tell the user to stop submitting work and to let running workflows finish. The block stops nginx and Beat, then stops the API and workers without a timeout, so it can outlast the Bash tool's default limit: run it with a long timeout or in the background and wait for it to end.
 
 ```bash
 cd "$DOCKER_DIR"
@@ -207,8 +211,10 @@ NEED=$($SUDO du -sk volumes | cut -f1); FREE=$(df -Pk "$BACKUP_DIR" | awk 'NR==2
 [ "$FREE" -gt "$NEED" ] || { echo "ERROR: not enough free space for the backup (need ${NEED} KB, free ${FREE} KB)"; exit 1; }
 cp -p docker-compose.yaml "$BACKUP_DIR/docker-compose.yaml"
 [ -f .env ] && cp -p .env "$BACKUP_DIR/.env"               # copied, never printed
-APP=$(docker compose config --services | grep -E '^(nginx|api|api_websocket|worker|worker_beat)$' | tr '\n' ' ')
-[ -n "$APP" ] && docker compose stop -t 120 $APP
+FRONT=$(docker compose config --services | grep -E '^(nginx|worker_beat)$' | tr '\n' ' ')
+[ -n "$FRONT" ] && docker compose stop -t 120 $FRONT       # no new traffic, no new scheduled jobs
+APP=$(docker compose config --services | grep -E '^(api|api_websocket|worker|worker_external_agents)$' | tr '\n' ' ')
+[ -n "$APP" ] && docker compose stop -t -1 $APP            # no timeout: the workers finish the jobs they run
 [ "$VS" = weaviate ] && docker compose stop -t -1 weaviate  # no timeout: a hard kill silently breaks vector search
 docker compose down -t 120                                  # never add -v
 # the archive is only consistent when nothing of this stack is running any more
@@ -307,22 +313,28 @@ Then check these, by key name only (full table in the `env-sync` skill):
 - `PLUGIN_DAEMON_KEY` and `PLUGIN_DIFY_INNER_API_KEY`, when you set them, belong in the root `.env` (1.19.0): set in a service file only, they cause HTTP 401 between the plugin daemon and its clients
 - `EDITION` was renamed `DEPLOYMENT_EDITION` in 1.17.0
 - `DIFY_AGENT_RUN_RETENTION_SECONDS`: the default dropped from 3 days to 2 hours in 1.17.1; an old pinned value only survives in `.env` (or `envs/core-services/dify-agent.env`), restore it there to keep the old retention
-- `OPENAPI_ENABLED`: the default became `true` in 1.20.0 (`/openapi/v1/*` is reachable); set it to `false` in `.env` when you do not use personal access tokens or `difyctl`
+- `OPENAPI_ENABLED`: the default became `true` in 1.20.0 (`/openapi/v1/*` is reachable); set it to `false` in `.env` when you do not use personal access tokens, `difyctl` or MCP clients of `/openapi/v1/mcp`
+- MCP sign-in (1.21.1): MCP clients sign in to `/openapi/v1/mcp` over OAuth, on by default, and can register themselves (`OAUTH_DYNAMIC_CLIENT_REGISTRATION_ENABLED=true`; an empty `OAUTH_CLIENT_METADATA_ALLOWED_HOSTS` allows any HTTPS host). Tell the user; `OPENAPI_MCP_ENABLED=false` in `.env` turns the endpoint off, together with its file transfers
+- `COMPOSE_PROFILES` (1.21.1): remove `knowledge-fs`, `knowledge-fs-celery` and `knowledge-fs-unstructured`, and drop `knowledge-fs-unstructured-sandbox.compose.yaml` from custom Compose commands
 
 Optional settings: each `envs/**/*.defaults` file is tracked, loaded automatically and replaced by the release; your override is the same name with `.env` (`envs/<group>/<name>.env`) and is never overwritten. For each existing `envs/**/*.env`, compare it with its paired `.defaults` (or, for an optional integration, `.env.example`) and only show new keys. Flag security-sensitive new keys (`*SECRET*`, `*PASSWORD*`, `*KEY*`, `*TOKEN*`) and development defaults (`*-for-dev-only`, `difyai123456`). Ask before appending anything.
 
 ## Step 7: Pull and start
 
-The compose files have no `build:` sections (couchbase aside), so images are pulled, not built:
+The compose files have no `build:` sections (couchbase aside), so images are pulled, not built. The database migration runs as a one-off container of the `api` image, and the stack starts only when it succeeded (the 1.21.1 upgrade guide; older images support the same mode):
 
 ```bash
 set -a; . <backup-dir>/state.env; set +a
 cd "$DOCKER_DIR"
-docker compose pull
-docker compose up -d
+docker compose config -q \
+  && docker compose pull \
+  && docker compose run --rm -T -e MODE=migration -e MIGRATION_ENABLED=true api \
+  && docker compose up -d
 ```
 
-Database migrations run automatically at start-up (`MIGRATION_ENABLED=true`); the first start after a release can take minutes. Apply every env-file change with `docker compose up -d`: `docker compose restart` does not reload env files. Dify's own notes for 1.18.0 and newer also ask for matching images of the API, workers, web and Agent services at the same release — a full `pull` and `up -d` does that.
+If it fails, do not start the new services: show the error and offer the ROLLBACK command. A deployment that runs migrations through its own process uses that instead of the one-off container.
+
+Keep `MIGRATION_ENABLED=true` so the start-up check still runs; the first start after a release can take minutes. Apply every env-file change with `docker compose up -d`: `docker compose restart` does not reload env files. Dify's own notes for 1.18.0 and newer also ask for matching images of the API, workers, web and Agent services at the same release — a full `pull` and `up -d` does that.
 
 Targets between 1.15 and 1.17.0, on an install upgraded from before 1.15, also need the one-time `flask data-migrate legacy-model-types` step from their upgrade notes (see the `update-workflow` skill); 1.17.1 and newer do it automatically.
 
@@ -333,6 +345,7 @@ set -a; . <backup-dir>/state.env; set +a
 cd "$DOCKER_DIR"
 sleep 15
 docker compose ps
+docker compose exec -T api flask db current    # 1.21.1: f4073687493a
 PORT=$(grep -E '^EXPOSE_NGINX_PORT=' .env 2>/dev/null | tail -1 | cut -d= -f2); PORT=${PORT:-80}
 curl -s -o /dev/null -w "HTTP %{http_code}" "http://localhost:${PORT}/" && echo " — Dify reachable" || echo " — not reachable yet (may still be starting)"
 ```

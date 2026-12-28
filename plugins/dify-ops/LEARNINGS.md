@@ -1,5 +1,12 @@
 # LEARNINGS
 
+## 2026-12-25 — refresh: Align with Dify 1.21.1 (worker drain, one-off migration, KnowledgeFS removed, MCP sign-in)
+
+**Problem:** The plugin was aligned with 1.21.0. Since then: the upgrade guide drains the workers before a single-stack update and runs the database migration as a one-off `api` container before `up -d` (six new revisions, head `f4073687493a`); workers of 1.21.0 cannot read the pause checkpoints of 1.21.1; Community Edition removed the KnowledgeFS services and their three Compose profiles; MCP clients sign in to `/openapi/v1/mcp` over OAuth, on by default with client self-registration; a custom reverse proxy must route `/openapi/` and the `/.well-known/oauth-*` prefixes; custom Web builds changed their build and start commands. The release also updates vulnerable dependencies, so installs should move to it.
+**Fix:** `update` and `update-workflow` stop nginx and Beat first, let the API and workers finish without a stop timeout, run the one-off migration and check `flask db current`; `update` asks before it updates an install with KnowledgeFS profiles; `env-sync` and `update` name the MCP sign-in switches and the removed profiles; `status` warns on a `knowledge-fs` profile; `references/knowledge-fs.md` now describes the removal; the architecture skill and the examples follow. `[upstream]` pinned to 1.21.1. `.env.example`, `dify-env-sync.sh`, Compose >= 2.35.0, plugin daemon `0.6.17-local` and Weaviate `1.39.13` are unchanged since 1.21.0.
+**Source:** github.com/langgenius/dify release 1.21.1 and a diff of `docker/` between tags 1.21.0 and 1.21.1 (2026-12-25).
+**Severity:** Major
+
 ## 2026-12-11 — refresh: Align with Dify 1.21.0 (fail-closed agent token, `<h2>` release headings)
 
 **Problem:** The plugin was aligned with 1.20.0. Since then: the agent control plane fails closed, so an empty `DIFY_AGENT_API_TOKEN` makes `agent_backend` answer HTTP 503 (under Compose a blank value falls back to the development token, which a production install must replace); the plugin daemon moved to `0.6.17-local`; a new opt-in `worker_external_agents` service (profile `external-agents`) exists; the bundled nginx forwards two new `/.well-known/oauth-*` routes that a custom proxy must add; `NEXT_PUBLIC_ENABLE_AGENT_V2_IN_CHATFLOW` was removed; `flask export-app-messages` became `flask export-app-logs`; MySQL is pinned to `READ COMMITTED`; the release notes of 1.21.0 use HTML `<h2>` headings and a new "Breaking Changes" section, so the extraction in `update` printed nothing for them.
