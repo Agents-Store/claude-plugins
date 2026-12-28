@@ -43,7 +43,7 @@ Or in `.claude/settings.json` of the project:
 
 Then say "set up ads for this project", or run `/stack-ads:init-project`.
 
-Requirements: Python 3.9 or later, nothing to install. Optional: `ffmpeg` (exact-size crops, muxing audio), Node 20+ (the DataForSEO MCP server), `pipx` (the Google Ads MCP server).
+Requirements: Python 3.9 or later, nothing to install. Optional: `ffmpeg` (exact-size crops, muxing audio), Node 20+ (the DataForSEO MCP server), `pipx` with Python 3.11+ (the Google Ads MCP server).
 
 ## Keys
 
@@ -110,7 +110,7 @@ The plugin declares six official servers. They are optional: the toolkit covers 
 | `firecrawl` | hosted HTTP | `FIRECRAWL_API_KEY` | scrape, search, map |
 | `apify` | hosted HTTP | `APIFY_TOKEN` | Actors |
 | `dataforseo` | stdio, `npx` | `DATAFORSEO_USERNAME`, `DATAFORSEO_PASSWORD` | keyword and SERP data |
-| `google-ads` | stdio, `pipx` | `GOOGLE_CLOUD_PROJECT`, `GOOGLE_APPLICATION_CREDENTIALS`; for an account under a manager account also `GOOGLE_ADS_LOGIN_CUSTOMER_ID` in the session environment | reads and asset creation; it cannot create campaigns |
+| `google-ads` | stdio, `pipx` | `GOOGLE_CLOUD_PROJECT`, `GOOGLE_APPLICATION_CREDENTIALS`; for an account under a manager account also `GOOGLE_ADS_LOGIN_CUSTOMER_ID` in the session environment | reads, asset creation, labels and negative keywords; it cannot create campaigns |
 | `meta-ads` | hosted HTTP | `META_ACCESS_TOKEN` of an Employee-role system user with `ads_mcp_management` | creates drafts, which are not paused until you set them |
 | `tiktok-ads` | hosted HTTP | OAuth sign-in in `/mcp` | no developer app needed |
 

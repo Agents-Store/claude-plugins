@@ -115,16 +115,6 @@
     {
       "description": "",
       "inputSchema": {
-        "required": [
-          "message"
-        ],
-        "type": "object"
-      },
-      "name": "report-problem"
-    },
-    {
-      "description": "",
-      "inputSchema": {
         "required": [],
         "type": "object"
       },
@@ -139,6 +129,16 @@
         "type": "object"
       },
       "name": "search-apify-docs"
+    },
+    {
+      "description": "",
+      "inputSchema": {
+        "required": [
+          "message"
+        ],
+        "type": "object"
+      },
+      "name": "send-feedback"
     },
     {
       "description": "",

@@ -194,7 +194,9 @@ class McpTools(unittest.TestCase):
                      "tiktok-ads__campaign_create", "tiktok-ads__adgroup_status_update", "tiktok-ads__file_video_ad_upload",
                      "tiktok-ads__smart_plus_ad_create", "tiktok-ads__campaign_gmv_max_create",
                      "google-ads__assets_create_asset", "google-ads__assets_upload_video_asset",
-                     "google-ads__labels_manage_labels"):
+                     "google-ads__labels_manage_labels",
+                     "google-ads__criteria_manage_negative_keywords",
+                     "google-ads__criteria_manage_shared_negative_sets"):
             self.assertIsNotNone(guard.mcp_reason(self.PREFIX + tool), tool)
 
     def test_a_tool_the_guard_does_not_know_asks(self):

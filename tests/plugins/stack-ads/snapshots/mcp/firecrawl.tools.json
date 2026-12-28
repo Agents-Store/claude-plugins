@@ -26,31 +26,48 @@
       "description": "",
       "inputSchema": {
         "required": [
-          "prompt"
+          "jobId"
         ],
         "type": "object"
       },
-      "name": "firecrawl_agent"
+      "name": "firecrawl_batch_cancel"
+    },
+    {
+      "description": "",
+      "inputSchema": {
+        "required": [],
+        "type": "object"
+      },
+      "name": "firecrawl_batch_create"
     },
     {
       "description": "",
       "inputSchema": {
         "required": [
-          "id"
+          "jobId"
         ],
         "type": "object"
       },
-      "name": "firecrawl_agent_activity"
+      "name": "firecrawl_batch_export"
     },
     {
       "description": "",
       "inputSchema": {
         "required": [
-          "id"
+          "jobId",
+          "ops"
         ],
         "type": "object"
       },
-      "name": "firecrawl_agent_status"
+      "name": "firecrawl_batch_run"
+    },
+    {
+      "description": "",
+      "inputSchema": {
+        "required": [],
+        "type": "object"
+      },
+      "name": "firecrawl_batch_status"
     },
     {
       "description": "",
@@ -371,6 +388,14 @@
         "type": "object"
       },
       "name": "people_company_search"
+    },
+    {
+      "description": "",
+      "inputSchema": {
+        "required": [],
+        "type": "object"
+      },
+      "name": "shopping_search"
     }
   ]
 }
