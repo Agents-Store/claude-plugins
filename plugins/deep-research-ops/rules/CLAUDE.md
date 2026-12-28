@@ -40,14 +40,14 @@ See `CONNECTORS.md` for the full capability-to-provider mapping.
 | `~~search` | `web_search_exa` → `perplexity_search` → `search_web` → `firecrawl_search` |
 | `~~answer` | `perplexity_ask` → `perplexity_reason` → `perplexity_search` / any `~~search` results + your own cited synthesis (`perplexity_search` returns links, not an answer) |
 | `~~scrape` | `read_url` → `firecrawl_scrape` → `web_fetch_exa({urls, maxCharacters: 20000})` |
-| `~~scrape` with `question` (READ step) | `read_url({question, topk})` → `firecrawl_scrape` (`formats: ["query"]`) → full read, pick the passages yourself |
+| `~~scrape` with `question` (READ step) | `read_url({question, topk})` → full read (`~~scrape` chain), pick the passages yourself |
 | `~~batch_search` | `search_web({query: [≤5]})` → one `web_search_exa` per query → one `perplexity_search` per query |
-| `~~batch_scrape` | `read_url({url: [≤5]})` → `web_fetch_exa({urls, maxCharacters: 20000})` → one `firecrawl_scrape` per URL (the fallbacks ignore `question`; pass `formats: ["query"]` per URL or pick passages yourself) |
+| `~~batch_scrape` | `read_url({url: [≤5]})` → `web_fetch_exa({urls, maxCharacters: 20000})` → one `firecrawl_scrape` per URL (the fallbacks ignore `question`; pick the passages yourself) |
 | `~~crawl` | `firecrawl_crawl` → `firecrawl_map` + `~~batch_scrape` |
-| `~~extract` | `firecrawl_scrape` (`formats: ["json"]`, `jsonOptions`) per URL → `firecrawl_agent` for unknown URLs → `~~scrape` + extract the fields yourself |
+| `~~extract` | `~~scrape` each URL and fill the schema yourself (`firecrawl_scrape` with `formats: ["parse"]` for pages that share their markup) → `agent_run` with `outputSchema` (unknown URLs or several sites) → `~~search` + `~~scrape`, then fill the fields yourself |
 | `~~academic_search` | `firecrawl_research_search_papers` → `search_arxiv` / `search_ssrn` → `perplexity_search` (`search_domain_filter`) |
 | `~~code_search` | `firecrawl_developer_search` → `web_search_advanced_exa` (`includeDomains`, opt-in) → `~~search` + "github" |
-| `~~deep_agent` (depth `deep` only) | `agent_run` → `firecrawl_agent` + `firecrawl_agent_status` → `perplexity_research` |
+| `~~deep_agent` (depth `deep` only) | `agent_run` → `perplexity_research` |
 
 ## General Workflow
 
@@ -68,7 +68,7 @@ Step 2: SCRAPE — read the found pages
 | Provider | Strengths | When to Use |
 |----------|-----------|-------------|
 | **Exa** | Semantic search, company/people lookup, page fetch | Meaning-based search, finding similar content |
-| **Firecrawl** | Scraping, crawling, JSON extraction, developer search, paper research, agent | JS-heavy pages, crawling sites, JSON extraction, code and papers |
+| **Firecrawl** | Scraping, crawling, CSS extraction, developer search, paper research | JS-heavy pages, crawling sites, code and papers |
 | **Jina** | Batch search and read (arrays), targeted read (`question`), arXiv/SSRN, PDF, rerank, dedup | Many queries or URLs at once, cheap page reading, academic preprints |
 | **Perplexity** | Search (links), AI answers with citations — `~~answer` (Agent API presets `fast`/`medium`/`high`) | Quick facts, answers with sources, deep research |
 

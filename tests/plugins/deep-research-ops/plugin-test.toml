@@ -1,7 +1,8 @@
 # Deep research: the plugin has no product, package or version of its own — it runs research through the web-search-dev servers
 # (Exa, Firecrawl, Jina, Perplexity). The fallback chains and docs/tool_reference.md were verified against their tool list
-# dated 2026-10-03 (LEARNINGS 3.1.0). There are no version sources, so pinned is not needed: we track the providers' documentation.
+# of 2026-12-28 (refresh, LEARNINGS 2026-12). There are no version sources, so pinned is not needed: we track the providers' documentation.
 [upstream]
+reviewed = 2026-12-28
 [[upstream.source]]
 kind = "docs"
 url = "https://docs.firecrawl.dev"
