@@ -2,6 +2,18 @@
 
 Fixes, corrections and discoveries made while using this plugin. Newest first.
 
+## 2026-12-30 — guard-bash: nine days of prompts, every one approved, most of them avoidable
+
+**Problem:** an audit of one server counted 157 prompts of the plugin in nine days. The user approved every one, 18 of
+them after more than an hour. A release that was tuned on old commands would still have asked about nearly all of them.
+**Fix:** 1.2.0. A command that is only written unclearly is refused with a hint the agent reads, instead of a prompt
+(`Hint`). Temporary remote branches, a new branch with `switch -C`, `--ipc=host`, a transient timer, `core.editor=true`,
+firewall listings, `sh -n` and `scp -i` pass.
+**Root cause:** the reason of an `ask` reaches the user only. The agent never learned that `-R "$R"` was the trouble, so
+it wrote the same command again the next day. A `deny` reason reaches the agent.
+**When adding an ask:** if the agent could remove the doubt by writing the command differently, return a `Hint`.
+**Severity:** Major
+
 ## 2026-12-19 — hooks (1.1.2): the owner approved the same key for the same host again and again
 
 **Problem:** after 1.1.0 the guard still asked every time a key went to a vendor's API it does not know

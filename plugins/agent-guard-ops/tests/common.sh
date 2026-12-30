@@ -49,6 +49,15 @@ tok() {
 }
 
 PLUGIN="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# SHARD=k/N (k from 0 to N-1) runs every N-th case, CASES=<regex> the cases whose label matches: N containers side by
+# side take a fraction of the time. Whatever prepares a case always runs.
+shard_n=0
+not_mine() {  # <label>
+  [ -z "${CASES:-}" ] || [[ "$1" =~ $CASES ]] || return 0
+  [ -n "${SHARD:-}" ] || return 1
+  shard_n=$((shard_n + 1))
+  [ "$((shard_n % ${SHARD#*/}))" -ne "${SHARD%/*}" ]
+}
 failures=0
 FAILED=()                 # the name of every failed case, printed at the very end by finish
 
@@ -107,7 +116,9 @@ print(hso.get("permissionDecision") if hso else "allow")'
 }
 
 # report <label> <wanted> <got> <exit code> <detail>
+ran=0
 report() {
+  ran=$((ran + 1))
   local label="$1" want="$2" got="$3" rc="$4" detail="$5"
   label="$(tok "$label")"
   if [ "$rc" -ne 0 ]; then
@@ -154,6 +165,10 @@ SHIM
 
 finish() {
   local name="$1"
+  if [ "$ran" -eq 0 ] && [ -n "${CASES:-}" ]; then
+    echo "$name: no case has a label that matches CASES=$CASES" >&2
+    exit 3
+  fi
   if [ "$failures" -ne 0 ]; then
     # the report of a CI job keeps only the last lines: the summary and the names of the failed cases come last
     {
