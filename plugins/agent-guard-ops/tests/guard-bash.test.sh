@@ -1871,7 +1871,7 @@ check 's: a second name glued to its option asks'            'git switch -C task
 check 's: a name made earlier in the command asks'           'git branch -m main keepme && git switch -C keepme origin/dev' ask "$W/other-clone"
 check 's: the name may stand later in the command'           'git switch -q -C task/new-one origin/dev && git push -u origin task/new-one' allow "$W/other-clone"
 check 's: switch -C in a container asks'                     'docker exec fresh-test git switch -C task/new-one' ask "$W/other-clone"
-check 's: switch -C with a git dir elsewhere asks'           'GIT_DIR=/srv/x git switch -C task/new-one' ask "$W/other-clone"
+check 's: switch -C with a git dir elsewhere asks'           'GIT_DIR=/tmp/other.git git switch -C task/new-one' ask "$W/other-clone"
 check 'g: the editor that does nothing'                      'git -c core.editor=true commit -q -m "Merge x"' allow
 check 'g: the same editor for good asks'                     'git config --global core.editor true' ask
 check 'g: another editor asks'                               'git -c core.editor=./x.sh commit' ask
