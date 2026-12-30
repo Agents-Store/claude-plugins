@@ -588,6 +588,11 @@ mutant $B guard-bash.sh "1.2 job: a clone in the folder of a job" '    return no
 mutant $B guard-bash.sh "1.2 job: a folder of clones there" 'or scratch(p) or scratch_like(p) or os.path.basename(p) in NOT_A_WORKSPACE:' 'or scratch(p) or os.path.basename(p) in NOT_A_WORKSPACE:'
 mutant $B guard-bash.sh "1.2 job: its files are no secrets by their place" 'under(p, SENSITIVE_DIRS) and not scratch_like(p))' 'under(p, SENSITIVE_DIRS))'
 mutant $B guard-bash.sh "1.2 ssh: the substitutions of a remote command" '                for text in nested_texts(remote_cmd):' '                for text in [remote_cmd]:'
+mutant $B guard-bash.sh "1.2 redirect: the word behind a bare one" 'and HARMLESS_TARGET_RE.fullmatch(args[i + 1]):' 'and True:'
+mutant $B guard-bash.sh "1.2 redirect: a target with more in it" 'if not m or re.search(r"[\s;]", target):' 'if not m:'
+mutant $B guard-bash.sh "1.2 hint: dropdb, the options behind the name" '                value = not value and bool(DROPDB_VALUE_RE.fullmatch(t))' '                value = False'
+mutant $B guard-bash.sh "1.2 hint: dropdb, every word is a name" '            if value or t.startswith("-"):' '            if value or t.startswith("-") or t == "shop":'
+mutant $B guard-bash.sh "1.2 hint: the children of init" '(?!\"?0*[012]\b)' ''
 wait
 for v in $(seq 1 "$n"); do cat "$D/$v.verdict"; done
 # grep reads the files itself: `! cat … | grep -q` exited 0 when grep stopped early and cat died of SIGPIPE (pipefail)

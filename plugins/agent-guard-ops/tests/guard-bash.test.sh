@@ -1801,10 +1801,16 @@ deny_reason 'h: kill of whatever pgrep finds'                'kill $(pgrep -f ne
 deny_reason 'h: kill of whatever pgrep finds, through xargs' 'pgrep -f next-server @P@ xargs -r kill -9' 'pgrep -af'
 deny_reason 'h: kill of whatever pidof finds'                'kill -9 `pidof node`' 'pgrep -af'
 check 'h: kill of the children pgrep finds'                  'kill $(pgrep -P 28279)' allow
+deny_reason 'h: kill of the children of init'                'kill $(pgrep -P 1)' 'pgrep -af'
+deny_reason 'h: kill of the children of init, quoted'        'kill $(pgrep -P "1")' 'pgrep -af'
+check 'h: kill of the children of a recorded process'        'kill $(pgrep -P "$PID")' allow
 check 'h: kill by number'                                    'pgrep -af next-server; kill 28279' allow
 check 'h: kill by number, a list through xargs'              'cat pids.txt @P@ xargs -r kill' allow
 deny_reason 'h: dropdb of a name in a variable'              'dropdb --if-exists -U app "$DB" 2>/dev/null' 'literally'
 check 'h: dropdb of a test database'                         'dropdb --if-exists shop_test' allow
+check 'h: dropdb of a test database, with a server'          'dropdb -h db -U app --port 5432 shop_test > /dev/null 2>&1' allow
+check 'h: dropdb with the options behind the name asks'      'dropdb shop -U app_test' ask
+check 'h: dropdb with a glued option behind the name asks'   'dropdb shop --username app_test' ask
 check 'h: dropdb of a real database asks'                    'dropdb shop' ask
 deny_reason 'h: a merge through the API by a variable'       'gh api -X PUT "repos/$R/pulls/$N/merge"' 'literally'
 deny_reason 'h: a merge through the API, the number only'    'gh api -X PUT repos/acme/shop/pulls/$N/merge -f merge_method=squash' 'literally'
@@ -1836,6 +1842,8 @@ check 'b: a brace list asks'                                 'git push origin --
 check 'b: a mirror asks'                                     'git push --mirror origin HEAD:refs/heads/tmp/a' ask
 check 'b: every branch asks'                                 'git push -f --all origin' ask
 check 'b: a program on the other side asks'                  'git push -f --receive-pack=x origin HEAD:tmp/a' ask
+check 'b: a quoted > is an argument'                         "git push origin --delete tmp/a '>' main" ask
+check 'b: its output kept in a scratch file'                 'git push origin --delete tmp/a > /tmp/push.log 2>&1' allow
 check 'b: words that xargs adds ask'                         'echo main @P@ xargs git push origin --delete tmp/a' ask
 check 'b: a remote that is a command asks'                   'git push -f ext::x HEAD:tmp/a' ask
 
@@ -1894,8 +1902,10 @@ check 't: a pattern asks'                                    'systemctl stop "ow
 check 't: disable asks'                                      'systemctl disable own-guard.timer' ask
 check 't: a timer of a user asks'                            'systemctl --user stop own-guard.timer' ask
 check 't: a timer in a container asks'                       'docker exec fresh-test systemctl stop own-guard.timer' ask
+check 't: a quoted > is an argument'                         "systemctl stop own-guard.timer '>' docker.service" ask
+check 't: its output thrown away'                            'systemctl stop own-guard.timer > /dev/null 2>&1' allow
 check 't: words that xargs adds ask'                         'echo docker.service @P@ xargs systemctl stop own-guard.timer' ask
-check 't: a write into a system folder asks'                 'systemctl stop own-guard.timer > @ETC@/x' ask
+check 't: a write into a system folder asks'                 'systemctl stop own-guard.timer >@ETC@/x' ask
 check 't: a status written into a system folder asks'        'systemctl status docker > @ETC@/x' ask
 check 't: another server asks'                               'ssh root@192.0.2.7 "systemctl stop own-guard.timer"' ask
 
@@ -1912,6 +1922,8 @@ check 'n: iptables lists the rules'                          'iptables -S' allow
 check 'n: iptables adds to a chain with an S in its name'    'iptables -AUSERS -j ACCEPT' ask
 check 'n: iptables adds a rule'                              'iptables -A LOGS -j DROP' ask
 check 'n: iptables lists and zeroes, long'                   'iptables --list --zero' ask
+check 'n: nft lists, then a quoted > and more asks'          "nft list ruleset '>' 'x; flush ruleset'" ask
+check 'n: nft lists, then a quoted >x and more asks'         "nft list ruleset '>x; flush ruleset'" ask
 check 'n: iptables lists into a system folder'               'iptables -S > @ETC@/x' ask
 check 'n: iptables lists and zeroes'                         'iptables -L -Z' ask
 check 'n: a shell that only checks the syntax'               'git show HEAD:a.sh @P@ sh -n' allow

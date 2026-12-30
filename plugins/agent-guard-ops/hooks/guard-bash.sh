@@ -804,6 +804,9 @@ VAR_DROP_RE = re.compile(r"^\s*drop\s+database\s+(?:if\s+exists\s+)?\"?[\w.-]*\$
                          r"(?:\s+with\s*\(\s*force\s*\))?\s*$", re.I)
 
 
+DROPDB_VALUE_RE = re.compile(r"-[a-zA-Z]*[hpU]|--(?:host|port|username|maintenance-db)")
+
+
 def sql_reason(sql, text):
     """The reason `text` for SQL that may destroy data, or None. When all that is risky in it is `DROP DATABASE` of a
     name in a variable, a Hint: written literally, a test database passes and every other one asks."""
@@ -942,9 +945,17 @@ def check_psql_sql(tokens):
         return None
     prog = tokens[0].rsplit("/", 1)[-1]
     if prog == "dropdb":
-        # the program behind DROP DATABASE: its last word is the name
-        names = [t for t in without_redirects(tokens[1:]) if not t.startswith("-")]
-        return sql_reason("DROP DATABASE " + names[-1], "dropdb deletes the database {}".format(names[-1])) if names else None
+        # the program behind DROP DATABASE. Options may stand behind the name (`dropdb shop -U app_test`), so every
+        # word that is no option and no value of one is judged as a name.
+        value = False
+        for t in without_redirects(tokens[1:]):
+            if value or t.startswith("-"):
+                value = not value and bool(DROPDB_VALUE_RE.fullmatch(t))
+                continue
+            reason = sql_reason("DROP DATABASE " + t, "dropdb deletes the database {}".format(t))
+            if reason:
+                return reason
+        return None
     if prog != "psql":
         return None
     for i, tok in enumerate(tokens):
@@ -1295,15 +1306,21 @@ def push_destinations(args):
     return dests
 
 
+HARMLESS_TARGET_RE = re.compile(r"/dev/null|/tmp/(?!.*\.\.)[\w./-]+")
+
+
 def without_redirects(args):
-    """The arguments without the shell's redirections (`2>&1`, `>/dev/null`, `> file`)."""
+    """The arguments without the shell's redirections (`2>&1`, `>/dev/null`, `> /tmp/x`). The words no longer show
+    whether a `>` stood in quotes and was an argument, so the word behind a bare one is left out only when it could
+    name nothing else (`stop own.timer '>' docker.service`); any other stays and is judged as an argument."""
     out, i = [], 0
     while i < len(args):
         m = REDIRECT_RE.match(args[i]) or LEAD_REDIRECT_RE.match(args[i])
-        if m:
-            i += 1 if m.group(m.lastindex) else 2
-            continue
-        out.append(args[i])
+        target = m.group(m.lastindex) if m else ""
+        if not m or re.search(r"[\s;]", target):
+            out.append(args[i])
+        elif not target and i + 1 < len(args) and HARMLESS_TARGET_RE.fullmatch(args[i + 1]):
+            i += 1
         i += 1
     return out
 
@@ -1394,7 +1411,7 @@ def add_paths(args):
     return paths
 
 
-KILL_BY_NAME_RE = re.compile(r"\bpidof\b|\bpgrep\b(?!\s+-P\s*[\w$\"{}]+\s*(?:[)`|]|$))")
+KILL_BY_NAME_RE = re.compile(r"\bpidof\b|\bpgrep\b(?!\s+-P\s*(?!\"?0*[012]\b)[\w$\"{}]+\s*(?:[)`|]|$))")
 
 
 def kills_children(args):
