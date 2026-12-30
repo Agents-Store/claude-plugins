@@ -63,7 +63,7 @@ The Directus data tools use a **unified action-based pattern** and take an `acti
 action: "create" | "read" | "update" | "delete"
 ```
 
-This is NOT like platforms with separate `list_*`, `create_*`, `get_*` tools. Always include the `action` parameter for `items`, `files`, `folders`, `collections`, `fields`, `relations`, `flows` and `operations`. `schema`, `assets`, `trigger-flow` and `system-prompt` take none.
+This is NOT like platforms with separate `list_*`, `create_*`, `get_*` tools. Always include the `action` parameter for `items`, `files`, `folders`, `collections`, `fields`, `relations`, `flows` and `operations`. `schema`, `assets` and `trigger-flow` take none.
 
 ## Working with MCP Tools
 
@@ -71,7 +71,7 @@ This plugin does NOT bundle MCP connections. The Directus MCP server must be con
 
 **Before executing any workflows:**
 1. Check available MCP tools to discover the actual Directus tool prefix
-2. Call the `system-prompt` tool (no params) to get instance-specific context
+2. If a `system-prompt` tool is listed (servers before 12.8.0), call it (no params) to get instance-specific context
 3. Call the `schema` tool (no params) to discover existing collections
 
 If no Directus MCP tools are found, tell the user they need to connect a Directus MCP server first (see plugin README for instructions).
