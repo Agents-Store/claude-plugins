@@ -1,5 +1,13 @@
 # Learnings
 
+## 2026-12-30 — refresh: Next.js 16.5.3, Directus 12.8.0, @directus/sdk 28.0.0 (2.2.0)
+
+**Problem:** The plugin accepted `next@^16.4.5`, which allows versions with the advisories fixed in 16.5.2 (Server Actions, image optimization, `proxy.ts` query matchers and others), and called Directus releases before 12.5.0 the vulnerable ones, while advisories published on 2026-12-09 reach every release before 12.7.0. It installed `@directus/sdk@27`. The Directus MCP server no longer lists the `system-prompt` tool.
+**Fix:** Floor `next@^16.5.2` (current 16.5.3), Directus current 12.8.0 with the 12.7.0 security floor, SDK 28; `system-prompt` removed from the MCP tool snapshot. Checked: the TypeScript snippets pass `tsc --strict` with `@directus/sdk@28.0.0` and `next@16.5.3`; `ALL_TOOLS` at tag `v12.8.0` has 11 tools and the same five are admin only.
+**Source:** https://github.com/vercel/next.js/releases/tag/v16.5.2, https://github.com/vercel/next.js/security/advisories, https://github.com/directus/directus/releases/tag/v12.8.0, https://github.com/directus/directus/security/advisories, https://github.com/directus/directus/pull/28625
+**Root cause:** Upstream moved after the 2026-12-04 refresh.
+**Severity:** Critical (both security floors)
+
 ## 2026-12-04 — refresh: Next.js 16.5.0, Directus 12.7.0, @directus/sdk 27.2.0 (2.1.0)
 
 **Problem:** The plugin recommended `next@^16.3.8`, which allows versions with critical and medium advisories fixed in 16.4.1 and 16.4.5, and `@directus/sdk@26`. It called Cache Components off "the default", while `create-next-app` 16.4+ turns it on for new apps, and there the blog scenario fails `next build`. It sent schema changes to the MCP `collections` and `fields` tools, which refuse the narrow-policy token the plugin itself recommends (admin only).
