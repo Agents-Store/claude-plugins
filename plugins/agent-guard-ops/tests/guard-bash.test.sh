@@ -1810,6 +1810,9 @@ deny_reason 'h: dropdb of a name in a variable'              'dropdb --if-exists
 check 'h: dropdb of a test database'                         'dropdb --if-exists shop_test' allow
 check 'h: dropdb of a test database, with a server'          'dropdb -h db -U app --port 5432 shop_test > /dev/null 2>&1' allow
 check 'h: dropdb with the options behind the name asks'      'dropdb shop -U app_test' ask
+check 'h: dropdb with a glued user asks'                     'dropdb -Uapp shop' ask
+check 'h: dropdb with a glued user in a cluster asks'        'dropdb -eUapp shop' ask
+check 'h: dropdb with a glued user, a test database'         'dropdb -ihdb -Uapp shop_test' allow
 check 'h: dropdb with a glued option behind the name asks'   'dropdb shop --username app_test' ask
 check 'h: dropdb of a real database asks'                    'dropdb shop' ask
 deny_reason 'h: a merge through the API by a variable'       'gh api -X PUT "repos/$R/pulls/$N/merge"' 'literally'

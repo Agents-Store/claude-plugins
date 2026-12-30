@@ -804,7 +804,8 @@ VAR_DROP_RE = re.compile(r"^\s*drop\s+database\s+(?:if\s+exists\s+)?\"?[\w.-]*\$
                          r"(?:\s+with\s*\(\s*force\s*\))?\s*$", re.I)
 
 
-DROPDB_VALUE_RE = re.compile(r"-[a-zA-Z]*[hpU]|--(?:host|port|username|maintenance-db)")
+# The next word is a value only when the first letter that takes one ends the cluster: not in `-Uapp`.
+DROPDB_VALUE_RE = re.compile(r"-[^-hpU]*[hpU]|--(?:host|port|username|maintenance-db)")
 
 
 def sql_reason(sql, text):

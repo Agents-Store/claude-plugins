@@ -593,6 +593,7 @@ mutant $B guard-bash.sh "1.2 redirect: a target with more in it" 'if not m or re
 mutant $B guard-bash.sh "1.2 hint: dropdb, the options behind the name" '                value = not value and bool(DROPDB_VALUE_RE.fullmatch(t))' '                value = False'
 mutant $B guard-bash.sh "1.2 hint: dropdb, every word is a name" '            if value or t.startswith("-"):' '            if value or t.startswith("-") or t == "shop":'
 mutant $B guard-bash.sh "1.2 hint: the children of init" '(?!\"?0*[012]\b)' ''
+mutant $B guard-bash.sh "1.2 hint: dropdb, a glued value" 'r"-[^-hpU]*[hpU]|--' 'r"-[^-]*[hpU]|--'
 wait
 for v in $(seq 1 "$n"); do cat "$D/$v.verdict"; done
 # grep reads the files itself: `! cat … | grep -q` exited 0 when grep stopped early and cat died of SIGPIPE (pipefail)
