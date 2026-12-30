@@ -35,8 +35,11 @@ PY
   fi
   chmod +x "$copy"
   (
-    if GUARD_HOOK="$copy" bash "$PLUGIN/tests/$suite" >"$log" 2>&1; then
+    GUARD_HOOK="$copy" bash "$PLUGIN/tests/$suite" >"$log" 2>&1; rc=$?
+    if [ "$rc" -eq 0 ]; then
       echo "SURVIVED  $name (the suite did not notice)" > "$verdict"
+    elif [ "$rc" -eq 3 ]; then
+      echo "BAD       $name: no case ran" > "$verdict"
     else
       echo "caught    $name ($(grep -c '^FAIL' "$log") failing case(s))" > "$verdict"
     fi
@@ -98,7 +101,6 @@ mutant $B guard-bash.sh "plugin: --all reaches the guards" 'if sub in ("disable"
 mutant $B guard-bash.sh "plugin: a flag before the word plugin" 'return words[k:]' 'return words[0:] if k == 0 else []'
 mutant $B guard-bash.sh "plugin: help text passes" 'if any(t in ("-h", "--help") for t in tokens[1:]):' 'if False:'
 mutant $B guard-bash.sh "gh: the clone counts with a hook-env GH_REPO" 'if not hit and (not repo or from_env):' 'if not hit and (not repo):'
-mutant $B guard-bash.sh "gh: an unknown directory asks" 'hit = state is not False' 'hit = state is True'
 mutant $B guard-bash.sh "gh: assignments only before the program" 'if program_name(t) == prog and not ASSIGNMENT_RE.match(t):' 'if False:'
 mutant $B guard-bash.sh "httpie: the method word decides (GET passes)" 'return httpie_method(tokens) not in ("GET", "HEAD")' 'return True'
 mutant $B guard-bash.sh "httpie: a POST asks" 'return httpie_method(tokens) not in ("GET", "HEAD")' 'return False'
@@ -500,6 +502,92 @@ mutant $B guard-bash.sh "m: the note is taken after the call" '            if pa
 mutant $B guard-bash.sh "m: the quick exit only without a note" '        [ -f "${CLAUDE_PLUGIN_DATA}/pending/$tid.json" ] && noted=1' '        true'
 mutant $B guard-bash.sh "m: only a prompting mode remembers" '            if payload.get("permission_mode") in PROMPTING_MODES:' '            if True:'
 mutant $B guard-bash.sh "m: the ask names every pair" '", ".join("${} to {}".format(k, h) for k, h in sorted(pairs))' '"${} to {}".format(*sorted(pairs)[0])'
+# 1.2.0: refusals that go back to the agent, temporary branches, harmless commands. Their cases have one-letter labels:
+#   CASES='^[a-z]: ' ONLY='1.2 ' bash tests/in-container.sh mutants.sh   runs these mutants against these cases only
+mutant $B guard-bash.sh "1.2 hint: it refuses, it does not ask" '    if not isinstance(reason, Hint):' '    if True:'
+mutant $B guard-bash.sh "1.2 hint: a prefix keeps it a hint" '    return type(reason)(prefix + reason)' '    return prefix + reason'
+mutant $B guard-bash.sh "1.2 hint: a merge in an unknown folder" '        if state is None:' '        if False:'
+mutant $B guard-bash.sh "1.2 hint: the marketplace clone asks" '        hit = state
+' '        hit = False
+'
+mutant $B guard-bash.sh "1.2 sql: only when every risky statement names a variable" 'all(VAR_DROP_RE.match(s) for s in sql.split(";") if sql_risky(s))' 'any(VAR_DROP_RE.match(s) for s in sql.split(";") if sql_risky(s))'
+mutant $B guard-bash.sh "1.2 pkill: children of a process pass" 'not (prog0 == "pkill" and kills_children(tokens[1:])):' 'not False:'
+mutant $B guard-bash.sh "1.2 pkill: never the children of init" 'all(int(p) > 2 for p in parents.split(","))' 'all(int(p) > 1 for p in parents.split(","))'
+mutant $B guard-bash.sh "1.2 pkill: an unknown option is not read past" '        else:
+            return False
+    return bool(re.fullmatch(r"[0-9]+(?:,[0-9]+)*", parents))' '        else:
+            i += 1
+    return bool(re.fullmatch(r"[0-9]+(?:,[0-9]+)*", parents))'
+mutant $B guard-bash.sh "1.2 push: temporary branches pass" '    if git_sub == "push" and not push_to_temporary(git_args):' '    if git_sub == "push":'
+mutant $B guard-bash.sh "1.2 push: temporary branches pass by :name" '    if git_sub == "push" and not push_to_temporary(git_args) and any(' '    if git_sub == "push" and any('
+mutant $B guard-bash.sh "1.2 push: every destination counts" 'or not TEMP_BRANCH_RE.fullmatch(dst):
+            return False
+    return True' 'or not TEMP_BRANCH_RE.fullmatch(dst):
+            return False
+        return True'
+mutant $B guard-bash.sh "1.2 push: the whole destination counts" 'or not TEMP_BRANCH_RE.fullmatch(dst):' 'or not TEMP_BRANCH_RE.search(dst):'
+mutant $B guard-bash.sh "1.2 push: a forced push needs its destination" '        elif not colon:
+            return False' '        elif not colon:
+            dst, src = spec, ""'
+mutant $B guard-bash.sh "1.2 push: the source is literal" '        if not re.fullmatch(r"[A-Za-z0-9._/@^~-]*", src) or not TEMP' '        if not TEMP'
+mutant $B guard-bash.sh "1.2 push: only plain options" '            if t not in PUSH_PLAIN_OPTIONS:' '            if False:'
+mutant $B guard-bash.sh "1.2 push: the remote is a name" '    if len(words) < 2 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", words[0]):' '    if len(words) < 2:'
+mutant $B guard-bash.sh "1.2 switch: a new branch passes" 'not (git_sub == "switch" and makes_new_branch(tokens, git_args, depth)):' 'not False:'
+mutant $B guard-bash.sh "1.2 switch: an existing branch asks" '    return res.returncode == 1  # 0' '    return res.returncode in (0, 1)  # 0'
+mutant $B guard-bash.sh "1.2 switch: no repository asks" '    return res.returncode == 1  # 0' '    return res.returncode != 0  # 0'
+mutant $B guard-bash.sh "1.2 switch: a discard option asks" '    if any(t == "-f" or names_long_option(t, "force", "discard-changes") or short_cluster_has(t, "f", "bBcCo") for t in args):' '    if False:'
+mutant $B guard-bash.sh "1.2 switch: a shell of its own asks" '    if depth or REMOTE or IN_CONTAINER or GIT_ELSEWHERE_RE' '    if REMOTE or IN_CONTAINER or GIT_ELSEWHERE_RE'
+mutant $B guard-bash.sh "1.2 switch: a git dir asks" 'or IN_CONTAINER or GIT_ELSEWHERE_RE.search(COMMAND_TEXT) or ELSEWHERE' 'or IN_CONTAINER or ELSEWHERE'
+mutant $B guard-bash.sh "1.2 switch: another folder or user asks" ' or ELSEWHERE_WORDS_RE.search(COMMAND_TEXT):' ':'
+mutant $B guard-bash.sh "1.2 switch: a second name asks" '    if any(t != "-C" and re.match(r"-[A-Za-z]*C", t) for t in args):' '    if False:'
+mutant $B guard-bash.sh "1.2 switch: a name made earlier asks" '    if COMMAND_TEXT.find(names[0]) != COMMAND_TEXT.find("-C " + names[0]) + 3:' '    if False:'
+mutant $B guard-bash.sh "1.2 git: the editor that does nothing" 'not git_value_safe(key, val) and not quiet_editor:' 'not git_value_safe(key, val):'
+mutant $B guard-bash.sh "1.2 docker: the processes of the host still ask" 't in ("--pid=host", "--userns=host") or (' 't in ("--userns=host",) or ('
+mutant $B guard-bash.sh "1.2 docker: the same with a space" '                t in ("--pid", "--userns") and i + 1' '                t in ("--userns",) and i + 1'
+mutant $B guard-bash.sh "1.2 timer: an own timer passes" '        if stops_own_timer(tokens[1:]):' '        if False:'
+mutant $B guard-bash.sh "1.2 timer: systemd must call every one transient" 'res.stdout.split() == ["yes"] * len(units)' '"yes" in res.stdout.split()'
+mutant $B guard-bash.sh "1.2 timer: timers only" '[A-Za-z0-9:_.@-]*\.timer", u)' '[A-Za-z0-9:_.@-]*", u)'
+mutant $B guard-bash.sh "1.2 timer: stop only" '    if args[:1] != ["stop"] or not units' '    if not units'
+mutant $B guard-bash.sh "1.2 timer: this server only" '    if REMOTE or IN_CONTAINER or XARGS_RE.search(COMMAND_TEXT):' '    if IN_CONTAINER or XARGS_RE.search(COMMAND_TEXT):'
+mutant $B guard-bash.sh "1.2 timer: not in a container" '    if REMOTE or IN_CONTAINER or XARGS_RE.search(COMMAND_TEXT):' '    if REMOTE or XARGS_RE.search(COMMAND_TEXT):'
+mutant $B guard-bash.sh "1.2 timer: words that xargs adds" '    if REMOTE or IN_CONTAINER or XARGS_RE.search(COMMAND_TEXT):' '    if REMOTE or IN_CONTAINER:'
+mutant $B guard-bash.sh "1.2 timer: a redirection is still a write" '        if stops_own_timer(tokens[1:]):
+            return check_system_writes(prog, tokens, raw)' '        if stops_own_timer(tokens[1:]):
+            return None'
+mutant $B guard-bash.sh "1.2 push: words that xargs adds" '    if XARGS_RE.search(COMMAND_TEXT):' '    if False:'
+mutant $B guard-bash.sh "1.2 nft: a second command in the same words" '    if any(c in t for t in args for c in ";{}\n"):' '    if False:'
+mutant $B guard-bash.sh "1.2 nft: options in front of list" '    while args and NFT_FLAGS_RE.fullmatch(args[0]):' '    while False:'
+mutant $B guard-bash.sh "1.2 nft: list only" '    return args[:1] == ["list"]' '    return True'
+mutant $B guard-bash.sh "1.2 iptables: a command glued to its chain" '    if any(c not in "LS" for c in commands) or any(' '    if any('
+mutant $B guard-bash.sh "1.2 iptables: a long option that changes" '"append", "check", "delete", "delete-chain", "insert", "replace", "flush", "zero",' '"append",'
+mutant $B guard-bash.sh "1.2 hint: kill of what pgrep finds" '    if prog0 == "kill" and KILL_BY_NAME_RE' '    if False and KILL_BY_NAME_RE'
+mutant $B guard-bash.sh "1.2 hint: the same through xargs" 'KILL_BY_NAME_RE.search(COMMAND_TEXT if via_xargs else raw_segment)' 'KILL_BY_NAME_RE.search(raw_segment)'
+mutant $B guard-bash.sh "1.2 hint: dropdb is DROP DATABASE" '    if prog == "dropdb":' '    if False:'
+mutant $B guard-bash.sh "1.2 hint: a merge through the API" '            if re.search(r"/pulls/[^/\s' '            if False and re.search(r"/pulls/[^/\s'
+mutant $B guard-bash.sh "1.2 iptables: its version" '    if args and all(t in ("-V", "--version", "-h", "--help") for t in args):' '    if False:'
+mutant $B guard-bash.sh "1.2 shell: a syntax check passes" 'and without_redirects(args) == ["-n"]:' 'and False:'
+mutant $B guard-bash.sh "1.2 shell: a syntax check and nothing else" 'and without_redirects(args) == ["-n"]:' 'and "-n" in args:'
+mutant $B guard-bash.sh "1.2 shell: +n is no script file" 'and not (a.startswith("+") and prog in SHELL_PROGRAMS)]' ']'
+mutant $B guard-bash.sh "1.2 words: a substitution behind an assignment" 'shlex.split(without_assigned_substitutions(raw_segment), posix=True)' 'shlex.split(raw_segment, posix=True)'
+mutant $B guard-bash.sh "1.2 words: the command behind the substitution" 'text = m.group(1) + "$_" + text[_paren_end(text, m.end()):]' 'text = m.group(1) + "$_"'
+mutant $B guard-bash.sh "1.2 scp: the key it signs in with stays here" '    args = scp_files(tokens[1:]) if prog == "scp" else [' '    args = ['
+mutant $B guard-bash.sh "1.2 scp: no option behind the first file" '    return args[i:]
+
+
+def check_copy_out' '    return [a for k, a in enumerate(args) if k >= i and args[k - 1] != "-i"]
+
+
+def check_copy_out'
+mutant $B guard-bash.sh "1.2 scp: no option behind --" '        if args[i] == "--":
+            return args[i + 1:]
+        for k, ch' '        for k, ch'
+mutant $B guard-bash.sh "1.2 key: one key to its own service" '        if ONE_KEY_RE.fullmatch(m.group(1) or "") and' '        if False and'
+mutant $B guard-bash.sh "1.2 key: every host must be trusted" 'and all(host_trusted(h, trusted_suffixes()) for h in remote):' 'and any(host_trusted(h, trusted_suffixes()) for h in remote):'
+mutant $B guard-bash.sh "1.2 key: nothing behind the one key" '        if ONE_KEY_RE.fullmatch(m.group(1) or "") and' '        if ONE_KEY_RE.match(m.group(1) or "") and'
+mutant $B guard-bash.sh "1.2 job: a clone in the folder of a job" '    return not scratch(p) and not scratch_like(p) and' '    return not scratch(p) and'
+mutant $B guard-bash.sh "1.2 job: a folder of clones there" 'or scratch(p) or scratch_like(p) or os.path.basename(p) in NOT_A_WORKSPACE:' 'or scratch(p) or os.path.basename(p) in NOT_A_WORKSPACE:'
+mutant $B guard-bash.sh "1.2 job: its files are no secrets by their place" 'under(p, SENSITIVE_DIRS) and not scratch_like(p))' 'under(p, SENSITIVE_DIRS))'
+mutant $B guard-bash.sh "1.2 ssh: the substitutions of a remote command" '                for text in nested_texts(remote_cmd):' '                for text in [remote_cmd]:'
 wait
 for v in $(seq 1 "$n"); do cat "$D/$v.verdict"; done
 # grep reads the files itself: `! cat … | grep -q` exited 0 when grep stopped early and cat died of SIGPIPE (pipefail)

@@ -13,5 +13,6 @@ plugin="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # the full Debian image of Python: the suites need bash, python3 and git
 tar -C "$plugin" -cf - . | docker run --rm -i --network none --user 1000:1000 --cap-drop ALL \
   --security-opt no-new-privileges --env HOME=/tmp --env SUITE="$suite" --env ONLY="${ONLY:-}" --env JOBS="${JOBS:-4}" \
+  --env SHARD="${SHARD:-}" --env CASES="${CASES:-}" \
   python:3.12-bookworm \
   bash -c 'mkdir /tmp/plugin && tar -C /tmp/plugin -xf - && cd /tmp/plugin && exec bash "tests/$SUITE"'

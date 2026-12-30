@@ -67,7 +67,10 @@
 # "PreToolUse decision control") routes the decision to the user instead of
 # deciding it unilaterally in either direction. It is also the fail-safe
 # default for every internal error this script can hit (malformed JSON, no
-# python3, a segment shlex can't parse) — "ask", never silent-allow.
+# python3, a segment shlex can't parse) — "ask", never silent-allow. The one
+# `deny` (class Hint) is about the form of a command, not the operation: the
+# reason of a deny reaches the agent, which then writes the command clearer
+# (a literal repository instead of a variable), and that one is checked again.
 #
 # jq is intentionally NOT used. The previous version's jq/python split existed
 # only to extract one JSON field; this version needs Python's `shlex` for the
@@ -274,6 +277,33 @@ def ask(reason):
             "hookEventName": "PreToolUse",
             "permissionDecision": "ask",
             "permissionDecisionReason": reason,
+        }
+    })
+
+
+class Hint(str):
+    """A reason that goes back to the agent instead of a prompt: the command only has to be written clearer, and the
+    agent can do that itself. The call is refused, so nothing runs; the clearer form is checked like any command, and
+    asks when it is a dangerous one."""
+
+
+def prefixed(prefix, reason):
+    """A reason with words in front of it; a Hint stays a Hint."""
+    return type(reason)(prefix + reason)
+
+
+def answer(reason):
+    """The hook's answer for a reason: a refusal the agent reads for a Hint, a prompt for everything else."""
+    if not isinstance(reason, Hint):
+        ask(reason)
+        return
+    emit({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason + " (agent-guard-ops refused the form of this command, not the task: "
+                                                 "nobody was asked and nothing ran. Do not move the same command into "
+                                                 "a script.)",
         }
     })
 
@@ -770,6 +800,21 @@ def sql_risky(sql):
     return False
 
 
+VAR_DROP_RE = re.compile(r"^\s*drop\s+database\s+(?:if\s+exists\s+)?\"?[\w.-]*\$[\w${}:?.-]*\"?"
+                         r"(?:\s+with\s*\(\s*force\s*\))?\s*$", re.I)
+
+
+def sql_reason(sql, text):
+    """The reason `text` for SQL that may destroy data, or None. When all that is risky in it is `DROP DATABASE` of a
+    name in a variable, a Hint: written literally, a test database passes and every other one asks."""
+    if not sql_risky(sql):
+        return None
+    if "\\" not in sql and all(VAR_DROP_RE.match(s) for s in sql.split(";") if sql_risky(s)):
+        return Hint("DROP DATABASE of a name in a variable: write the name of the database literally. A test database "
+                    "(`test`, `e2e` or `ci` as a word of its name, like shop_test) is then dropped without a prompt")
+    return text
+
+
 def piped_sql(text):
     """The SQL a pipeline stage prints: the arguments of `echo` or `printf`; for any other program its whole text."""
     try:
@@ -798,10 +843,10 @@ def check_sql_piped_into_psql(segments, groups=None):
         if not tokens or program_name(tokens[0]) != "psql":
             continue
         for prev_text in (stage_before(segments, groups, idx)[0] if idx > 0 else []):
-            if sql_risky(piped_sql(prev_text)):
-                return "SQL piped into psql looks like DROP/TRUNCATE: {!r} | {!r}".format(
-                    prev_text, text
-                )
+            reason = sql_reason(piped_sql(prev_text), "SQL piped into psql looks like DROP/TRUNCATE: {!r} | {!r}".format(
+                prev_text, text))
+            if reason:
+                return reason
     return None
 
 
@@ -896,6 +941,10 @@ def check_psql_sql(tokens):
     if not tokens:
         return None
     prog = tokens[0].rsplit("/", 1)[-1]
+    if prog == "dropdb":
+        # the program behind DROP DATABASE: its last word is the name
+        names = [t for t in without_redirects(tokens[1:]) if not t.startswith("-")]
+        return sql_reason("DROP DATABASE " + names[-1], "dropdb deletes the database {}".format(names[-1])) if names else None
     if prog != "psql":
         return None
     for i, tok in enumerate(tokens):
@@ -906,8 +955,9 @@ def check_psql_sql(tokens):
             sql = tok.split("=", 1)[1]
         if sql is None:
             continue
-        if sql_risky(sql):
-            return "psql runs SQL that looks like DROP/TRUNCATE: {!r}".format(sql)
+        reason = sql_reason(sql, "psql runs SQL that looks like DROP/TRUNCATE: {!r}".format(sql))
+        if reason:
+            return reason
     return None
 
 
@@ -1245,6 +1295,93 @@ def push_destinations(args):
     return dests
 
 
+def without_redirects(args):
+    """The arguments without the shell's redirections (`2>&1`, `>/dev/null`, `> file`)."""
+    out, i = [], 0
+    while i < len(args):
+        m = REDIRECT_RE.match(args[i]) or LEAD_REDIRECT_RE.match(args[i])
+        if m:
+            i += 1 if m.group(m.lastindex) else 2
+            continue
+        out.append(args[i])
+        i += 1
+    return out
+
+
+# Branches that are temporary by their name. Deleting or overwriting them on the remote loses nothing anybody keeps.
+TEMP_BRANCH_RE = re.compile(r"(?:refs/heads/)?(?:(?:tmp|scratch)/|diag-)[A-Za-z0-9][A-Za-z0-9._/-]*")
+PUSH_PLAIN_OPTIONS = ("--force", "--delete", "--quiet", "--verbose", "--porcelain", "--progress", "--no-progress",
+                      "--no-verify", "--set-upstream", "--dry-run")
+
+
+def push_to_temporary(args):
+    """True when `git push <args>` deletes or overwrites temporary branches only: a remote given by its name, plain
+    options, and every refspec written out with a temporary branch as its destination. A forced push of `tmp/x` without
+    `:destination` is not: git's settings may send it to another branch (push.default, remote.<name>.push)."""
+    if XARGS_RE.search(COMMAND_TEXT):
+        return False  # xargs adds words this check does not see
+    delete, words = False, []
+    for t in without_redirects(args):
+        if t.startswith("--"):
+            if t not in PUSH_PLAIN_OPTIONS:
+                return False
+            delete = delete or t == "--delete"
+        elif t.startswith("-"):
+            if not re.fullmatch(r"-[qvfdun]+", t):
+                return False
+            delete = delete or "d" in t
+        else:
+            words.append(t)
+    if len(words) < 2 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", words[0]):
+        return False
+    for spec in words[1:]:
+        spec = spec[1:] if spec.startswith("+") else spec
+        src, colon, dst = spec.partition(":")
+        if delete:
+            src, dst = "", spec
+        elif not colon:
+            return False
+        if not re.fullmatch(r"[A-Za-z0-9._/@^~-]*", src) or not TEMP_BRANCH_RE.fullmatch(dst):
+            return False
+    return True
+
+
+# Programs that change the folder or the user a command runs with in a way follow_cd does not follow, or add words to it.
+ELSEWHERE_WORDS_RE = re.compile(r"\b(?:pushd|popd|env|sudo|su|chroot|xargs|find)\b")
+XARGS_RE = re.compile(r"\bxargs\b")
+
+
+def makes_new_branch(tokens, args, depth):
+    """True when `git switch -C <name>` names a branch that does not exist yet in the repository it works in: nothing
+    is reset. A command inside `bash -c` or eval (its cd is not followed), a name that stands earlier in the command (it
+    may be created there), an option that discards changes, a name or a folder that cannot be told: False."""
+    if depth or REMOTE or IN_CONTAINER or GIT_ELSEWHERE_RE.search(COMMAND_TEXT) or ELSEWHERE_WORDS_RE.search(COMMAND_TEXT):
+        return False
+    here, i = CWD, 1
+    while i < len(tokens) and tokens[i].startswith("-"):
+        if tokens[i] != "-C" or i + 1 >= len(tokens) or re.search(r"[$`~*?\[{]", tokens[i + 1]):
+            return False
+        here = tokens[i + 1] if tokens[i + 1].startswith("/") else os.path.join(here or "?", tokens[i + 1])
+        i += 2
+    if not here or not here.startswith("/"):
+        return False
+    names = [args[k + 1] for k, t in enumerate(args[:-1]) if t == "-C"]
+    if len(names) != 1 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", names[0]):
+        return False
+    if any(t != "-C" and re.match(r"-[A-Za-z]*C", t) for t in args):
+        return False  # a second name glued to its option: git takes the last one
+    if COMMAND_TEXT.find(names[0]) != COMMAND_TEXT.find("-C " + names[0]) + 3:
+        return False
+    if any(t == "-f" or names_long_option(t, "force", "discard-changes") or short_cluster_has(t, "f", "bBcCo") for t in args):
+        return False
+    try:
+        res = subprocess.run(["git", "-C", here, "show-ref", "--verify", "--quiet", "refs/heads/" + names[0]],
+                             capture_output=True, timeout=4)
+    except Exception:
+        return False
+    return res.returncode == 1  # 0: it exists, 128: no repository
+
+
 def add_paths(args):
     """The pathspecs of `git add <args>`: every non-option word, and everything after `--`."""
     paths = []
@@ -1257,6 +1394,42 @@ def add_paths(args):
     return paths
 
 
+KILL_BY_NAME_RE = re.compile(r"\bpidof\b|\bpgrep\b(?!\s+-P\s*[\w$\"{}]+\s*(?:[)`|]|$))")
+
+
+def kills_children(args):
+    """`pkill [-SIGNAL | --signal SIGNAL] -P <pid>[,<pid>]` with literal numbers and nothing else: the children of these
+    processes. Never those of 0, 1 and 2 (the kernel and init: every service of the host)."""
+    parents, i = "", 0
+    args = without_redirects(args)
+    while i < len(args):
+        if args[i] == "-P" and not parents and i + 1 < len(args):
+            parents = args[i + 1]
+            i += 2
+        elif args[i] == "--signal" and i + 1 < len(args):
+            i += 2
+        elif re.fullmatch(r"-(?:[0-9]{1,2}|(?:SIG)?(?:TERM|KILL|INT|HUP|QUIT|STOP|CONT|USR1|USR2))", args[i]):
+            i += 1
+        else:
+            return False
+    return bool(re.fullmatch(r"[0-9]+(?:,[0-9]+)*", parents)) and all(int(p) > 2 for p in parents.split(","))
+
+
+ASSIGNED_SUBSTITUTION_RE = re.compile(r"(\s*(?:[A-Za-z_]\w*=(?:\$_|[^\s'\"`$\\()])*\s+)*[A-Za-z_]\w*=[^\s'\"`$\\()]*)\\?\$\((?!\()")
+
+
+def without_assigned_substitutions(text):
+    """The text whose words are the command's own. In `NAME=$(…) cmd` the words of the substitution are not: `$_`
+    stands in for it, also when the piece ends inside it (`a=$(getent passwd | wc -l)` is cut at its pipe). What a
+    substitution runs is checked on its own (substitutions, nested_texts)."""
+    for _ in range(50):
+        m = ASSIGNED_SUBSTITUTION_RE.match(text)
+        if not m:
+            break
+        text = m.group(1) + "$_" + text[_paren_end(text, m.end()):]
+    return text
+
+
 def check_segment(raw_segment, depth=0):
     why = expansion_reason(raw_segment) if ASK_ON_UNREADABLE else None
     if why:
@@ -1267,7 +1440,7 @@ def check_segment(raw_segment, depth=0):
             "command passes cannot be checked: {!r}".format(raw_segment)
         )
     try:
-        tokens = shlex.split(raw_segment, posix=True)
+        tokens = shlex.split(without_assigned_substitutions(raw_segment), posix=True)
     except ValueError as exc:
         # Unbalanced quotes or a trailing escape — we cannot safely reason
         # about what this actually runs, so treat it as suspicious rather
@@ -1327,7 +1500,7 @@ def check_segment(raw_segment, depth=0):
             for _op, inner in split_segments(text):
                 reason = check_segment(inner, depth + 1)
                 if reason:
-                    return "eval runs — " + reason
+                    return prefixed("eval runs — ", reason)
     if ASK_ON_UNREADABLE and prog0 in ("eval", "exec", "source", ".", "coproc", "function"):
         return "{} runs text or another program as a command, so what runs cannot be checked: {!r}".format(
             prog0, raw_segment
@@ -1402,7 +1575,7 @@ def check_segment(raw_segment, depth=0):
             return "docker system prune deletes containers/images/volumes: {!r}".format(raw_segment)
 
     # -- git push --force*/-f/+refspec/--mirror/--delete/-d -----------------
-    if git_sub == "push":
+    if git_sub == "push" and not push_to_temporary(git_args):
         for t in git_args:
             tl = t.lower()
             if (
@@ -1435,7 +1608,7 @@ def check_segment(raw_segment, depth=0):
     # CREATES a branch (safe) while uppercase `-C` FORCE-creates/resets one
     # (silently discards an existing branch's tip) — is_() lowercases and
     # would conflate the two, so this compares tokens exactly as typed.
-    if git_sub in ("switch", "checkout"):
+    if git_sub in ("switch", "checkout") and not (git_sub == "switch" and makes_new_branch(tokens, git_args, depth)):
         for t in git_args:
             if t in ("-f", "--force", "--discard-changes", "-C") or names_long_option(t, "force", "discard-changes") or (
                 short_cluster_has(t, "f", "bBcCo")
@@ -1501,10 +1674,18 @@ def check_segment(raw_segment, depth=0):
     # -- pkill / killall: kill by NAME or pattern, on a host shared with other projects --
     # In October a broad `pkill -f next-server` restarted other projects' containers on this host.
     # A kill by numeric PID (`kill 12345`) names exactly one process of your own and stays allowed.
-    if prog0 in ("pkill", "killall", "killall5"):
-        return (
-            "{} kills every process matching a name or pattern, including other projects' on this "
-            "shared host: {!r}".format(prog0, raw_segment)
+    # `pkill -P <pid>` is the same for the children of one process. `kill $(pgrep -f x)` and `pgrep -f x | xargs kill`
+    # are pkill in other words; `kill $(pgrep -P <pid>)` is the children again.
+    if prog0 == "kill" and KILL_BY_NAME_RE.search(COMMAND_TEXT if via_xargs else raw_segment):
+        return Hint(
+            "kill of whatever pgrep or pidof finds is pkill in other words: it reaches other projects' processes on this "
+            "shared host too. Run `pgrep -af <pattern>` on its own, make sure which process you started, then stop that "
+            "one by its number, written literally: `kill <pid>`: {!r}".format(raw_segment))
+    if prog0 in ("pkill", "killall", "killall5") and not (prog0 == "pkill" and kills_children(tokens[1:])):
+        return Hint(
+            "{} kills every process that matches, other projects' on this shared host too. List them with "
+            "`pgrep -af <pattern>`, make sure which one you started, and stop that one by its number: `kill <pid>`, its "
+            "children with `pkill -P <pid>`, the number written literally: {!r}".format(prog0, raw_segment)
         )
 
     # -- docker ... prune ; docker rmi -f -------------------------------------
@@ -1716,13 +1897,13 @@ def scratch(p):
 
 
 def is_repository(p):
-    return not scratch(p) and os.path.lexists(os.path.join(p, ".git"))
+    return not scratch(p) and not scratch_like(p) and os.path.lexists(os.path.join(p, ".git"))
 
 
 def folder_of_repositories(p):
     """True when p is a folder whose immediate children are git repositories (a workspace). Scratch space (/tmp,
     outside every home) never counts: a clone made there for a test is meant to be thrown away."""
-    if p is None or scratch(p) or os.path.basename(p) in NOT_A_WORKSPACE:
+    if p is None or scratch(p) or scratch_like(p) or os.path.basename(p) in NOT_A_WORKSPACE:
         return False
     try:
         with os.scandir(p) as it:
@@ -2201,7 +2382,8 @@ def sensitive(path):
     if SENSITIVE_BASE_RE.match(base):
         return True
     p = resolve(path)
-    return bool(p and under(p, SENSITIVE_DIRS))
+    # a job's own tmp folder lies in ~/.claude, but what a session writes there is no secret by its place
+    return bool(p and under(p, SENSITIVE_DIRS) and not scratch_like(p))
 
 
 def upload_paths(tokens):
@@ -2362,6 +2544,12 @@ def remember_approval(payload):
             pass
 
 
+# `grep -m1 '^NAME=' <file> | cut -d= -f2-`: the value of one key of an env file, nothing else of it
+ONE_KEY_RE = re.compile(r"\s*grep\s+(?:-(?:m\s*1|[hsE]+)\s+)*(['\"]?)\^[A-Z][A-Z0-9_]*=\1\s+[\w./~${}:?\"-]+\s*"
+                        r"(?:\|\s*(?:cut\s+-d\s*(['\"]?)=\2\s+-f\s*2-?|head\s+-n?\s*1|tail\s+-n?\s*1|"
+                        r"tr\s+-d\s+(?:'[^'|]*'|\"[^\"|$]*\"))\s*)*")
+
+
 def check_http(prog, tokens, raw):
     hosts = url_hosts(tokens[1:])
     remote = [h for h in hosts if not host_is_local(h)]
@@ -2383,6 +2571,8 @@ def check_http(prog, tokens, raw):
                         ", ".join("${} to {}".format(k, h) for k, h in sorted(pairs)), raw))
     # a secrets file read inside the command line itself: `-H "Authorization: $(cat .env)"`
     for m in re.finditer(r"\$\(([^)]*)\)|`([^`]*)`", raw):
+        if ONE_KEY_RE.fullmatch(m.group(1) or "") and all(host_trusted(h, trusted_suffixes()) for h in remote):
+            continue  # one named key to a service of its own, the same as sending $NAME there
         words = (m.group(1) or m.group(2) or "").split()
         if words and (program_name(words[0]) in ("env", "printenv") or any(sensitive(w) for w in words[1:])):
             return "{} sends what {!r} reads (secrets) to {}: {!r}".format(prog, " ".join(words[:3]), remote[0], raw)
@@ -2450,9 +2640,27 @@ def check_exfil_pipeline(segments, groups=None):
     return None
 
 
+SCP_VALUE_LETTERS = "cDFiJlMoPSX"
+
+
+def scp_files(args):
+    """The files of an scp command line. scp reads options only in front of the first file, and the word behind `-i` is
+    the key it signs in with, which stays on this machine."""
+    i = 0
+    while i < len(args) and args[i].startswith("-") and len(args[i]) > 1:
+        if args[i] == "--":
+            return args[i + 1:]
+        for k, ch in enumerate(args[i][1:], 2):
+            if ch in SCP_VALUE_LETTERS:
+                i += 0 if args[i][k:] else 1
+                break
+        i += 1
+    return args[i:]
+
+
 def check_copy_out(prog, tokens, raw):
     """scp / rsync / sftp sending a secrets file to another machine."""
-    args = [t for t in tokens[1:] if not t.startswith("-")]
+    args = scp_files(tokens[1:]) if prog == "scp" else [t for t in tokens[1:] if not t.startswith("-")]
     remote = [a for a in args if re.match(r"^[^/\s]+:", a) or a.startswith("rsync://")]
     if not remote:
         return None
@@ -2661,7 +2869,7 @@ def check_docker_here(tokens, raw, depth):
             finally:
                 IN_CONTAINER = saved
             if reason:
-                return "inside the container — " + reason
+                return prefixed("inside the container — ", reason)
     if is_compose:
         if sub_args and sub_args[0] in COMPOSE_ACTIONS:
             project = compose_project(tokens, raw)
@@ -2695,8 +2903,9 @@ def check_docker_here(tokens, raw, depth):
         return "docker {} {} changes the Docker swarm of this host: {!r}".format(head, d_args[1], raw)
     if head in ("run", "create"):
         for i, t in enumerate(d_args):
-            if t == "--privileged" or t in ("--pid=host", "--userns=host", "--ipc=host") or (
-                t in ("--pid", "--userns", "--ipc") and i + 1 < len(d_args) and d_args[i + 1] == "host"
+            # --ipc=host shares only the shared memory of the host (browsers in a container need it), so it passes
+            if t == "--privileged" or t in ("--pid=host", "--userns=host") or (
+                t in ("--pid", "--userns") and i + 1 < len(d_args) and d_args[i + 1] == "host"
             ) or (t.startswith("--cap-add") and any(c in t.upper() for c in ("ALL", "SYS_ADMIN"))):
                 return "docker {} {} gives the container control of the host: {!r}".format(head, t, raw)
             vol = None
@@ -3040,19 +3249,22 @@ def pr_merge_reason(args, raw, pre, brace_unreadable):
     repo = flag or assigned or from_env
     hit = any(names_marketplace(w) for w in words[2:]) or gh_argument_names_marketplace(args)
     if any(re.search(r"[$`(]", w) for w in words[2:]):
-        return ("gh pr merge names its pull request by a variable or a substitution, so the guard cannot tell which one "
-                "it is; write the number literally (gh pr merge 12 -R owner/repo) to merge without a prompt: {!r}".format(raw))
+        return Hint("gh pr merge names its pull request by a variable or a substitution, so the guard cannot tell which "
+                    "one it is; write the number literally (gh pr merge 12 -R owner/repo): {!r}".format(raw))
     if any(v != "?" and re.search(r"[$`(]", v) for v in values + after_dd + [repo]):
-        return ("gh pr merge names its repository by a variable, so the guard cannot tell which repository it is, and a "
-                "merge in the marketplace repository can change the guards; write the repository literally "
-                "(gh pr merge N -R owner/repo) to merge without a prompt: {!r}".format(raw))
+        return Hint("gh pr merge names its repository by a variable, so the guard cannot tell which repository it is, "
+                    "and a merge in the marketplace repository can change the guards; write the repository literally "
+                    "(gh pr merge N -R owner/repo): {!r}".format(raw))
     if brace_unreadable or repo == "?" or (repo and not GH_REPO_RE.fullmatch(repo)):
         hit = True  # a brace that cannot be read, a missing or odd value (`=`, a path, a URL): the repository cannot be told
     elif repo:
         hit = hit or names_marketplace(repo)
     if not hit and (not repo or from_env):
         state = cwd_marketplace_state()
-        hit = state is not False
+        if state is None:
+            return Hint("gh pr merge runs in a folder the guard cannot tell, so it cannot tell the repository either; name "
+                        "the repository literally (gh pr merge N -R owner/repo): {!r}".format(raw))
+        hit = state
     if hit:
         return "gh pr merge in the marketplace repository, or in one that cannot be told: a merge there can change the guards: {!r}".format(raw)
     return None
@@ -3112,6 +3324,9 @@ def check_self(tokens, raw, pre=()):
                 if reason:
                     return reason
         if words[:1] == ["api"] and gh_api_method(args) not in ("GET", "HEAD"):
+            if re.search(r"/pulls/[^/\s\"']+/merge\b", raw) and re.search(r"repos/[^\s\"']*[$`][^\s\"']*/merge\b", raw):
+                return Hint("gh api merges a pull request named by a variable, so the guard cannot tell which one it is; "
+                            "write it literally (gh pr merge 12 -R owner/repo): {!r}".format(raw))
             m = MERGE_PATH_RE.search(raw)
             if m and is_marketplace(m.group(1), m.group(2)):
                 return "gh api merges a pull request in the marketplace repository, which can change the guards: {!r}".format(raw)
@@ -3264,13 +3479,15 @@ def check_piped_interpreter(op, text):
         return None
     prog = program_name(tokens[0])
     args = tokens[1:]
+    if prog in ("bash", "sh", "zsh", "dash", "ksh") and without_redirects(args) == ["-n"]:
+        return None  # it reads the script and runs nothing of it
     shorts = [a[1:] for a in args if a.startswith("-") and not a.startswith("--")]
     inline_letters = {"python": "cm", "python3": "cm", "node": "ep", "perl": "e", "ruby": "e", "php": "r"}.get(prog, "c")
     reads_stdin = prog in SHELL_PROGRAMS and any("s" in s for s in shorts)
     if not reads_stdin:
         if any(ch in s for s in shorts for ch in inline_letters) or any(a in ("--eval", "--print") for a in args):
             return None
-        positional = [a for a in args if not a.startswith("-")]
+        positional = [a for a in args if not a.startswith("-") and not (a.startswith("+") and prog in SHELL_PROGRAMS)]
         if positional and positional[0] not in ("/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"):
             return None
     return "{} runs a script that arrives through the pipe (a downloaded installer, for example), unread: {!r}".format(
@@ -3306,6 +3523,54 @@ def follow_cd(text):
 
 SYSTEMCTL_ASK = ("stop", "kill", "disable", "mask", "isolate", "poweroff", "reboot", "halt", "suspend", "hibernate",
                  "edit", "set-property", "revert", "emergency", "rescue", "kexec")
+
+
+def stops_own_timer(args):
+    """`systemctl stop <name>.timer` where systemd says every timer named is transient: made by `systemd-run` for one
+    occasion, with no unit file. Services, patterns, other options, another server: False."""
+    if REMOTE or IN_CONTAINER or XARGS_RE.search(COMMAND_TEXT):
+        return False
+    args = without_redirects(args)
+    units = args[1:]
+    if args[:1] != ["stop"] or not units or not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9:_.@-]*\.timer", u) for u in units):
+        return False
+    try:
+        res = subprocess.run(["systemctl", "show", "-p", "Transient", "--value", "--"] + units,
+                             capture_output=True, text=True, timeout=4)
+    except Exception:
+        return False
+    return res.returncode == 0 and res.stdout.split() == ["yes"] * len(units)
+
+
+NFT_FLAGS_RE = re.compile(r"-[asnNSjypuTte]+|--(?:handle|stateless|numeric|terse|json|service|reversedns)")
+
+
+def nft_lists(args):
+    """`nft [flags] list …`: it reads the rules. nft joins its words and reads them as a script, so a `;` may start
+    another command: False."""
+    args = without_redirects(args)
+    if any(c in t for t in args for c in ";{}\n"):
+        return False
+    while args and NFT_FLAGS_RE.fullmatch(args[0]):
+        args = args[1:]
+    return args[:1] == ["list"]
+
+
+def iptables_lists(args):
+    """An iptables command that only lists the rules or says its version. The letter of a command may have its chain
+    glued to it (`-AUSERS`), so the first capital letter of an option decides, not any."""
+    args = without_redirects(args)
+    if args and all(t in ("-V", "--version", "-h", "--help") for t in args):
+        return True
+    commands = [m.group(1) for m in (re.match(r"-[a-z]*([A-Z])", t) for t in args) if m]
+    longs = [t.split("=", 1)[0] for t in args if t.startswith("--")]
+    if any(c not in "LS" for c in commands) or any(names_long_option(
+            t, "append", "check", "delete", "delete-chain", "insert", "replace", "flush", "zero", "new-chain", "policy",
+            "rename-chain") for t in longs):
+        return False
+    return bool(commands) or any(t in ("--list", "--list-rules") for t in longs)
+
+
 CRITICAL_UNITS_RE = re.compile(r"^(docker|containerd|ssh|sshd|nginx|caddy|traefik|systemd-.*|networking|fail2ban|ufw|"
                                r"cron|ollama)(\.service|\.socket)?$")
 
@@ -3486,7 +3751,8 @@ def check_infra(tokens, raw, depth):
         for i, t in enumerate(tokens[:-1]):
             if t == "-c" and "=" in tokens[i + 1]:
                 key, _, val = tokens[i + 1].partition("=")
-                if git_exec_key(key) and not git_value_safe(key, val):
+                quiet_editor = key.strip().lower() == "core.editor" and val.strip() in ("true", ":")  # keeps the message
+                if git_exec_key(key) and not git_value_safe(key, val) and not quiet_editor:
                     return "git -c {} runs a program of the caller's choosing: {!r}".format(key, raw)
             if t == "--config-env" or t.startswith("--config-env="):
                 spec = t.split("=", 1)[1] if "=" in t else tokens[i + 1]
@@ -3505,7 +3771,8 @@ def check_infra(tokens, raw, depth):
 
     # git push :branch deletes the branch on the remote
     git_sub, git_args = git_subcommand(tokens)
-    if git_sub == "push" and any(a.startswith(":") and len(a) > 1 for a in git_args if not a.startswith("-")):
+    if git_sub == "push" and not push_to_temporary(git_args) and any(
+            a.startswith(":") and len(a) > 1 for a in git_args if not a.startswith("-")):
         return "git push :<branch> deletes that branch on the remote: {!r}".format(raw)
 
     if prog == "gh":
@@ -3541,10 +3808,11 @@ def check_infra(tokens, raw, depth):
             saved = (REMOTE, CWD)
             REMOTE, CWD = True, "?"  # relative paths there are relative to a home this machine cannot see
             try:
-                for _op, inner in split_segments(remote_cmd):
-                    reason = check_segment(inner, depth + 1)
-                    if reason:
-                        return "on the remote server — " + reason
+                for text in nested_texts(remote_cmd):  # its substitutions run there too
+                    for _op, inner in split_segments(text):
+                        reason = check_segment(inner, depth + 1)
+                        if reason:
+                            return prefixed("on the remote server — ", reason)
             finally:
                 REMOTE, CWD = saved
     if prog in ("scp", "rsync", "sftp"):
@@ -3564,10 +3832,12 @@ def check_infra(tokens, raw, depth):
 
     if prog == "systemctl":
         words = [t for t in tokens[1:] if not t.startswith("-")]
+        if stops_own_timer(tokens[1:]):
+            return check_system_writes(prog, tokens, raw)
         if words and (words[0] in SYSTEMCTL_ASK or (words[0] in ("restart", "reload", "try-restart", "reload-or-restart")
                                                      and any(CRITICAL_UNITS_RE.match(u) for u in words[1:]))):
             return "systemctl {} stops or changes a service of this shared host: {!r}".format(" ".join(words[:2]), raw)
-        return None
+        return check_system_writes(prog, tokens, raw)
     if prog in NGINX_PROGRAMS and not IN_CONTAINER:   # a container's nginx has its own temp folders
         risk = nginx_risk(tokens[1:])
         if risk and risk.startswith("-s"):
@@ -3585,10 +3855,10 @@ def check_infra(tokens, raw, depth):
     if prog == "ufw" and not (len(tokens) > 1 and tokens[1] in ("status", "--help", "version", "app", "show")):
         return "ufw changes the firewall: {!r}".format(raw)
     if prog in ("iptables", "ip6tables", "iptables-legacy", "iptables-nft"):
-        if not any(t in ("-L", "--list", "-S", "--list-rules") or (t.startswith("-") and not t.startswith("--") and ("L" in t or "S" in t)) for t in tokens[1:]):
+        if not iptables_lists(tokens[1:]):
             return "{} changes the firewall: {!r}".format(prog, raw)
-        return None
-    if prog in ("iptables-restore", "ip6tables-restore", "nft") and not (prog == "nft" and len(tokens) > 1 and tokens[1] == "list"):
+        return check_system_writes(prog, tokens, raw)
+    if prog in ("iptables-restore", "ip6tables-restore", "nft") and not (prog == "nft" and nft_lists(tokens[1:])):
         return "{} changes the firewall: {!r}".format(prog, raw)
     cron_args = [t for t in tokens[1:] if not REDIRECT_RE.match(t) and not LEAD_REDIRECT_RE.match(t)]
     if prog == "crontab" and cron_args != ["-l"] and not (len(cron_args) == 3 and cron_args[0] == "-u" and cron_args[2] == "-l"):
@@ -4148,7 +4418,7 @@ def main():
     for text in dict.fromkeys(texts):
         reason = check_text(text, start_cwd)
         if reason:
-            ask(reason)
+            answer(reason)
             return
     allow()
 
