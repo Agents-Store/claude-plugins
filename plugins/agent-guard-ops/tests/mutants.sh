@@ -594,6 +594,97 @@ mutant $B guard-bash.sh "1.2 hint: dropdb, the options behind the name" '       
 mutant $B guard-bash.sh "1.2 hint: dropdb, every word is a name" '            if value or t.startswith("-"):' '            if value or t.startswith("-") or t == "shop":'
 mutant $B guard-bash.sh "1.2 hint: the children of init" '(?!\"?0*[012]\b)' ''
 mutant $B guard-bash.sh "1.2 hint: dropdb, a glued value" 'r"-[^-hpU]*[hpU]|--' 'r"-[^-]*[hpU]|--'
+# 1.3.0: a prompt explains itself in the language of the user
+mutant $B guard-bash.sh "1.3 explain: never goes back" '    if in_a_row < EXPLAIN_ROW and (told == 0 or told < EXPLAIN_TRIES and not done):' '    if False:'
+mutant $B guard-bash.sh "1.3 explain: a good explanation asks at once" '    if in_a_row < EXPLAIN_ROW and (told == 0 or told < EXPLAIN_TRIES and not done):' '    if in_a_row < EXPLAIN_ROW and (told < EXPLAIN_TRIES and not done):'
+mutant $B guard-bash.sh "1.3 explain: goes back only once" '    if in_a_row < EXPLAIN_ROW and (told == 0 or told < EXPLAIN_TRIES and not done):' '    if in_a_row < EXPLAIN_ROW and told == 0:'
+mutant $B guard-bash.sh "1.3 explain: goes back for ever" 'EXPLAIN_TRIES = 2' 'EXPLAIN_TRIES = 99'
+mutant $B guard-bash.sh "1.3 explain: the answered question is forgotten" '    forget(note)
+    forget(row)' '    forget(row)'
+mutant $B guard-bash.sh "1.3 explain: a command that changes with every try" 'in_a_row < EXPLAIN_ROW and' 'True and'
+mutant $B guard-bash.sh "1.3 explain: the row ends with the prompt" '    forget(note)
+    forget(row)' '    forget(note)'
+mutant $B guard-bash.sh "1.3 explain: a note per session" 'note_file(folder, session, re.sub(r"\d+", "0", reason)), note_file(folder, session)' 'note_file(folder, re.sub(r"\d+", "0", reason)), note_file(folder, session)'
+mutant $B guard-bash.sh "1.3 explain: a note per finding" 'note_file(folder, session, re.sub(r"\d+", "0", reason)), note_file(folder, session)' 'note_file(folder, session, "x"), note_file(folder, session)'
+mutant $B guard-bash.sh "1.3 explain: a number in the finding" 'note_file(folder, session, re.sub(r"\d+", "0", reason)), note_file(folder, session)' 'note_file(folder, session, reason), note_file(folder, session)'
+mutant $B guard-bash.sh "1.3 explain: where nobody is asked" 'or not session or payload.get("permission_mode") not in PROMPTING_MODES:
+        ask(reason)' 'or not session:
+        ask(reason)'
+mutant $B guard-bash.sh "1.3 explain: a call without a session" '    if not folder or not session or' '    if not folder or'
+mutant $B guard-bash.sh "1.3 explain: four parts" '>= 2) >= 4' '>= 2) >= 1'
+mutant $B guard-bash.sh "1.3 explain: a part has letters" 'if sum(ch.isalpha() for ch in p) >= 2) >= 4' 'if True) >= 4'
+mutant $B guard-bash.sh "1.3 explain: the language of the user" '            and script in (None, script_of(text)))' '            and True)'
+mutant $B guard-bash.sh "1.3 explain: no words of the user, any language" '            and script in (None, script_of(text)))' '            and script == script_of(text))'
+mutant $B guard-bash.sh "1.3 language: the newest messages first" 'at = data.rfind(b"\n", 0, end) + 1' 'at = data.find(b"\n", 0, end) + 1'
+mutant $B guard-bash.sh "1.3 language: names of programs are Latin" 'max(others)[0] >= 0.3 * sum(counts.values())' 'max(others)[0] >= 0.9 * sum(counts.values())'
+mutant $B guard-bash.sh "1.3 language: another agent is not the user" '    if origin and origin.get("kind") != "human" or note and not origin:' '    if note and not origin:'
+mutant $B guard-bash.sh "1.3 language: a summary is not the user" '("isMeta", "isCompactSummary", "isSidechain")' '("isMeta", "isSidechain")'
+mutant $B guard-bash.sh "1.3 language: a brief is not the user" '("isMeta", "isCompactSummary", "isSidechain")' '("isMeta", "isCompactSummary")'
+mutant $B guard-bash.sh "1.3 language: a text of the harness is not the user" '("isMeta", "isCompactSummary", "isSidechain")' '("isCompactSummary", "isSidechain")'
+mutant $B guard-bash.sh "1.3 language: what was sent to the model is not the user" 'if row.get("type") not in ("user", "attachment") or any(' 'if any('
+mutant $B guard-bash.sh "1.3 language: an interrupted call" 'text.startswith(("/", "[Request interrupted"))' 'text.startswith("/")'
+mutant $B guard-bash.sh "1.3 language: a shell command of the user" '|local-command|bash|ide)' '|local-command|ide)'
+mutant $B guard-bash.sh "1.3 language: the file open in the editor" '|local-command|bash|ide)' '|local-command|bash)'
+mutant $B guard-bash.sh "1.3 language: no blanks between words" ' or len(NO_BLANKS_RE.findall(text)) >= 6:' ':'
+mutant $B guard-bash.sh "1.3 language: a broken row" '                    except (ValueError, TypeError, AttributeError, RecursionError):
+                        continue' '                    except (ValueError, TypeError, AttributeError, RecursionError):
+                        break'
+mutant $B guard-bash.sh "1.3 language: a row nested too deep" 'AttributeError, RecursionError):' 'AttributeError):'
+mutant $B guard-bash.sh "1.3 language: a very long row" 'if end - at < ROW_LIMIT else b""' 'if True else b""'
+mutant $B guard-bash.sh "1.3 language: what was pasted does not count" 'text = " ".join(PASTED_RE.sub(" ", str(text or "")).split())' 'text = " ".join(str(text or "").split())'
+mutant $B guard-bash.sh "1.3 language: a slash command does not count" 'text.startswith(("/", "[Request interrupted"))' 'text.startswith("[Request interrupted")'
+mutant $B guard-bash.sh "1.3 language: words typed while the agent works" 'or b'\''"queued_command"'\'' in line)' 'or False)'
+mutant $B guard-bash.sh "1.3 language: a short answer does not count" 'text)) >= 3 or' 'text)) >= 1 or'
+mutant $B guard-bash.sh "1.3 language: the hint quotes that language" 'said = next((w for w in words if script_of(w) == script), "")' 'said = ""'
+mutant $B guard-bash.sh "1.3 echo: the explanation of another call" '    if explains:' '    if False:'
+mutant $B guard-bash.sh "1.3 echo: refused for ever" '        if told < EXPLAIN_TRIES:' '        if True:'
+mutant $M guard-bash.sh "1.3 echo: eight lines" 'if line][:8])' 'if line])'
+mutant $M guard-mcp.sh "1.3 guard-mcp.sh: a long call names its risk" 'what if len(what) <= 300 else reason' 'what'
+mutant $M guard-mcp.sh "1.3 guard-mcp.sh: the arguments are shown" '"{} {}".format(tool, json.dumps(args, ensure_ascii=False))' 'tool'
+mutant $F guard-files.sh "1.3 guard-files.sh: an explanation is for one edit" 'p + json.dumps(args, sort_keys=True), shown)' 'p, shown)'
+mutant $F guard-files.sh "1.3 guard-files.sh: a link is shown with its target" 'shown = p if target == p else' 'shown = p if True else'
+mutant $F guard-files.sh "1.3 guard-files.sh: a line break in a name" 're.compile(r"(?s)' 're.compile(r"'
+mutant $B guard-bash.sh "1.3 echo: a command behind it" 'explains = re.fullmatch(' 'explains = re.match('
+mutant $B guard-bash.sh "1.3 echo: a poor explanation" '    if not explained(text, script):
+        tries' '    if False:
+        tries'
+mutant $M guard-bash.sh "1.3 echo: nothing is kept" 'fh.write("\n".join([line for line in lines if line][:8])[:1200])' 'pass'
+mutant $B guard-bash.sh "1.3 prompt: the finding when nothing was explained" '    ask("⚠ " + piece if done and piece' '    ask("⚠ " + piece if piece'
+mutant $B guard-bash.sh "1.3 prompt: only the piece when it was explained" '    ask("⚠ " + piece if done and piece' '    ask("⚠ " + piece if False and piece'
+mutant $B guard-bash.sh "1.3 prompt: a remembered yes is said in full" 'if done and piece and not YES_IS_REMEMBERED else text)' 'if done and piece else text)'
+mutant $B guard-bash.sh "1.3 prompt: a long piece is cut" '            if len(piece) > PIECE_LIMIT:' '            if False:'
+mutant $B guard-bash.sh "1.3 prompt: a risk behind the cut" 'piece[:PIECE_LIMIT] + "…", ""' 'piece[:PIECE_LIMIT] + "…", piece[:PIECE_LIMIT]'
+mutant $B guard-bash.sh "1.3 prompt: hidden characters are written out" 'ch if ch.isprintable() else ch.encode' 'ch if True else ch.encode'
+mutant $M guard-bash.sh "1.3 echo: hidden characters" 'ch if ch.isprintable() and ch != "⚠"' 'ch if ch != "⚠"'
+mutant $M guard-bash.sh "1.3 echo: the sign of the guard" 'ch if ch.isprintable() and ch != "⚠"' 'ch if ch.isprintable()'
+mutant $B guard-bash.sh "1.3 notes: an older day is dropped" '                if not told_count(path, 86400):' '                if False:'
+mutant $B guard-bash.sh "1.3 notes: today stays" '                if not told_count(path, 86400):' '                if True:'
+mutant $B guard-bash.sh "1.3 notes: one that cannot be removed" '        os.remove(path)
+    except OSError:' '        os.remove(path)
+    except ValueError:'
+mutant $B guard-bash.sh "1.3 notes: no word of the command" 'hashlib.sha256("\0".join(parts).encode("utf-8", "replace")).hexdigest())' 're.sub(r"\W", "_", "".join(parts))[:200])'
+for pair in "$M guard-mcp.sh" "$F guard-files.sh"; do
+  set -- $pair
+  C='    if not explained and told < EXPLAIN_TRIES and in_a_row < EXPLAIN_ROW:'
+  mutant "$1" "$2" "1.3 $2: never goes back" "$C" '    if False:'
+  mutant "$1" "$2" "1.3 $2: an explanation ends it" "$C" '    if told < EXPLAIN_TRIES and in_a_row < EXPLAIN_ROW:'
+  mutant "$1" "$2" "1.3 $2: goes back for ever" "$C" '    if not explained and in_a_row < EXPLAIN_ROW:'
+  mutant "$1" "$2" "1.3 $2: goes back only once" 'EXPLAIN_TRIES = 2' 'EXPLAIN_TRIES = 1'
+  mutant "$1" "$2" "1.3 $2: a call that changes with every try" "$C" '    if not explained and told < EXPLAIN_TRIES:'
+  mutant "$1" "$2" "1.3 $2: the prompt shows the explanation" '    if explained:' '    if False:'
+  mutant "$1" "$2" "1.3 $2: the answered question is forgotten" '    for path in (note, row, text):' '    for path in (row, text):'
+  mutant "$1" "$2" "1.3 $2: the row ends with the prompt" '    for path in (note, row, text):' '    for path in (note, text):'
+  mutant "$1" "$2" "1.3 $2: the explanation is used once" '    for path in (note, row, text):' '    for path in (note, row):'
+  mutant "$1" "$2" "1.3 $2: a note per session" 'note_file(folder, session, key), note' 'note_file(folder, key), note'
+  mutant "$1" "$2" "1.3 $2: a note per question" 'note_file(folder, session, key), note' 'note_file(folder, session, "x"), note'
+  mutant "$1" "$2" "1.3 $2: where nobody is asked" ' or payload.get("permission_mode") not in PROMPTING_MODES:' ':'
+  mutant "$1" "$2" "1.3 $2: a call without a session" 'or not session or' 'or'
+  mutant "$1" "$2" "1.3 $2: nothing can be noted" '        except OSError:
+            ask(reason)
+            return' '        except OSError:
+            pass'
+done
+mutant $B guard-bash.sh "1.3 language: a queued line nobody typed" '!= "human" or note and not origin:' '!= "human":'
 wait
 for v in $(seq 1 "$n"); do cat "$D/$v.verdict"; done
 # grep reads the files itself: `! cat … | grep -q` exited 0 when grep stopped early and cat died of SIGPIPE (pipefail)

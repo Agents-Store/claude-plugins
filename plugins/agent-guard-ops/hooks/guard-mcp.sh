@@ -46,9 +46,12 @@ fi
 # so the Python below was a syntax error there, and bash exits 2 on it, which Claude Code takes as a block of
 # every call. `read` stops at the end of the heredoc with status 1, hence `|| true`.
 IFS= read -r -d '' py_script <<'PYEOF' || true
+import hashlib
 import json
+import os
 import re
 import sys
+import time
 
 
 def emit(obj):
@@ -58,6 +61,85 @@ def emit(obj):
 def ask(reason):
     emit({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
                                  "permissionDecisionReason": reason}})
+
+
+# --- a prompt the user can read ---------------------------------------------------------------------------------------
+# These tools have no `description` the prompt could show, and a text the agent writes between two calls may never reach
+# the user. So the call goes back to the agent with the finding, the agent hands the explanation over as the description
+# of `echo agent-guard-<id>` (guard-bash.sh keeps it), and the same call then asks, with that explanation in the prompt.
+# It goes back twice at most, and after four refusals in a row (a call that changes with every try) the prompt comes too,
+# explained or not.
+PROMPTING_MODES = ("default", "acceptEdits", "plan", "auto")
+EXPLAIN_TRIES = 2
+EXPLAIN_ROW = 4
+EXPLAIN_HOW = (
+    " The user will be asked about this call, so make it readable first. Run the Bash command `echo agent-guard-{}` with "
+    "a `description` of four short lines in the language the user writes in: 1. what will be done, with this risk and any "
+    "other one in it; 2. where: which system, production or a test; 3. why the task needs it now; 4. whether it can be "
+    "undone, and how. Plain words for somebody who does not read code: no flags, no paths, no names of programs. Then "
+    "make the same call again: the user reads those lines in the prompt. If the task does not need this step, leave it "
+    "out; do not do the same thing another way (a script, a shell command, another tool).")
+
+
+def note_file(folder, *parts):
+    """The file that notes what the agent was told: a hash, so it holds no word of the command."""
+    return os.path.join(folder, hashlib.sha256("\0".join(parts).encode("utf-8", "replace")).hexdigest())
+
+
+def told_count(path, seconds):
+    """How often the agent was told (the size of the note); 0 without a note, or when it is older than that."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return 0
+    return st.st_size if time.time() - st.st_mtime < seconds else 0
+
+
+def forget(path):
+    """Removes a note; a call that ran at the same time may have been faster."""
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def ask_user(reason, payload, key, what):
+    """An ask that a person answers; `key` tells one question from another, `what` is what the call would do in its own
+    words, shown under the explanation; a long one could hide the risk, so then the finding stands there. The plain ask where nobody is asked and where nothing can be noted (no session, no data folder)."""
+    folder, session = os.environ.get("CLAUDE_PLUGIN_DATA", ""), str(payload.get("session_id") or "")
+    if not folder.startswith("/") or not session or payload.get("permission_mode") not in PROMPTING_MODES:
+        ask(reason)
+        return
+    folder = os.path.join(folder, "told")
+    note, row = note_file(folder, session, key), note_file(folder, session)
+    name = os.path.basename(note)[:16]
+    text = os.path.join(folder, name + ".txt")
+    told, in_a_row, explained = told_count(note, 86400), told_count(row, 600), ""
+    if told_count(text, 86400):
+        try:
+            with open(text, encoding="utf-8") as fh:
+                explained = fh.read()
+        except OSError:
+            pass  # a call that ran at the same time has used it
+    if not explained and told < EXPLAIN_TRIES and in_a_row < EXPLAIN_ROW:
+        try:
+            os.makedirs(folder, exist_ok=True)
+            for path, count in ((note, told), (row, in_a_row)):
+                with open(path, "w") as fh:
+                    fh.write("." * (count + 1))  # the size is the count
+        except OSError:
+            ask(reason)
+            return
+        emit({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                     "permissionDecisionReason": reason + EXPLAIN_HOW.format(name)}})
+        return
+    if explained:
+        # the agent's words, marked as such, then what this hook has seen
+        what = "".join(ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in what)
+        reason = "🤖 {}\n⚠ {}".format(explained, what if len(what) <= 300 else reason)
+    for path in (note, row, text):
+        forget(path)
+    ask(reason)
 
 
 def camel_prefix(name, prefixes):
@@ -228,7 +310,8 @@ def main():
         args = {}
     reason = checker(tool, args)
     if reason:
-        ask(reason + " ({}).".format(name))
+        ask_user(reason + " ({}).".format(name), payload, name + json.dumps(args, sort_keys=True),
+                 "{} {}".format(tool, json.dumps(args, ensure_ascii=False)))
     else:
         emit({})
 

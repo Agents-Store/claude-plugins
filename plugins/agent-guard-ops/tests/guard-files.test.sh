@@ -38,6 +38,10 @@ check Write "$P/.git/hooks" ask
 check Edit  "$P/.git/config" ask
 mkdir -p "$T/p/.claude"; printf '{}\n' > "$T/p/.claude/settings.json"; ln -s "$T/p/.claude/settings.json" "$T/innocent.json"
 check Write "$T/innocent.json" ask
+out="$(python3 -c 'import json,sys; print(json.dumps({"tool_name": "Write", "cwd": "/", "tool_input": {"file_path": sys.argv[1]}}))' "$T/innocent.json" | run_hook "$HOOK")"
+case "$out" in *"innocent.json -> $T/p/.claude/settings.json"*) echo "ok   a link is shown with its target" ;; *) echo "FAIL a link is shown with its target: $out"; note_fail "a link is shown with its target" ;; esac
+
+check Write "$P/.claude/hooks/a"$'\n'"b.sh" ask
 
 echo "--- everyday files: pass"
 check Edit  "$P/.claude/rules/safety.md" allow
@@ -126,5 +130,9 @@ SH="$T/shim"
 mkdir -p "$SH/bin" "$SH/home/.claude"; printf '#!/bin/sh\necho "pyenv: version is not installed" >&2\nexit 1\n' > "$SH/bin/python3"; chmod +x "$SH/bin/python3"
 out="$(printf '{"tool_name":"Edit","tool_input":{"file_path":"/tmp/a.txt"}}' | HOME="$SH/home" PATH="$SH/bin:$PATH" "$HOOK")"
 [ "$out" = "{}" ] && echo "ok   broken python3 on PATH: an ordinary file passes" || { echo "FAIL broken python3 on PATH: $out"; note_fail "broken python3 on PATH"; }
+
+echo "--- 1.3.0: a prompt holds the explanation of the agent"
+PATH_KEY=file_path PATH_ASKS=.claude/hooks/guard-
+explain_cases Edit '{"file_path":".mcp.json","old_string":"a","new_string":"b"}' '{"file_path":".mcp.json","old_string":"a","new_string":"c"}' '{"file_path":"src/a.ts"}' 'a system/production file of this host.' "$P/.mcp.json"
 
 finish guard-files.test.sh
