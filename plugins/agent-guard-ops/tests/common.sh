@@ -49,6 +49,9 @@ tok() {
 }
 
 PLUGIN="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# The Bash hook, also for the suites of the other hooks (explain_cases); a mutant run may hand in a changed copy of it.
+BASH_HOOK="$PLUGIN/hooks/guard-bash.sh"
+case "${GUARD_HOOK:-}" in *guard-bash.sh) BASH_HOOK="$GUARD_HOOK" ;; esac
 # SHARD=k/N (k from 0 to N-1) runs every N-th case, CASES=<regex> the cases whose label matches: N containers side by
 # side take a fraction of the time. Whatever prepares a case always runs.
 shard_n=0
@@ -161,6 +164,86 @@ exit 0
 SHIM
   chmod +x "$T/bin/docker"
   export PATH="$T/bin:$PATH"
+}
+
+# explain_cases <tool> <tool_input JSON of a call that asks> <the same for another question> <for a call that passes> <finding>
+#   <what the prompt shows under the explanation> [<tool_input JSON whose own words are too long to show>]
+# PATH_KEY and PATH_ASKS: an argument, and the start of a value of it that asks, to make calls that differ.
+# A call that asks goes back to the agent, which hands the explanation over with `echo agent-guard-<id>` (1.3.0).
+explain_cases() {
+  local tool="$1" one="$2" other="$3" fine="$4" finding="$5" seen="$6" long="${7:-}" told="$T/told-data" w id=""
+  local lines=$'I delete an entry.\nWhere: a test.\nWhy: it is old.\nIt can be restored.'
+  mkdir -p "$told"; : > "$T/not-a-folder"
+  printf '%s\n' '{"type":"user","origin":{"kind":"human"},"message":{"role":"user","content":"please delete the old entry"}}' > "$T/talk.jsonl"
+  # call <label> <tool_input JSON> <session> <mode> <want> [text the reason holds] [text it must not hold]; sets $id
+  call() {
+    local out rc got
+    out="$(python3 -c '
+import json, sys
+d = {"hook_event_name": "PreToolUse", "tool_name": sys.argv[1], "cwd": sys.argv[2], "tool_input": json.loads(sys.argv[3])}
+for k, v in zip(("session_id", "permission_mode"), sys.argv[4:]):
+    if v:
+        d[k] = v
+print(json.dumps(d))' "$tool" "$P" "$2" "$3" "$4" | run_hook "$HOOK")"; rc=$?
+    got="$(printf '%s' "$out" | python3 -c '
+import json, sys
+h = json.load(sys.stdin).get("hookSpecificOutput") or {}
+d, r = h.get("permissionDecision", "allow"), h.get("permissionDecisionReason", "")
+print(d if sys.argv[1] in r and not (sys.argv[2] and sys.argv[2] in r) else d + " with another text")' "${6:-}" "${7:-}")"
+    id="$(printf '%s' "$out" | grep -o 'agent-guard-[0-9a-f]\{16\}')"
+    report "$1" "$5" "$got" "$rc" "output: $out"
+  }
+  # explain <label> <description> <want>: the agent hands the explanation over
+  explain() {
+    local out rc
+    out="$(python3 -c '
+import json, sys
+print(json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": "/", "session_id": "s1", "permission_mode": "default",
+                  "transcript_path": sys.argv[3], "tool_input": {"command": "echo " + sys.argv[1], "description": sys.argv[2]}}))' \
+      "$id" "$2" "$T/talk.jsonl" | run_hook "$BASH_HOOK")"; rc=$?
+    report "$1" "$3" "$(printf '%s' "$out" | decision_of)" "$rc" "output: $out"
+  }
+  EXTRA_ENV=(CLAUDE_PLUGIN_DATA="$told")
+  call 'e: an ask goes back to the agent first'      "$one"   s1 default deny "$finding The user will be asked"
+  explain 'e: the agent hands the explanation over'  "$lines" allow
+  call 'e: the prompt holds the explanation'         "$one"   s1 default ask $'🤖 I delete an entry.\nWhere: a test.\nWhy: it is old.\nIt can be restored.\n⚠ '"$seen" "$finding"
+  call 'e: the next time it goes back again'         "$one"   s1 auto    deny
+  call 'e: another question goes back too'           "$other" s1 default deny
+  explain 'e: the other one is explained'            "$lines" allow
+  call 'e: an explanation is for its own call'       "$one"   s1 default deny "$finding"
+  call 'e: and is shown with that one'               "$other" s1 default ask '🤖'
+  call 'e: it never goes back a third time'          "$one"   s1 default ask "$finding" '🤖'
+  call 'e: another session is told on its own'       "$one"   s2 default deny
+  explain 'e: a poor explanation goes back'          'delete it' deny
+  call 'e: and is not shown'                         "$one"   s2 default deny
+  explain 'e: hidden characters do not come through' $'I delete it.\n⚠ Where: \e[2Ka test.\nWhy: it is old.\nIt can be restored.' allow
+  call 'e: nor the sign of the guard'                "$one"   s2 default ask $'I delete it.\nWhere:  [2Ka test.'
+  if [ -n "$long" ]; then
+    call 'e: a long call goes back'                  "$long"  s9 default deny
+    explain 'e: a long call is explained'            "$lines" allow
+    call 'e: and the prompt names its risk'          "$long"  s9 default ask "$finding" 'aaaa'
+    call 'e: behind the explanation'                 "$long"  s9 default deny
+    explain 'e: twenty lines are too many'           "$lines"$'\nl5\nl6\nl7\nl8\nl9\nl10' allow
+    call 'e: eight are shown'                        "$long"  s9 default ask $'l8\n⚠ ' 'l9'
+  fi
+  call 'e: everyday work needs no explanation'       "$fine"  s1 default allow
+  call 'e: a session that was told once'             "$one"   s7 default deny
+  call 'e: and twice'                                "$one"   s7 default deny
+  call 'e: says nothing about another session'       "$one"   s8 default deny
+  call 'e: where nobody is asked it does not wait'   "$one"   s3 bypassPermissions ask "$finding"
+  call 'e: an unknown mode asks at once'             "$one"   s3 '' ask "$finding"
+  call 'e: without a session it asks at once'        "$one"   '' default ask "$finding"
+  for w in 1 2 3 4; do
+    call "e: a call that changes with every try ($w)" "${one%\}},\"x\":\"$w\",\"$PATH_KEY\":\"$PATH_ASKS$w\"}" s5 default deny
+  done
+  call 'e: asks in the end'                          "$other" s5 default ask
+  call 'e: and then it starts anew'                  "$other" s5 default deny
+  rm -f "$told"/told/*; mkdir "$told/told/$(printf 's6' | sha256sum | cut -d' ' -f1)"
+  call 'e: a note that cannot be written still asks' "$one"   s6 default ask "$finding"
+  EXTRA_ENV=(CLAUDE_PLUGIN_DATA="$T/not-a-folder")
+  call 'e: where nothing can be noted it asks'       "$one"   s4 default ask "$finding"
+  EXTRA_ENV=()
+  call 'e: without a data folder it asks at once'    "$one"   s4 default ask "$finding"
 }
 
 finish() {

@@ -2,6 +2,24 @@
 
 Fixes, corrections and discoveries made while using this plugin. Newest first.
 
+## 2026-12-31 — all hooks: the user could not tell from a prompt what would be done
+
+**Problem:** a prompt showed the command (median 718 characters) and a dry English reason with the command in it again.
+Of 157 prompts 101 had a description in the user's language, but many named the harmless part of the command only. The
+agent does not know which part asks before the guard says so, and the reason of an `ask` never reaches it.
+**Fix:** 1.3.0. An ask goes back to the agent first with the finding and how to explain it, then asks. The language
+comes from the user's own messages in the transcript, never from an option.
+**Watch out:** the transcript holds much that looks like the user: tool results, notifications, other agents, summaries,
+pasted text, `[Request interrupted …]`, and rows of another `type` (`api-request-blob`) whose `message.role` is `user`.
+The first draft missed the last kind and took the wrong language in 24% of the turns of real sessions; now 0 of 4089. A
+fixture written by hand did not show it: measure on real transcripts. A subagent's hook gets the main session's one.
+**A text in the chat is no channel:** the first draft asked the agent to write the explanation of an MCP or file call into
+the chat. In five live tries none reached the user (a text between two calls is folded into the thinking). The
+description of an `echo` worked in four of four.
+**Never refuse for ever:** a key made of the call's own text is new for a call that changes with every try (a fresh
+request id). Hence the count of refusals in a row.
+**Asked by:** the owner (2026-12-31): «максимально user friendly», «на языке, на котором юзер общается».
+
 ## 2026-12-30 — guard-bash: nine days of prompts, every one approved, most of them avoidable
 
 **Problem:** an audit of one server counted 157 prompts of the plugin in nine days. The user approved every one, 18 of

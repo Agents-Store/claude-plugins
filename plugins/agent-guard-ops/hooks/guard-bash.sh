@@ -134,15 +134,20 @@ fi
 # so the Python below was a syntax error there, and bash exits 2 on it, which Claude Code takes as a block of
 # every call. `read` stops at the end of the heredoc with status 1, hence `|| true`.
 IFS= read -r -d '' py_script <<'PYEOF' || true
+import ast
 import fnmatch
+import hashlib
 import ipaddress
 import json
+import mmap
 import os
 import re
 import shlex
 import signal
 import subprocess
 import sys
+import time
+import unicodedata
 import urllib.parse
 
 # The directory the command runs in (the hook payload's `cwd`, then every `cd`); set in main().
@@ -292,10 +297,10 @@ def prefixed(prefix, reason):
     return type(reason)(prefix + reason)
 
 
-def answer(reason):
+def answer(reason, payload=None):
     """The hook's answer for a reason: a refusal the agent reads for a Hint, a prompt for everything else."""
     if not isinstance(reason, Hint):
-        ask(reason)
+        ask_user(reason, payload)
         return
     emit({
         "hookSpecificOutput": {
@@ -306,6 +311,209 @@ def answer(reason):
                                                  "a script.)",
         }
     })
+
+
+# --- a prompt the user can read ---------------------------------------------------------------------------------------
+# Claude Code shows the `description` of a Bash call above the command, so that is where the agent explains it. An ask
+# goes back to the agent first, with the finding of this hook and how to explain it; the same command then asks. It goes
+# back twice at most, and after four refusals in a row (a command that changes with every try) the prompt comes too,
+# explained or not.
+EXPLAIN_TRIES = 2
+EXPLAIN_ROW = 4
+EXPLAIN_HOW = (
+    "Run the same command again with a `description` of four short lines{}: 1. what will be done, with this risk and "
+    "any other one in it; 2. where: which system, production or a test; 3. why the task needs it now; 4. whether it can "
+    "be undone, and how. Plain words for somebody who does not read code: no flags, no paths, no names of programs. If "
+    "the task does not need this step, leave it out; do not do the same thing another way.")
+PASTED_RE = re.compile(r"(?s)<((?:pasted|system|command|local-command|bash|ide)[-_][a-z_-]+)\b.*?(?:</\1\b[^>]*>|\Z)"
+                       r"|```.*?(?:```|\Z)")
+# Letters of languages that put no blanks between words: Thai, Lao, Burmese, Khmer, Japanese, Chinese.
+NO_BLANKS_RE = re.compile(r"[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff]")
+READ_LIMIT = 100 * 1000 * 1000  # bytes of a transcript, from its end: half a second
+ROW_LIMIT = 1000 * 1000  # a longer row holds a file or a picture
+PIECE_LIMIT = 300  # characters of the command in a reason
+
+
+def script_of(text):
+    """The writing system most of a text is in, by the first word of the Unicode names of its letters (CYRILLIC, GREEK,
+    ARABIC …). LATIN only when no other holds 30% of the letters: a sentence about code is full of Latin names. None
+    without letters."""
+    counts = {}
+    for ch in text:
+        if ch.isalpha():
+            name = re.split(r"[ -]", unicodedata.name(ch, "?"))[0]
+            name = "CJK" if name in ("HIRAGANA", "KATAKANA") else name
+            counts[name] = counts.get(name, 0) + 1
+    others = [(n, name) for name, n in counts.items() if name != "LATIN"]
+    if others and max(others)[0] >= 0.3 * sum(counts.values()):
+        return max(others)[1]
+    return "LATIN" if counts else None
+
+
+def typed_text(row):
+    """What the user typed in one row of a transcript; "" for anything else that stands there as a user message (what
+    was sent to the model, a notification, another agent, a summary, a slash command) and without what was pasted."""
+    note = row.get("attachment") or {}
+    origin = row.get("origin") or note.get("origin")
+    if row.get("type") not in ("user", "attachment") or any(row.get(k) for k in ("isMeta", "isCompactSummary", "isSidechain")):
+        return ""
+    if origin and origin.get("kind") != "human" or note and not origin:
+        return ""
+    text = note.get("prompt") if note else (row.get("message") or {}).get("content")
+    if isinstance(text, list):
+        text = " ".join(str(b.get("text") or "") for b in text)
+    text = " ".join(PASTED_RE.sub(" ", str(text or "")).split())
+    return "" if text.startswith(("/", "[Request interrupted")) else text
+
+
+def user_words(path):
+    """The last three messages of at least three words that the user typed in this session, the newest first. A
+    subagent's hook gets the transcript of the main session, so its explanation follows the user too."""
+    out = []
+    try:
+        with open(path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            end = len(data)
+            stop = end - READ_LIMIT
+            while end > max(stop, 0) and len(out) < 3:
+                at = data.rfind(b"\n", 0, end) + 1
+                line = data[at:end] if end - at < ROW_LIMIT else b""
+                end = at - 1
+                # a tool's result has no typed text; most rows are one, so they are not even parsed
+                if (b'"user"' in line or b'"queued_command"' in line) and b'"toolUseResult"' not in line:
+                    try:
+                        text = typed_text(json.loads(line))
+                    except (ValueError, TypeError, AttributeError, RecursionError):
+                        continue  # a row half written, or of a shape this does not know
+                    if len(re.findall(r"[^\W\d_]+", text)) >= 3 or len(NO_BLANKS_RE.findall(text)) >= 6:
+                        out.append(text)
+    except (OSError, ValueError, TypeError):
+        pass
+    return out
+
+
+def explained(text, script):
+    """True for a description of four parts (lines or sentences) in the writing system of the user, if it is known."""
+    parts = re.split(r"[\n;；]+|(?<=[.!?…])\s+|(?<=[。！？])", text)
+    return (sum(1 for p in parts if sum(ch.isalpha() for ch in p) >= 2) >= 4
+            and script in (None, script_of(text)))
+
+
+def cut_piece(reason):
+    """A reason and the piece of the command it quotes at its end. A long piece is cut in the reason, and then the piece
+    itself is "", as when the reason quotes none: what is cut off may be what the reason is about. Characters that draw
+    nothing or move the text are written out, so the piece cannot look like words of this hook."""
+    for m in re.finditer(r": (?=['\"])", reason):
+        try:
+            piece = ast.literal_eval(reason[m.end():])
+        except (ValueError, SyntaxError):
+            continue
+        if isinstance(piece, str):
+            piece = "".join(ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in piece)
+            if len(piece) > PIECE_LIMIT:
+                return reason[:m.end()] + piece[:PIECE_LIMIT] + "…", ""
+            return reason[:m.end()] + piece, piece
+    return reason, ""
+
+
+def note_file(folder, *parts):
+    """The file that notes what the agent was told: a hash, so it holds no word of the command."""
+    return os.path.join(folder, hashlib.sha256("\0".join(parts).encode("utf-8", "replace")).hexdigest())
+
+
+def told_count(path, seconds):
+    """How often the agent was told (the size of the note); 0 without a note, or when it is older than that."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return 0
+    return st.st_size if time.time() - st.st_mtime < seconds else 0
+
+
+def forget(path):
+    """Removes a note; a call that ran at the same time may have been faster."""
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def user_language(payload):
+    """The writing system most of the user's last messages are in (None: no messages) and the words that name the
+    language to the agent."""
+    words = user_words(payload.get("transcript_path"))
+    scripts = [script_of(w) for w in words]
+    script = max(scripts, key=scripts.count) if scripts else None
+    said = next((w for w in words if script_of(w) == script), "")
+    return script, " in the language the user writes in" + (" (they wrote: «{}»)".format(said[:80]) if said else "")
+
+
+def take_explanation(name, payload):
+    """`echo agent-guard-<id>`: its description explains a call of an MCP or file tool, which has none of its own. Kept
+    for the hook of that tool (guard-mcp.sh, guard-files.sh), which shows it in the prompt. A poor one is refused twice;
+    then the command passes and nothing is kept, so that prompt shows the finding."""
+    script, how = user_language(payload)
+    text = str(payload["tool_input"].get("description") or "")
+    folder = data_dir()
+    if not explained(text, script):
+        tries = os.path.join(folder or "/dev/null", "told", name + ".tries")
+        told = told_count(tries, 86400)
+        try:
+            with open(tries, "w") as fh:
+                fh.write("." * (told + 1))
+        except OSError:
+            told = EXPLAIN_TRIES
+        if told < EXPLAIN_TRIES:
+            answer(Hint("The user cannot read this explanation yet. " + EXPLAIN_HOW.format(how)))
+        else:
+            allow()
+        return
+    # The hook marks its own line with this sign, and no other character may move or hide a line.
+    lines = ["".join(ch if ch.isprintable() and ch != "⚠" else " " for ch in line).strip() for line in text.split("\n")]
+    try:
+        if folder:
+            os.makedirs(os.path.join(folder, "told"), exist_ok=True)
+            with open(os.path.join(folder, "told", name + ".txt"), "w", encoding="utf-8") as fh:
+                fh.write("\n".join([line for line in lines if line][:8])[:1200])
+    except OSError:
+        pass  # the prompt then shows the finding
+    allow()
+
+
+def ask_user(reason, payload):
+    """An ask that a person answers: explained by the agent, in the language of the user. Where nobody is asked, or
+    nothing can be noted (no session, no data folder), the plain ask."""
+    folder, session = data_dir(), str(payload.get("session_id") or "")
+    if not folder or not session or payload.get("permission_mode") not in PROMPTING_MODES:
+        ask(reason)
+        return
+    folder = os.path.join(folder, "told")
+    # Told about this finding, also when the rest of the command changed since. A number in it (how long a container is
+    # up) may change between two runs of the same command.
+    note, row = note_file(folder, session, re.sub(r"\d+", "0", reason)), note_file(folder, session)
+    told, in_a_row = told_count(note, 86400), told_count(row, 600)
+    script, how = user_language(payload)
+    done = explained(str(payload["tool_input"].get("description") or ""), script)
+    text, piece = cut_piece(reason)
+    if in_a_row < EXPLAIN_ROW and (told == 0 or told < EXPLAIN_TRIES and not done):
+        try:
+            os.makedirs(folder, exist_ok=True)
+            for path in [os.path.join(folder, name) for name in os.listdir(folder)]:
+                if not told_count(path, 86400):
+                    forget(path)
+            for path, count in ((note, told), (row, in_a_row)):
+                with open(path, "w") as fh:
+                    fh.write("." * (count + 1))  # the size is the count
+        except OSError:
+            ask(reason)
+            return
+        answer(Hint("{}. The user will be asked about this command, so make it readable first. {}".format(
+            text, EXPLAIN_HOW.format(how))))
+        return
+    forget(note)
+    forget(row)
+    # The agent has explained the finding: only the piece it is about, a sign in no language. A yes that will be
+    # remembered is always said in full.
+    ask("⚠ " + piece if done and piece and not YES_IS_REMEMBERED else text)
 
 
 def allow():
@@ -2481,6 +2689,7 @@ def httpie_method(tokens):
     return "UNKNOWN"
 
 
+YES_IS_REMEMBERED = False  # this ask is about a key and a host that a yes adds to the approved ones (note_pending)
 TOOL_USE_ID = ""  # the id of this tool call (main), so that an approval of its ask can be remembered after it runs
 APPROVED_NAME = "approved-sends.json"
 # The permission modes in which an ask of this hook reaches the owner as a prompt, so a call that ran after one was
@@ -2513,6 +2722,8 @@ def approved_sends():
 def note_pending(pairs):
     """Writes the pairs this ask is about under the tool call's id. The owner's yes is not visible here; the same
     hook, run after the call (remember_approval), sees that the call ran and remembers the pairs."""
+    global YES_IS_REMEMBERED
+    YES_IS_REMEMBERED = True
     d = data_dir()
     tid = re.sub(r"[^A-Za-z0-9_-]", "", TOOL_USE_ID)
     if not d or not tid:
@@ -2552,7 +2763,6 @@ def remember_approval(payload):
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump({"pairs": [{"key": k, "host": h} for k, h in sorted(known)]}, fh, indent=1)
             os.replace(tmp, os.path.join(d, APPROVED_NAME))
-    import time
     for name in os.listdir(folder) if os.path.isdir(folder) else []:
         path = os.path.join(folder, name)
         try:
@@ -4420,6 +4630,11 @@ def main():
     COMMAND_TEXT = command
     START_CWD = CWD
 
+    explains = re.fullmatch(r"echo agent-guard-([0-9a-f]{16})", command.strip())
+    if explains:
+        take_explanation(explains.group(1), payload)
+        return
+
     # Heredoc bodies are data for their program (Python, SQL, a file's content), not shell commands — except the
     # body a shell itself reads (`bash <<EOF`), which is checked like any command.
     readings = split_heredocs(command)
@@ -4436,7 +4651,7 @@ def main():
     for text in dict.fromkeys(texts):
         reason = check_text(text, start_cwd)
         if reason:
-            answer(reason)
+            answer(reason, payload)
             return
     allow()
 

@@ -2,7 +2,7 @@
 
 Safety guards for Claude Code, shipped as three `PreToolUse` hooks. They **ask** before the riskiest operations and say nothing about everyday work, so a prompt always means something and is not approved out of habit.
 
-The decision about a risky operation is always `ask`: the user can approve it. The one refusal (`deny`) goes to the agent and is about the form of a command, never about the operation: see "What goes back to the agent". A hook that cannot read its input, or fails, asks as well, because a crashing guard that stays silent is a silent allow.
+The decision about a risky operation is always `ask`: the user can approve it. A refusal (`deny`) goes to the agent and never forbids the operation: the command has to be written clearer, or explained to the user first. See "What goes back to the agent" and "Every prompt is explained". A hook that cannot read its input, or fails, asks as well, because a crashing guard that stays silent is a silent allow.
 
 ## What asks
 
@@ -24,6 +24,18 @@ Some commands are not dangerous as far as anyone can tell: they are only written
 | `gh pr merge "$N"`, `gh pr merge 12 -R "$R"`, a merge after `cd "$DIR"`, the merge endpoint of `gh api` with a variable | write the number and `-R owner/repo` literally; the marketplace repository then asks |
 | `DROP DATABASE $DB`, `dropdb "$DB"` | write the name literally; a test database is dropped, every other one asks |
 | `pkill -f <pattern>`, `killall <name>`, `kill $(pgrep -f <pattern>)` | list the matches with `pgrep -af`, stop its own process with `kill <pid>`, the children of one with `pkill -P <pid>` |
+
+## Every prompt is explained
+
+A prompt shows a command, and not every user reads code. So a call that asks goes back to the agent first, with what the guard found and how to explain it: four short lines about what will be done, where (which system, production or a test), why now, and whether it can be undone. Nobody was asked and nothing ran. The same call then asks.
+
+- **Bash:** the explanation is the `description` of the call, which Claude Code shows above the command. The prompt then adds only `⚠` and the piece of the command that asks. The English finding of the guard is shown instead when that piece is longer than 300 characters (the risk may stand behind the cut), when a yes will be remembered, and when the agent did not explain the call: a description that is too short or in another writing system than the user's goes back a second time, never a third.
+- **MCP and file tools** have no description, and a text the agent writes between two calls may never reach the user. So the agent hands the four lines over as the description of `echo agent-guard-<id>`, a command that does nothing; the Bash guard checks them the same way, and the prompt then shows them behind `🤖`, and under them `⚠` with the tool and its arguments or the path of the file (the English finding when that is longer than 300 characters). An explanation belongs to one call with exactly these arguments.
+- **The language** is the one the user writes in. No option names it: the hook reads the last three messages the user typed in this session from the transcript, on this machine, takes the writing system most of them are in (Cyrillic, Latin, Arabic …) and quotes the newest of those to the agent. Between two languages of one system it relies on that quote.
+- **It asks at once, as before,** where nobody answers a prompt (`bypassPermissions`, `dontAsk`), where the hook has no session or no data folder to note that it has asked for the explanation, when the command took too long to read, and after four refusals in a row, so a call that changes with every try still reaches the user. The note is a hash and holds no word of the command, only the four lines for an MCP or file tool are kept as text; all of it is dropped with the prompt and no longer counts after a day.
+- **What the hook cannot check** is whether the explanation is true, or whether it names a second risk of the same command: the guard stops at the first one it finds.
+
+The command itself stays in the prompt: Claude Code shows it, a hook cannot hide it.
 
 ## The three hooks
 

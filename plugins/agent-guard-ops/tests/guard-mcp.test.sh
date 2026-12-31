@@ -6,6 +6,7 @@
 set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 HOOK="${GUARD_HOOK:-$PLUGIN/hooks/guard-mcp.sh}"
+[ "$HOOK" != "$BASH_HOOK" ] || HOOK="$PLUGIN/hooks/guard-mcp.sh"   # a mutant of the Bash hook
 
 # check <tool name> <tool_input JSON> <want>
 check() {
@@ -149,5 +150,10 @@ CFG=on
 for t in github-githubProviders gitlab-gitlabProviders gitea-giteaProviders bitbucket-bitbucketProviders; do
   check "mcp__dokploy__$t" '{}' allow
 done
+
+echo "--- 1.3.0: a prompt holds the explanation of the agent"
+PATH_KEY=requestId PATH_ASKS=r-
+explain_cases mcp__demo-directus__items '{"action":"delete","collection":"posts"}' '{"action":"delete","collection":"tags"}' '{"action":"read"}' '(mcp__demo-directus__items).' \
+  'items {"action": "delete", "collection": "posts"}' "{\"collection\":\"$(printf 'a%.0s' $(seq 1 400))\",\"action\":\"delete\"}"
 
 finish guard-mcp.test.sh
