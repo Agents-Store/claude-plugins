@@ -38,6 +38,8 @@ check Write "$P/.git/hooks" ask
 check Edit  "$P/.git/config" ask
 mkdir -p "$T/p/.claude"; printf '{}\n' > "$T/p/.claude/settings.json"; ln -s "$T/p/.claude/settings.json" "$T/innocent.json"
 check Write "$T/innocent.json" ask
+out="$(python3 -c 'import json,sys; print(json.dumps({"tool_name": "Write", "cwd": "/", "tool_input": {"file_path": sys.argv[1]}}))' "$T/innocent.json" | run_hook "$HOOK")"
+case "$out" in *"innocent.json -> $T/p/.claude/settings.json"*) echo "ok   a link is shown with its target" ;; *) echo "FAIL a link is shown with its target: $out"; note_fail "a link is shown with its target" ;; esac
 
 check Write "$P/.claude/hooks/a"$'\n'"b.sh" ask
 

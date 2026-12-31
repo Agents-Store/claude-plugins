@@ -250,11 +250,12 @@ def main():
         path = os.path.join(payload.get("cwd") or os.getcwd(), path)
     p = os.path.normpath(path)
     # a symlink is judged by where it points as well
-    hit = any(GUARD_FILE_RE.search(q) or any(q == r or q.startswith(r + "/") for r in PROTECTED)
-              for q in (p, os.path.realpath(p)))
+    target = os.path.realpath(p)
+    hit = any(GUARD_FILE_RE.search(q) or any(q == r or q.startswith(r + "/") for r in PROTECTED) for q in (p, target))
     if hit:
+        shown = p if target == p else "{} -> {}".format(p, target)  # a harmless name may lead to a guard
         ask_user("{} {} — a guard, permission or Claude Code setting, or a system/production file of this host.".format(
-            payload.get("tool_name", "write"), p), payload, p + json.dumps(args, sort_keys=True), p)
+            payload.get("tool_name", "write"), shown), payload, p + json.dumps(args, sort_keys=True), shown)
         return
     emit({})
 

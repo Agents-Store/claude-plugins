@@ -641,7 +641,8 @@ mutant $B guard-bash.sh "1.3 echo: refused for ever" '        if told < EXPLAIN_
 mutant $M guard-bash.sh "1.3 echo: eight lines" 'if line][:8])' 'if line])'
 mutant $M guard-mcp.sh "1.3 guard-mcp.sh: a long call names its risk" 'what if len(what) <= 300 else reason' 'what'
 mutant $M guard-mcp.sh "1.3 guard-mcp.sh: the arguments are shown" '"{} {}".format(tool, json.dumps(args, ensure_ascii=False))' 'tool'
-mutant $F guard-files.sh "1.3 guard-files.sh: an explanation is for one edit" 'p + json.dumps(args, sort_keys=True), p)' 'p, p)'
+mutant $F guard-files.sh "1.3 guard-files.sh: an explanation is for one edit" 'p + json.dumps(args, sort_keys=True), shown)' 'p, shown)'
+mutant $F guard-files.sh "1.3 guard-files.sh: a link is shown with its target" 'shown = p if target == p else' 'shown = p if True else'
 mutant $F guard-files.sh "1.3 guard-files.sh: a line break in a name" 're.compile(r"(?s)' 're.compile(r"'
 mutant $B guard-bash.sh "1.3 echo: a command behind it" 'explains = re.fullmatch(' 'explains = re.match('
 mutant $B guard-bash.sh "1.3 echo: a poor explanation" '    if not explained(text, script):
