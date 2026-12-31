@@ -2,6 +2,14 @@
 
 Capture non-obvious discoveries, gotchas, and pattern refinements that surface while working with this stack. Add entries as you go — future-you will thank you.
 
+## 2026-12-31 — refresh: Directus 12.8.0, @directus/sdk 28.0.0, Next.js 16.5.3, Trigger.dev 4.9.10 (3.1.1)
+
+**Problem:** The floors allowed versions with known holes: `next@^16.4.5` (eight advisories fixed in 16.5.2), Trigger.dev server 4.9.0 (an advisory fixed in 4.9.6), Directus 12.5.0 (advisories published after the last review, fixed up to 12.7.0; Docker images before 12.8.0 ship a Node.js 26 with a critical `JSON.parse()` vulnerability). "Node.js 22 or later" no longer covered the `trigger.dev` CLI, which needs 22.22 from 4.9.7. Directus 12.8.0 turns MCP OAuth on by default and removes the `system-prompt` MCP tool.
+**Fix:** Floors Directus 12.8.0, `next@^16.5.2`, server 4.9.6, Node.js 22.22 (26.15.1 on the 26 line); `@directus/sdk@28`; two checklist lines in `deployment` (MCP OAuth, `node-26` redeploy) and the removal of Electric in 4.9.5; `system-prompt` dropped from the `directus` MCP snapshot. Checked: the TypeScript snippets pass `tsc --strict` with `@directus/sdk@28.0.0`, `next@16.5.3` and `@trigger.dev/sdk@4.9.10`; the 4.9.10 dotenv loader still does not expand `${VAR}`. `next build` was not repeated, and the two `.env` templates were not reviewed (the session is not allowed to read them).
+**Source:** https://github.com/directus/directus/releases/tag/v12.8.0, https://github.com/directus/directus/security/advisories, https://github.com/vercel/next.js/security/advisories, https://github.com/triggerdotdev/trigger.dev/releases (v4.9.4 to v4.9.10), https://github.com/triggerdotdev/trigger.dev/security/advisories, https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability
+**Root cause:** Upstream moved after the 2026-12-05 refresh.
+**Severity:** Critical (security floors)
+
 ## 2026-12-05 — refresh: Next.js 16.5.0, Directus 12.7.0, @directus/sdk 27.2.0, Trigger.dev 4.9.3 (3.1.0)
 
 **Problem:** The plugin recommended `next@^16.3.8`, which allows versions with critical and medium advisories, `@directus/sdk@26`, and named no security floor for Directus or the Trigger.dev server, both of which have published advisories since. It called Cache Components off "the default", while `create-next-app` 16.4+ turns it on for new apps, and there all four scenarios fail `next build`. It sent Flow and schema changes to MCP tools that refuse the narrow-policy token it recommends (admin only). `init-project` started `trigger dev` without `--env-file .env.trigger.local`, so a task got the unexpanded aliases of `.env.local` (the rest of the plugin already warned about this). It had CI deploy with `TRIGGER_ACCESS_TOKEN` documented as a Personal Access Token, against the environment API key that `trigger-dev` recommends. It did not say that the MCP `--project-ref` flag is ignored by CLIs before 4.9.2, or that an unused CLI login expires.

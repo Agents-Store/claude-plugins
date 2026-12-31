@@ -43,10 +43,10 @@ More from `trigger-dev` that fits this stack once the basics work: a human appro
 
 ## Prerequisites
 
-- Directus 12, current 12.7.0 (MCP is switched on in Settings → AI). Releases before 12.5.0 have published security advisories
-- Next.js 16, `next@^16.4.5` or later (current 16.5.0); earlier versions have security advisories
-- Node.js 22 or later for the app (`@directus/sdk` 27 requires it). Directus itself needs Node 26 from 12.6.0 if you run it outside its Docker image
-- A self-hosted Trigger.dev 4.x server (webapp and supervisor running), 4.9.0 or later (current 4.9.3): earlier releases have published security advisories. `@trigger.dev/sdk`, `@trigger.dev/react-hooks` and the `trigger.dev` CLI at the **version of the server**
+- Directus 12, 12.8.0 or later (MCP is switched on in Settings → AI). Releases before 12.7.0 have published security advisories, and Docker images before 12.8.0 ship a Node.js with a critical `JSON.parse()` vulnerability
+- Next.js 16, `next@^16.5.2` or later (current 16.5.3); earlier versions have security advisories
+- Node.js 22.22 or later (the `trigger.dev` CLI requires it from 4.9.7; `@directus/sdk` 28 needs 22). Directus itself needs Node 26 from 12.6.0 if you run it outside its Docker image. On the Node 26 line, anywhere in the stack, use 26.15.1 or later
+- A self-hosted Trigger.dev 4.x server (webapp and supervisor running), 4.9.6 or later (current 4.9.10): earlier releases have published security advisories. `@trigger.dev/sdk`, `@trigger.dev/react-hooks` and the `trigger.dev` CLI at the **version of the server**
 - Docker, for a local Directus
 
 ## Installation

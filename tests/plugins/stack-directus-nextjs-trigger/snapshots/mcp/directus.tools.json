@@ -102,14 +102,6 @@
     {
       "description": "",
       "inputSchema": {
-        "required": [],
-        "type": "object"
-      },
-      "name": "system-prompt"
-    },
-    {
-      "description": "",
-      "inputSchema": {
         "required": [
           "collection",
           "id"
