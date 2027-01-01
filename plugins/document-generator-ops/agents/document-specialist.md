@@ -74,7 +74,7 @@ Before the first generation in a session, check dependencies:
 node "${CLAUDE_PLUGIN_ROOT}/scripts/check_deps.js"
 ```
 
-If `ready: false`, show the user what's missing and ask permission to install. `ready` covers Node 20+, the npm modules and the Playwright browser; pandoc and the PDF engines are optional extras listed in `missing`. Do NOT proceed until Node and the npm modules are in place. Without the browser (`playwright_browsers` in `missing`) only PDF output is blocked: DOCX and PPTX still work, and `engine: "pdfkit"` gives a simple browserless PDF. A marketplace install already ships the npm modules (Claude Code installs them from `package-lock.json`); the browser is the usual one-time step.
+If `ready: false`, show the user what's missing and ask permission to install. `ready` covers a supported Node (20.19+ but not 21, or 22.12+), the npm modules and the Playwright browser; pandoc and the PDF engines are optional extras listed in `missing`. Do NOT proceed until Node and the npm modules are in place. Without the browser (`playwright_browsers` in `missing`) only PDF output is blocked: DOCX and PPTX still work, and `engine: "pdfkit"` gives a simple browserless PDF. A marketplace install already ships the npm modules (Claude Code installs them from `package-lock.json`); the browser is the usual one-time step.
 
 ---
 

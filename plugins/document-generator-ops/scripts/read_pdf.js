@@ -6,7 +6,7 @@
  *
  * Uses the pdf-parse 2.x API (`new PDFParse({ data })`, `getText()`, `getInfo()`,
  * `destroy()`), which reads PDFs written by both engines (Playwright and pdfkit).
- * pdf-parse 2.x needs Node 20.16+ (not 21) or 22.3+.
+ * pdf-parse 2.x needs Node 20.16+ (not 21) or 22.3+ (the plugin as a whole: 20.19+ or 22.12+).
  *
  * Usage: node read_pdf.js <input.json>
  * Input: JSON file with { inputPath: "path/to/file.pdf" }
