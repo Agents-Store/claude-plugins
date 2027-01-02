@@ -20,12 +20,12 @@ import provision
 import tools
 
 LOCK = provision.load_lock()
-PINNED = {"web-node": "1.65.2", "ast-grep": "0.51.3", "mitmproxy2swagger": "0.15.0", "schemathesis": "4.34.4",
-          "noir": "1.5.0", "osv-scanner": "2.7.1", "syft": "1.57.2", "trivy": "0.69.3", "zizmor": "1.33.1",
-          "betterleaks": "1.10.1", "trufflehog": "3.100.1", "hurl": "8.1.0", "opengrep": "2.1.0", "cats": "15.6.0",
+PINNED = {"web-node": "1.66.1", "ast-grep": "0.51.4", "mitmproxy2swagger": "0.15.0", "schemathesis": "4.36.5",
+          "noir": "1.6.0", "osv-scanner": "2.8.1", "syft": "1.58.0", "trivy": "0.69.3", "zizmor": "1.33.1",
+          "betterleaks": "1.10.1", "trufflehog": "3.101.0", "hurl": "8.1.0", "opengrep": "2.2.0", "cats": "16.0.1",
           "zap": "2.17.1", "nuclei": "3.11.1", "nuclei-templates": "10.5.4", "dalfox": "3.3.0",
           "android-sdk": "api35", "android-image-34": "api34", "temurin-jdk": "17.0.21.1_2", "node": "24.24.0",
-          "maestro": "2.13.0", "jadx": "1.5.7", "mobsfscan": "1.2.0", "mobsf": "4.7.1", "mitmproxy": "12.3.1"}
+          "maestro": "2.14.0", "jadx": "1.5.7", "mobsfscan": "1.2.0", "mobsf": "4.7.1", "mitmproxy": "12.3.2"}
 NEW_SCRIPTS = ("provision", "sandbox", "compose_read", "forwarder", "publish", "totp", "secret_file", "app_model", "flows", "codify", "origins",
                "pw_project", "pw_results", "heal_check", "api_cmd", "api_results", "static_scan", "static_import", "zap_cmd", "dast_import", "nuclei_cmd", "dast_cmd", "mobsec_cmd")
 RUN = "20261204-101500-a1b2"
@@ -111,7 +111,7 @@ class Lock(unittest.TestCase):
         for pkg in ("@playwright/test", "@axe-core/playwright", "@playwright/cli"):
             self.assertEqual(web["packages"]["node_modules/" + pkg]["version"], LOCK["tools"]["web-node"]["packages"][pkg])
         grep = json.loads((provision.ASSETS / "npm/ast-grep/package-lock.json").read_text())
-        self.assertEqual(grep["packages"]["node_modules/@ast-grep/cli"]["version"], "0.51.3")
+        self.assertEqual(grep["packages"]["node_modules/@ast-grep/cli"]["version"], "0.51.4")
         for key, rel in LOCK["tools"]["ast-grep"]["bins"]["ast-grep"].items():
             self.assertIn(rel.rsplit("/", 1)[0], grep["packages"], key)
 
@@ -308,11 +308,11 @@ class Install(unittest.TestCase):
         with mock.patch.object(provision, "DOWNLOAD", fake_download):
             code, out, err = self.install_capturing(lock, "cats")
             self.assertEqual(code, 0)
-            self.assertEqual(out, "installed cats 15.6.0\n")                                         # stdout stays exactly as it was
+            self.assertEqual(out, "installed cats 16.0.1\n")                                         # stdout stays exactly as it was
             for word in ("AVX2", "BMI1", "BMI2", "FMA", "cpu_features", "Schemathesis"):
                 self.assertIn(word, err)
             again_code, again_out, again_err = self.install_capturing(lock, "cats")                  # already installed: the early return says it too
-            self.assertEqual((again_code, again_out), (0, "cats 15.6.0 is already installed\n"))
+            self.assertEqual((again_code, again_out), (0, "cats 16.0.1 is already installed\n"))
             self.assertIn("AVX2", again_err)
             self.assertIn("cpu_features", again_err)
 
@@ -611,8 +611,10 @@ class Install(unittest.TestCase):
             return 0, "\n".join(recorded["with_all_flag"] if "-a" in argv else recorded["plain"]) + "\n", ""
         listed = provision.image_listing(engine)
         rows = {r["name"]: r for r in provision.status(LOCK, self.env, engine, listed, use_listing=True)}
-        for name in ("zap", "nuclei", "dalfox", "squid", "hurl", "python-slim", "debian-slim", "yq", "schemathesis"):
+        for name in ("zap", "nuclei", "dalfox", "squid", "hurl", "python-slim", "debian-slim"):
             self.assertEqual((rows[name]["installed"], rows[name]["detail"]), (True, "image present"), name)
+        for name in ("yq", "schemathesis"):              # their pins moved after the listing was recorded: the old digest is not the pin
+            self.assertEqual((rows[name]["installed"], rows[name]["detail"]), (False, "image present but not at the pinned digest"), name)
         self.assertEqual(rows["noir"]["detail"], "image not pulled")                        # the one pinned image that was never pulled
 
     def test_an_engine_that_does_not_answer_is_not_a_crash_and_not_a_pull(self):
@@ -643,7 +645,7 @@ class Install(unittest.TestCase):
         self.assertEqual(provision.tools_dir({"XDG_CACHE_HOME": "/tmp/xdg"}), Path("/tmp/xdg/deep-qa/tools"))
         self.assertEqual(provision.tools_dir({"HOME": "/tmp/h"}), Path("/tmp/h/.cache/deep-qa/tools"))
         self.assertEqual(provision.install_dir("syft", LOCK, {"DEEP_QA_TOOLS_DIR": "/tmp/dq"}),
-                         Path("/tmp/dq/syft/1.57.2"))
+                         Path("/tmp/dq/syft/1.58.0"))
 
 
 class Hardening(unittest.TestCase):
@@ -1336,7 +1338,7 @@ class LockEntries(unittest.TestCase):
         self.assertEqual(LOCK["tools"]["temurin-jdk"]["assets"]["linux-x86_64"]["sha256"],
                          "0b0ac5eab6db6abaec68c9913bcddb31321e5da411c45073d520d9c125e6f7b4")
         self.assertEqual(LOCK["tools"]["maestro"]["assets"]["linux-x86_64"]["sha256"],
-                         "ccc536679ed35e3a84b7e9e5c364f2371204c291fb331fec8c00e3e496dda5ff")
+                         "8ec4d45b57d8fe1cabac5063fba93fe8badd1b0768a01918be2c192b28b96500")
         self.assertEqual(LOCK["tools"]["jadx"]["assets"]["linux-x86_64"]["sha256"],
                          "1755e4242ade71a077438723689f404079592ec7764a3a0572f98fef94ebcbf3")
         self.assertEqual(provision.image_ref("mobsf", LOCK),
@@ -1369,7 +1371,7 @@ class LockEntries(unittest.TestCase):
                 provision.load_lock(path)
 
     def test_python_requirement_sets_of_the_mobile_tools_are_hash_pinned(self):
-        for name, head in (("mobsfscan", "mobsfscan==1.2.0"), ("mitmproxy", "mitmproxy==12.3.1")):
+        for name, head in (("mobsfscan", "mobsfscan==1.2.0"), ("mitmproxy", "mitmproxy==12.3.2")):
             text = (provision.ASSETS / "pypi" / (name + ".txt")).read_text()
             self.assertIn(head, text)
             self.assertEqual(LOCK["tools"][name]["requirements"], "assets/pypi/%s.txt" % name)
@@ -1378,7 +1380,7 @@ class LockEntries(unittest.TestCase):
             for block in blocks:
                 self.assertIn("--hash=sha256:", block, block.split(" ", 1)[0])
         self.assertIn("64dfc32a3774e5ceb9953f2f2c1258e75b60767e8368f9f1cc8afdf91d43af68", (provision.ASSETS / "pypi/mobsfscan.txt").read_text())
-        self.assertIn("87afb808ac8d55383dbe6aa30eadeb0fedaeffd26210e7e23c25c9cd43bdb36a", (provision.ASSETS / "pypi/mitmproxy.txt").read_text())
+        self.assertIn("96b1f0e549b3a27b16256c47a2c6ffb9f016912f15ebbe1170c373a0fa967291", (provision.ASSETS / "pypi/mitmproxy.txt").read_text())
 
     def test_entry_caps_are_bounded_by_the_ceilings(self):
         for tool, key, value, good in (("maestro", "max_download_bytes", 2 * 1024 ** 3 + 1, 2 * 1024 ** 3),
@@ -2205,7 +2207,7 @@ class PypiVenvFallback(unittest.TestCase):
             calls.append((list(argv), dict(env or {})))
             if argv[1:] == ["--version"]:
                 return 0, uv_says, ""
-            return 0, "12.3.1\n", ""
+            return 0, "12.3.2\n", ""
         return runner
 
     def installed_argv(self, with_uv, uv_says="uv 0.9.11 (0123456789 2026-11-01)\n", python="3.12"):
@@ -2257,7 +2259,7 @@ class PypiVenvFallback(unittest.TestCase):
             if "venv" in argv and "-m" in argv:
                 Path(argv[-1]).mkdir(parents=True)
             if argv[-2:-1] == ["-c"]:
-                return 0, "12.3.1\n", ""
+                return 0, "12.3.2\n", ""
             return 0, "", ""
         with mock.patch.object(provision, "RUNNER", runner), mock.patch.object(provision, "running_python", lambda: "3.12"):
             self.assertEqual(provision.main(["install", "--tool", "mitmproxy", "--yes"], environ=self.no_uv), 0)
@@ -2273,7 +2275,7 @@ class PypiVenvFallback(unittest.TestCase):
             self.assertEqual(env["XDG_CACHE_HOME"], str(cache / "xdg"))
             self.assertEqual(env["DO_NOT_TRACK"], "1")
         marker = json.loads((provision.install_dir("mitmproxy", LOCK, self.no_uv) / ".installed.json").read_text())
-        self.assertEqual((marker["name"], marker["version"]), ("mitmproxy", "12.3.1"))
+        self.assertEqual((marker["name"], marker["version"]), ("mitmproxy", "12.3.2"))
 
     def test_a_python_that_does_not_match_is_a_clear_message_and_runs_nothing(self):
         calls = []
@@ -2462,10 +2464,10 @@ class Plan5Pins(unittest.TestCase):
         self.assertEqual([LOCK["tools"][n]["source"] for n in PLAN5_TOOLS],
                          ["npm"] * 4 + ["git"] * 3 + ["pypi"] * 2 + ["release"])
         self.assertEqual({n: LOCK["tools"][n]["version"] for n in PLAN5_TOOLS},
-                         {"inspector": "2.19.0", "conformance": "0.2.0-alpha.12", "mcp-proxy": "6.11.8", "tma-node": "3.3.0", "bats": "1.14.0", "bats-support": "0.3.0",
-                          "bats-assert": "2.2.4", "telethon": "1.46.0", "hypothesis": "6.173.2", "tui-test": "0.1.1"})
+                         {"inspector": "2.21.0", "conformance": "0.2.0", "mcp-proxy": "6.11.8", "tma-node": "3.3.0", "bats": "1.14.0", "bats-support": "0.3.0",
+                          "bats-assert": "2.2.4", "telethon": "1.46.0", "hypothesis": "6.179.0", "tui-test": "0.1.2"})
         self.assertEqual(LOCK["tools"]["tma-node"]["packages"], {"@tma.js/sdk": "3.3.0", "@tma.js/init-data-node": "2.0.8"})
-        self.assertEqual((LOCK["tools"]["conformance"]["prerelease"], LOCK["tools"]["tui-test"]["prerelease"], LOCK["tools"]["inspector"]["prerelease"]), (True, True, False))
+        self.assertEqual((LOCK["tools"]["conformance"]["prerelease"], LOCK["tools"]["tui-test"]["prerelease"], LOCK["tools"]["inspector"]["prerelease"]), (False, True, False))
 
     def test_each_npm_lockfile_is_the_downloaded_tarballs(self):
         import hashlib
@@ -2547,7 +2549,7 @@ class Plan5Pins(unittest.TestCase):
             self.assertEqual(asset["sha256"], record["sha256"], key)
             self.assertEqual((asset["archive"], asset["path"], record["members"]), ("tar.gz", "tui-test", ["tui-test"]), key)
             self.assertIn("-unknown-linux-musl.tar.gz", asset["url"], key)                                   # the static build runs in a minimal container
-            self.assertTrue(asset["url"].startswith("https://github.com/microsoft/tui-test/releases/download/0.1.1/"), key)
+            self.assertTrue(asset["url"].startswith("https://github.com/microsoft/tui-test/releases/download/0.1.2/"), key)
         self.assertEqual(sorted(entry["assets"]), ["linux-aarch64", "linux-x86_64"])
         self.assertNotIn("bins", entry)                                                                      # a single executable: `release_path` is the binary, as for cats and opengrep
 

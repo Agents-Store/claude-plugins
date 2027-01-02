@@ -2,7 +2,7 @@
   "schema": "deep-qa/tools-lock@1",
   "tools": {
     "web-node": {
-      "version": "1.65.2",
+      "version": "1.66.1",
       "source": "npm",
       "license": "Apache-2.0, MPL-2.0",
       "surfaces": [
@@ -13,14 +13,14 @@
       "upstream": {
         "kind": "npm",
         "id": "@playwright/test",
-        "pinned": "1.65.2"
+        "pinned": "1.66.1"
       },
       "lockfile": "assets/npm/web-node",
       "npm_scripts": false,
       "packages": {
-        "@playwright/test": "1.65.2",
+        "@playwright/test": "1.66.1",
         "@axe-core/playwright": "4.14.1",
-        "@playwright/cli": "0.1.25"
+        "@playwright/cli": "0.1.27"
       },
       "bins": {
         "playwright": "node_modules/.bin/playwright",
@@ -28,7 +28,7 @@
       }
     },
     "playwright-chromium": {
-      "version": "1.65.2",
+      "version": "1.66.1",
       "source": "playwright-browser",
       "license": "Apache-2.0 (browser build: BSD-3-Clause)",
       "surfaces": [
@@ -39,7 +39,7 @@
       "upstream": {
         "kind": "npm",
         "id": "@playwright/test",
-        "pinned": "1.65.2"
+        "pinned": "1.66.1"
       },
       "requires": "web-node",
       "browser": "chromium",
@@ -94,7 +94,7 @@
       }
     },
     "ast-grep": {
-      "version": "0.51.3",
+      "version": "0.51.4",
       "source": "npm",
       "license": "MIT",
       "surfaces": [
@@ -108,12 +108,12 @@
       "upstream": {
         "kind": "npm",
         "id": "@ast-grep/cli",
-        "pinned": "0.51.3"
+        "pinned": "0.51.4"
       },
       "lockfile": "assets/npm/ast-grep",
       "npm_scripts": false,
       "packages": {
-        "@ast-grep/cli": "0.51.3"
+        "@ast-grep/cli": "0.51.4"
       },
       "bins": {
         "ast-grep": {
@@ -146,7 +146,7 @@
       }
     },
     "schemathesis": {
-      "version": "4.34.4",
+      "version": "4.36.5",
       "source": "docker",
       "license": "MIT",
       "surfaces": [
@@ -157,14 +157,14 @@
       "upstream": {
         "kind": "github-release",
         "id": "schemathesis/schemathesis",
-        "pinned": "v4.34.4"
+        "pinned": "v4.36.5"
       },
       "image": "ghcr.io/schemathesis/schemathesis",
-      "tag": "4.34.4",
-      "digest": "sha256:1d25affc81d9ba08d6a6720ec645d6b95722b510d6ca69ff4395ef146d3270fe"
+      "tag": "4.36.5",
+      "digest": "sha256:99257264f68626e01d55a07478fc8a58f4f6a4a09d1899c1ddc5a98fb3239ba4"
     },
     "noir": {
-      "version": "1.5.0",
+      "version": "1.6.0",
       "source": "docker",
       "license": "MIT",
       "surfaces": [
@@ -176,14 +176,14 @@
       "upstream": {
         "kind": "github-release",
         "id": "owasp-noir/noir",
-        "pinned": "v1.5.0"
+        "pinned": "v1.6.0"
       },
       "image": "ghcr.io/owasp-noir/noir",
-      "tag": "1.5.0",
-      "digest": "sha256:f78e6cea67cf71f08ddb13d6faf08e15c86e132eed671b9a7981328ae99fca54"
+      "tag": "1.6.0",
+      "digest": "sha256:98a4d0e90fd424fd8469f9610cbbec4490b683cebaf5d6a978591785892cda29"
     },
     "osv-scanner": {
-      "version": "2.7.1",
+      "version": "2.8.1",
       "source": "docker",
       "license": "Apache-2.0",
       "surfaces": [
@@ -194,14 +194,14 @@
       "upstream": {
         "kind": "github-release",
         "id": "google/osv-scanner",
-        "pinned": "v2.7.1"
+        "pinned": "v2.8.1"
       },
       "image": "ghcr.io/google/osv-scanner",
-      "tag": "v2.7.1",
-      "digest": "sha256:a70ffffc2bfd33482953e5d6b64c6fcdb30239717a07b0f0d3ab2859ce3e4cde"
+      "tag": "v2.8.1",
+      "digest": "sha256:d643fe87a1690564aad3675d994a2b602b03ac8284f54ee832b2222d0c0c2612"
     },
     "syft": {
-      "version": "1.57.2",
+      "version": "1.58.0",
       "source": "docker",
       "license": "Apache-2.0",
       "surfaces": [
@@ -212,11 +212,11 @@
       "upstream": {
         "kind": "github-release",
         "id": "anchore/syft",
-        "pinned": "v1.57.2"
+        "pinned": "v1.58.0"
       },
       "image": "ghcr.io/anchore/syft",
-      "tag": "v1.57.2",
-      "digest": "sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a"
+      "tag": "v1.58.0",
+      "digest": "sha256:1be4f32a53fdf0e20751603b88a26853044648089a017cc5cad7f5778a9fda03"
     },
     "trivy": {
       "version": "0.69.3",
@@ -269,7 +269,7 @@
       "digest": "sha256:f345c1ac502abc51ec334c3d815ad18a79fb1509555fc4496b2cb88e760681b3"
     },
     "trufflehog": {
-      "version": "3.100.1",
+      "version": "3.101.0",
       "source": "docker",
       "license": "AGPL-3.0",
       "surfaces": [
@@ -280,11 +280,11 @@
       "upstream": {
         "kind": "github-release",
         "id": "trufflesecurity/trufflehog",
-        "pinned": "v3.100.1"
+        "pinned": "v3.101.0"
       },
       "image": "ghcr.io/trufflesecurity/trufflehog",
-      "tag": "3.100.1",
-      "digest": "sha256:9c7a8325d43a4af2960d3f21d61a08981d8a1bf0542e007efa2e47097e386452"
+      "tag": "3.101.0",
+      "digest": "sha256:690ced359cf0dbb746e191ec3e418e0624aeb7af919944128137ce5220e0bdbf"
     },
     "hurl": {
       "version": "8.1.0",
@@ -305,7 +305,7 @@
       "digest": "sha256:f8aed33658ba793ed53c5a5b2e57cadd9ec9322c8b56c550652c1f4cbaa241c5"
     },
     "yq": {
-      "version": "4.54.3",
+      "version": "4.55.1",
       "source": "docker",
       "license": "MIT",
       "surfaces": [
@@ -317,11 +317,11 @@
       "upstream": {
         "kind": "github-release",
         "id": "mikefarah/yq",
-        "pinned": "v4.54.3"
+        "pinned": "v4.55.1"
       },
       "image": "mikefarah/yq",
-      "tag": "4.54.3",
-      "digest": "sha256:7834187596ad56fd5a81436114e0b0b9dd54c91bb43946d1f7145b2be5f9c3d2"
+      "tag": "4.55.1",
+      "digest": "sha256:fa87b3ad7c976c0bed64906caf15d7038da29b47d70259a613aa7694de6dc71b"
     },
     "python-slim": {
       "version": "3.12-slim",
@@ -493,7 +493,7 @@
       "home": "/dalfox-home"
     },
     "opengrep": {
-      "version": "2.1.0",
+      "version": "2.2.0",
       "source": "release",
       "license": "LGPL-2.1",
       "surfaces": [
@@ -504,19 +504,19 @@
       "upstream": {
         "kind": "github-release",
         "id": "opengrep/opengrep",
-        "pinned": "v2.1.0"
+        "pinned": "v2.2.0"
       },
       "assets": {
         "linux-x86_64": {
-          "url": "https://github.com/opengrep/opengrep/releases/download/v2.1.0/opengrep_linux_x86",
-          "sha256": "d6a68a84c01a3d8ee933f60847decf1b4d0fd7791a26833b32b95922baf28974",
+          "url": "https://github.com/opengrep/opengrep/releases/download/v2.2.0/opengrep_linux_x86",
+          "sha256": "c5c4eaa125fb86348107e90faedee4fb8dfcd69b02eede3d035a7dd798e73a74",
           "sha256_source": "recorded",
           "archive": null,
           "path": "opengrep"
         },
         "linux-aarch64": {
-          "url": "https://github.com/opengrep/opengrep/releases/download/v2.1.0/opengrep_linux_aarch64",
-          "sha256": "3abfc87d66f208efd143a1b408d489af934cea7d9968ab1f37dca001f9886092",
+          "url": "https://github.com/opengrep/opengrep/releases/download/v2.2.0/opengrep_linux_aarch64",
+          "sha256": "135a399a546e555f386dec49fd66ccd4a569245d0e304b0109974c98d97470ca",
           "sha256_source": "recorded",
           "archive": null,
           "path": "opengrep"
@@ -524,7 +524,7 @@
       }
     },
     "cats": {
-      "version": "15.6.0",
+      "version": "16.0.1",
       "source": "release",
       "license": "Apache-2.0",
       "surfaces": [
@@ -535,19 +535,19 @@
       "upstream": {
         "kind": "github-release",
         "id": "Endava/cats",
-        "pinned": "cats-15.6.0"
+        "pinned": "cats-16.0.1"
       },
       "assets": {
         "linux-x86_64": {
-          "url": "https://github.com/Endava/cats/releases/download/cats-15.6.0/cats_linux_amd64_15.6.0.tar.gz",
-          "sha256": "d7a84f716cabd74a3137cc35a8a236f0be1a8679f13fc43d530561a3b118b30c",
+          "url": "https://github.com/Endava/cats/releases/download/cats-16.0.1/cats_linux_amd64_16.0.1.tar.gz",
+          "sha256": "f4b367f9f2bcf82640e7314e5be29e977d3c3c2d32b73e11b322c28ed773d923",
           "sha256_source": "recorded",
           "archive": "tar.gz",
           "path": "cats"
         },
         "linux-aarch64": {
-          "url": "https://github.com/Endava/cats/releases/download/cats-15.6.0/cats_linux_arm64_15.6.0.tar.gz",
-          "sha256": "14b7fe72cf49f8f5aeff9d954036cfc8742e74815d536f501f7497335ca998d5",
+          "url": "https://github.com/Endava/cats/releases/download/cats-16.0.1/cats_linux_arm64_16.0.1.tar.gz",
+          "sha256": "50746e380ab90f300c0b52f4483516d3d472db5887e532a383a00b3939a47a6a",
           "sha256_source": "recorded",
           "archive": "tar.gz",
           "path": "cats"
@@ -826,7 +826,7 @@
       "note": "Node 24 LTS for the Expo build of a demo app; Appium's drivers need 22.22.2, 24.15.0 or newer. The checksums are from SHASUMS256.txt of v24.24.0 (2026-12-07); the linux-x64 one was recomputed from the download."
     },
     "maestro": {
-      "version": "2.13.0",
+      "version": "2.14.0",
       "source": "release",
       "license": "Apache-2.0",
       "surfaces": [
@@ -838,7 +838,7 @@
       "upstream": {
         "kind": "github-release",
         "id": "mobile-dev-inc/maestro",
-        "pinned": "cli-2.13.0"
+        "pinned": "cli-2.14.0"
       },
       "extract": true,
       "max_download_bytes": 419430400,
@@ -847,22 +847,22 @@
       },
       "assets": {
         "linux-x86_64": {
-          "url": "https://github.com/mobile-dev-inc/maestro/releases/download/cli-2.13.0/maestro.zip",
-          "sha256": "ccc536679ed35e3a84b7e9e5c364f2371204c291fb331fec8c00e3e496dda5ff",
+          "url": "https://github.com/mobile-dev-inc/maestro/releases/download/cli-2.14.0/maestro.zip",
+          "sha256": "8ec4d45b57d8fe1cabac5063fba93fe8badd1b0768a01918be2c192b28b96500",
           "sha256_source": "recorded",
           "archive": "zip",
           "path": "maestro"
         },
         "linux-aarch64": {
-          "url": "https://github.com/mobile-dev-inc/maestro/releases/download/cli-2.13.0/maestro.zip",
-          "sha256": "ccc536679ed35e3a84b7e9e5c364f2371204c291fb331fec8c00e3e496dda5ff",
+          "url": "https://github.com/mobile-dev-inc/maestro/releases/download/cli-2.14.0/maestro.zip",
+          "sha256": "8ec4d45b57d8fe1cabac5063fba93fe8badd1b0768a01918be2c192b28b96500",
           "sha256_source": "recorded",
           "archive": "zip",
           "path": "maestro"
         },
         "darwin-arm64": {
-          "url": "https://github.com/mobile-dev-inc/maestro/releases/download/cli-2.13.0/maestro.zip",
-          "sha256": "ccc536679ed35e3a84b7e9e5c364f2371204c291fb331fec8c00e3e496dda5ff",
+          "url": "https://github.com/mobile-dev-inc/maestro/releases/download/cli-2.14.0/maestro.zip",
+          "sha256": "8ec4d45b57d8fe1cabac5063fba93fe8badd1b0768a01918be2c192b28b96500",
           "sha256_source": "recorded",
           "archive": "zip",
           "path": "maestro"
@@ -970,7 +970,7 @@
       "note": "The multi-arch index of v4.7.1, read from the registry with docker buildx imagetools inspect on 2026-12-10; `latest` is another digest. GPL-3.0: runs only as this container, offline, never in the tree. The image was not pulled by this task."
     },
     "mitmproxy": {
-      "version": "12.3.1",
+      "version": "12.3.2",
       "source": "pypi",
       "license": "MIT",
       "surfaces": [
@@ -982,7 +982,7 @@
       "upstream": {
         "kind": "pypi",
         "id": "mitmproxy",
-        "pinned": "12.3.1"
+        "pinned": "12.3.2"
       },
       "package": "mitmproxy",
       "python": "3.12",
@@ -1082,7 +1082,7 @@
       "note": "Yarn classic (the 1.x line, `# yarn lockfile v1`) for an app that commits a yarn.lock of that version. Yarn Berry (2 and later, a `__metadata:` header) is not pinned and is refused. It installs from a committed lockfile with --ignore-scripts; nothing is fetched at build time."
     },
     "inspector": {
-      "version": "2.19.0",
+      "version": "2.21.0",
       "source": "npm",
       "license": "Apache-2.0, MIT",
       "surfaces": [
@@ -1093,7 +1093,7 @@
       "upstream": {
         "kind": "npm",
         "id": "@modelcontextprotocol/inspector",
-        "pinned": "2.19.0"
+        "pinned": "2.21.0"
       },
       "requires": [
         "node"
@@ -1101,7 +1101,7 @@
       "lockfile": "assets/npm/inspector",
       "npm_scripts": false,
       "packages": {
-        "@modelcontextprotocol/inspector": "2.19.0"
+        "@modelcontextprotocol/inspector": "2.21.0"
       },
       "bins": {
         "inspector": "node_modules/.bin/inspector",
@@ -1111,18 +1111,18 @@
       "note": "The MCP Inspector v2 (the `latest` tag is v2 today, `v1-latest` is the old line: never install by tag). The bins are the package's own `bin` map; the plugin uses `inspector --cli` only, and `mcpdo` is a daemon it never starts. It runs under the pinned node in a debian-slim container. Installed with --ignore-scripts: the package's postinstall (`scripts/install-clients.mjs`, read from the tarball) installs the dependencies of each client folder of a source checkout and does nothing when the package sits under node_modules."
     },
     "conformance": {
-      "version": "0.2.0-alpha.12",
+      "version": "0.2.0",
       "source": "npm",
       "license": "Apache-2.0, MIT",
       "surfaces": [
         "mcp"
       ],
       "class": "active-scan",
-      "prerelease": true,
+      "prerelease": false,
       "upstream": {
         "kind": "npm",
         "id": "@modelcontextprotocol/conformance",
-        "pinned": "0.2.0-alpha.12"
+        "pinned": "0.2.0"
       },
       "requires": [
         "node"
@@ -1130,12 +1130,12 @@
       "lockfile": "assets/npm/conformance",
       "npm_scripts": false,
       "packages": {
-        "@modelcontextprotocol/conformance": "0.2.0-alpha.12"
+        "@modelcontextprotocol/conformance": "0.2.0"
       },
       "bins": {
         "conformance": "node_modules/.bin/conformance"
       },
-      "note": "The MCP conformance suite, an alpha line (the `latest` tag is 0.1.16, which lacks the 2026-07-28 scenarios: never install by tag). It sends active test traffic to the server, so its class is active-scan. Runs under the pinned node in a debian-slim container."
+      "note": "The MCP conformance suite (0.2.0 is the first stable release with the 2026-07-28 scenarios; still pinned by exact version, never by tag). It sends active test traffic to the server, so its class is active-scan. Runs under the pinned node in a debian-slim container."
     },
     "mcp-proxy": {
       "version": "6.11.8",
@@ -1194,7 +1194,7 @@
       "note": "Libraries, not tools: `mockTelegramEnv` (from @tma.js/bridge, a dependency of @tma.js/sdk) for a Mini App test and `sign` and `isValid` of @tma.js/init-data-node for initData with a fake bot token. Neither package has a bin. They are required by the Playwright script of the Mini App layer under the pinned node. `files` pins the one file that `tg_miniapp.py write-project --sdk` injects into the page under test (the browser build of the SDK, from the @tma.js/sdk 3.3.0 tarball whose integrity is in the lockfile): it is read below the install folder and refused when its size or sha256 differ."
     },
     "tui-test": {
-      "version": "0.1.1",
+      "version": "0.1.2",
       "source": "release",
       "license": "MIT",
       "surfaces": [
@@ -1205,19 +1205,19 @@
       "upstream": {
         "kind": "github-release",
         "id": "microsoft/tui-test",
-        "pinned": "0.1.1"
+        "pinned": "0.1.2"
       },
       "assets": {
         "linux-x86_64": {
-          "url": "https://github.com/microsoft/tui-test/releases/download/0.1.1/tui-test-x86_64-unknown-linux-musl.tar.gz",
-          "sha256": "7bc4b706abac448b0f7043c93ed66e39c40444da395564d80ac7c0462d377795",
+          "url": "https://github.com/microsoft/tui-test/releases/download/0.1.2/tui-test-x86_64-unknown-linux-musl.tar.gz",
+          "sha256": "ac66b85c4abccb520be37b80de03d36b8831021f2c4c54bb56baf0a9858daae8",
           "sha256_source": "recorded",
           "archive": "tar.gz",
           "path": "tui-test"
         },
         "linux-aarch64": {
-          "url": "https://github.com/microsoft/tui-test/releases/download/0.1.1/tui-test-aarch64-unknown-linux-musl.tar.gz",
-          "sha256": "f041c826ebf23762613fec969611eb071f7b96bbe65bb2e2404d74445eae9bee",
+          "url": "https://github.com/microsoft/tui-test/releases/download/0.1.2/tui-test-aarch64-unknown-linux-musl.tar.gz",
+          "sha256": "13e43616416f51fe262d32b22aa6878bfb9c434b8f9a42c6cdb0059f38205e5e",
           "sha256_source": "recorded",
           "archive": "tar.gz",
           "path": "tui-test"
@@ -1312,7 +1312,7 @@
       "note": "The MTProto user-account client of the Telegram test layer. Unpacked into a site folder that the python-slim container mounts read-only and puts on PYTHONPATH (no virtual environment). Its requirements are telethon, rsa, pyasn1 and python-socks (the SOCKS library it imports, read from the sdist; PySocks is its unpinned fallback). pyaes, which it imports unconditionally, is published as a source archive only: it is pinned by sha256 and copied, never built. Upstream: the GitHub repository is archived and development moved to Codeberg; PyPI is what the refresh watches."
     },
     "hypothesis": {
-      "version": "6.173.2",
+      "version": "6.179.0",
       "source": "pypi",
       "license": "MPL-2.0",
       "surfaces": [
@@ -1323,7 +1323,7 @@
       "upstream": {
         "kind": "pypi",
         "id": "hypothesis",
-        "pinned": "6.173.2"
+        "pinned": "6.179.0"
       },
       "package": "hypothesis",
       "python": "3.12",

@@ -202,7 +202,7 @@ def _origin_text(scheme: str, host: str, port: Any) -> str:
 
 
 def cli_config(policy: Mapping[str, Any], *, executable_path: Optional[str] = None) -> dict:
-    """The playwright-cli config for `policy`. Keys checked against the @playwright/cli 0.1.25 README and its
+    """The playwright-cli config for `policy`. Keys checked against the @playwright/cli 0.1.27 README and its
     config schema: browser.{browserName,isolated,launchOptions,contextOptions}, network.allowedOrigins."""
     launch: Dict[str, Any] = {"headless": True, "args": ["--host-resolver-rules=" + policy["host_resolver_rules"]]}
     if executable_path:

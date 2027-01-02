@@ -1062,7 +1062,7 @@ class Conformance(Base):
         summary = self.last_json()
         self.assertEqual(summary["exit"], 1)
         self.assertEqual((summary["scored_failures"], summary["informational_failures"], summary["harness_errors"]), (1, 4, 0))
-        self.assertIn("exit is the suite's own code (1 = some check failed); only scored_failures can become candidates", summary["note"])
+        self.assertIn("exit is the suite's own code (1 = a scenario the requirement set scores failed); only scored_failures can become candidates", summary["note"])
         self.assertEqual(summary["results"], 7)                                                                                                    # the existing fields are as they were
         self.assertEqual(summary["requirements"], "2026-07-28")
         # an http server is not bridged: the elicitation scenario is no longer set aside by the bridge (it is bound to the suite's reference server), and the numbers are the importer's

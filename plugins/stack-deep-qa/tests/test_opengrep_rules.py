@@ -10,7 +10,7 @@ import provision
 RULES = sorted((SECQA.parent / "assets/opengrep").glob("*.json"))
 SAMPLES = PLUGIN / "tests/fixtures/opengrep"
 
-# The rule syntax of Opengrep 2.1.0, read at the tag: the keys of a rule and its severities are parsed in
+# The rule syntax of Opengrep 2.2.0, read at the tag: the keys of a rule and its severities are parsed in
 # src/parsing/Parse_rule.ml (parse_severity, the "id", "languages", "message", "severity" and "metadata" keys), the
 # pattern operators in src/parsing/Parse_rule_formula.ml (the cases "pattern", "patterns", "pattern-either",
 # "pattern-not", "pattern-inside", "pattern-not-inside", "pattern-regex", "metavariable-regex"), the language names in

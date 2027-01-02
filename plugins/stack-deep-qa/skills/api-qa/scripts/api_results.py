@@ -793,9 +793,14 @@ def _grouped_severity(statuses: "set[Optional[int]]") -> str:
 
 # ---------------------------------------------------------------- CATS
 
-def _cats_security(fuzzer: str) -> Tuple[str, str, Optional[str]]:
-    """`(kind, severity, cwe)` of an error of this fuzzer."""
-    if "BypassAuthentication" in fuzzer:
+# `resultReason` of a confirmed access-control bypass (CATS 16.0.1, `model/CatsResultFactory.java`). The fuzzers that find
+# one also report plain 5xx errors under the same name, so the reason decides, not the fuzzer.
+CATS_AUTH_REASONS = ("HEAD bypassed GET authentication", "Path normalization ACL bypass", "Protected endpoint accessible anonymously")
+
+
+def _cats_security(fuzzer: str, reason: str = "") -> Tuple[str, str, Optional[str]]:
+    """`(kind, severity, cwe)` of an error of this fuzzer with this reason."""
+    if "BypassAuthentication" in fuzzer or reason in CATS_AUTH_REASONS:
         return "security", "high", "CWE-287"
     if "SecurityHeaders" in fuzzer:
         return "security", "low", "CWE-693"
@@ -822,7 +827,7 @@ def _cats_case(builder: _Builder, document: Dict[str, Any]) -> bool:
     if route is None:
         return False
     code = _status(response.get("responseCode"))
-    kind, severity, cwe = _cats_security(fuzzer) if result == "error" else ("observation", "info", None)
+    kind, severity, cwe = _cats_security(fuzzer, _str(document.get("resultReason"))) if result == "error" else ("observation", "info", None)
     reason, details = _clip(document.get("resultReason"), 120), _clip(document.get("resultDetails"))
     proof = None
     if kind == "security":

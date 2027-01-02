@@ -28,48 +28,48 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/provision.py" which --tool web-node --bin p
 
 | Tool | Source | Pin | Licence | Used for |
 |---|---|---|---|---|
-| `web-node` | npm lockfile | Playwright Test 1.65.2, axe-core Playwright 4.14.1, Playwright CLI 0.1.25 (pre-release) | Apache-2.0, MPL-2.0 | browser exploration, specs, accessibility checks |
-| `playwright-chromium` | Playwright | the Chromium build of Playwright 1.65.2 | Apache-2.0 | the browser itself; needs `web-node` |
-| `ast-grep` | npm lockfile | 0.51.3 | MIT | structural code search for the app model; runs in `debian-slim`, never on the host |
+| `web-node` | npm lockfile | Playwright Test 1.66.1, axe-core Playwright 4.14.1, Playwright CLI 0.1.27 (pre-release) | Apache-2.0, MPL-2.0 | browser exploration, specs, accessibility checks |
+| `playwright-chromium` | Playwright | the Chromium build of Playwright 1.66.1 | Apache-2.0 | the browser itself; needs `web-node` |
+| `ast-grep` | npm lockfile | 0.51.4 | MIT | structural code search for the app model; runs in `debian-slim`, never on the host |
 | `mitmproxy2swagger` | uv, hashed requirements | 0.15.0 on Python 3.12 | MIT | an OpenAPI draft from a HAR capture; installed with the rest by prepare for the android and ios surfaces |
-| `schemathesis` | image digest | 4.34.4 | MIT | property-based API testing, class `active-scan` |
-| `noir` | image digest | 1.5.0 | MIT | endpoint discovery from source |
-| `osv-scanner` | image digest | 2.7.1 | Apache-2.0 | known-vulnerable dependencies |
-| `syft` | image digest | 1.57.2 | Apache-2.0 | software bill of materials |
+| `schemathesis` | image digest | 4.36.5 | MIT | property-based API testing, class `active-scan` |
+| `noir` | image digest | 1.6.0 | MIT | endpoint discovery from source |
+| `osv-scanner` | image digest | 2.8.1 | Apache-2.0 | known-vulnerable dependencies |
+| `syft` | image digest | 1.58.0 | Apache-2.0 | software bill of materials |
 | `trivy` | image digest | 0.69.3 | Apache-2.0 | dependency, image and configuration scan |
 | `zizmor` | image digest | 1.33.1 | MIT | GitHub Actions workflow audit |
-| `betterleaks` | image digest | 1.10.1 | MIT | secrets in the working tree and history |
-| `trufflehog` | image digest | 3.100.1 | AGPL-3.0 | secrets in a source tree |
+| `betterleaks` | image digest | 1.10.1 | MIT | secrets in the working tree (not the git history) |
+| `trufflehog` | image digest | 3.101.0 | AGPL-3.0 | secrets in a source tree |
 | `hurl` | image digest | 8.1.0 | Apache-2.0 | scripted HTTP checks |
-| `yq` | image digest | 4.54.3 | MIT | reading and writing YAML |
+| `yq` | image digest | 4.55.1 | MIT | reading and writing YAML |
 | `python-slim` | image digest | `python:3.12-slim` | PSF-2.0 | runs the loopback forwarder |
 | `debian-slim` | image digest | `debian:trixie-slim` | mixed, DFSG-free | runs release binaries and ast-grep |
 | `squid` | image digest | image tag `ubuntu/squid:7.2-26.04` (the binary inside reports Squid 7.7) | GPL-2.0-or-later | the per-run egress allow-list proxy |
-| `opengrep` | release binary, sha256 | 2.1.0 | LGPL-2.1 | static rules |
-| `cats` | release archive, sha256 | 15.6.0 | Apache-2.0 | API fuzzing, class `active-scan`; its binary needs a CPU with AVX2, BMI1, BMI2 and FMA; `doctor.py` reads the flags (the cpu_features row). On a machine without them it dies at start; use Schemathesis there |
+| `opengrep` | release binary, sha256 | 2.2.0 | LGPL-2.1 | static rules |
+| `cats` | release archive, sha256 | 16.0.1 | Apache-2.0 | API fuzzing, class `active-scan`; its binary needs a CPU with AVX2, BMI1, BMI2 and FMA; `doctor.py` reads the flags (the cpu_features row). On a machine without them it dies at start; use Schemathesis there |
 | `android-sdk` | six Google zips, sha256 and sha1 | api35: cmdline-tools 24.0, platform-tools 37.0.3, emulator 37.3.10, platform 35 r02, build-tools 36.0.0, image android-35 `google_apis` x86_64 r09 | Android SDK License Agreement | the Android SDK folder (`ANDROID_HOME`); Linux x86_64 only |
 | `android-image-34` | one Google zip, sha256 and sha1 | image android-34 `google_apis` x86_64 r14 | Android SDK License Agreement | the fallback image; unpacked into the folder of `android-sdk`, which must be installed first |
 | `android-build` | four Google zips, sha256 and sha1 | platform 37.0, build-tools 37.0.0, NDK 27.1.12297006, CMake 3.22.1 | Android SDK License Agreement | the parts of a current Expo or React Native build; installed on demand by `build_app.py --install-sdk-parts`, never by `lease.py prepare`; the platform, the build-tools, the NDK and CMake get a `package.xml` written by the plugin (the platform's `source.properties` says `ApiLevel=37.0`, which the repository loader cannot read); the NDK's lock entry says `"links": "inside"` (its zip holds 35 relative links, made with the check of a tar link) and its names are compared exactly (two headers differ in case alone) |
 | `temurin-jdk` | release archive per platform, sha256 | 17.0.21.1_2 | GPL-2.0 with Classpath Exception | `JAVA_HOME` for Maestro, jadx and Gradle |
 | `node` | release archive per platform, sha256 | 24.24.0 (LTS) | MIT | Node for the Expo build of a demo app |
-| `maestro` | release zip, sha256 | 2.13.0 | Apache-2.0 | mobile UI flows, class `mutate` |
+| `maestro` | release zip, sha256 | 2.14.0 | Apache-2.0 | mobile UI flows, class `mutate` |
 | `jadx` | release zip, sha256 | 1.5.7 | Apache-2.0 | decompiling an APK |
 | `mobsfscan` | uv or venv, hashed requirements | 1.2.0 on Python 3.12 | LGPL-3.0 | mobile source scan (runs Semgrep, which must be first on `PATH`) |
 | `mobsf` | image digest | 4.7.1 | GPL-3.0 | mobile static analysis, offline; 6 GB and 2 CPUs |
-| `mitmproxy` | uv or venv, hashed requirements | 12.3.1 on Python 3.12 | MIT | capturing an app's traffic, class `observe` |
+| `mitmproxy` | uv or venv, hashed requirements | 12.3.2 on Python 3.12 | MIT | capturing an app's traffic, class `observe` |
 | `pnpm-10` | npm lockfile, `--ignore-scripts` | 10.34.10 (the newest 10.x: plain JavaScript, no dependencies, no install script) | MIT | the package manager of an app that commits a `pnpm-lock.yaml` and names pnpm 10 in `packageManager`; `build_app.py` runs `pnpm install --frozen-lockfile --ignore-scripts` with it and never makes a lockfile. The lock entry's `reads` names the `lockfileVersion` values this version reads (`9.0`), and `node_min` the minimum Node its version declares (`18.12` for 10, `22.13` for 11, as in the registry's `engines.node`); another lockfile version is refused before any install, and `build_app.py` does not choose a pin the Node in use is too old for. One pnpm is pinned per supported major, because a frozen install with another major can stop on a lockfile settings mismatch. Installed on a build lease and a Mac with the other `android` and `ios` tools |
 | `pnpm-11` | npm lockfile, `--ignore-scripts` | 11.29.1 (the 11 line: plain JavaScript; the newest line is a native build whose npm package links its binary in an install script) | MIT | the same for a project that names pnpm 11, and the fallback (the newest pin whose `reads` covers the lockfile) for a project that names another major or none. There is no unversioned `pnpm` tool name: `provision.py install --tool pnpm-11` |
 | `yarn` | npm lockfile, `--ignore-scripts` | 1.22.22 (yarn classic) | BSD-2-Clause | the package manager of an app that commits a `yarn.lock` of version 1 (`# yarn lockfile v1`); yarn Berry (a `__metadata:` header) is refused. Same install rules and surfaces as `pnpm-10` and `pnpm-11` |
-| `inspector` | npm lockfile, `--ignore-scripts` | 2.19.0 (never the `latest` tag) | Apache-2.0, MIT | the MCP Inspector in `--cli` mode; runs in `debian-slim` under the pinned `node`; class `observe` for the list methods, `mutate` for a call |
-| `conformance` | npm lockfile, `--ignore-scripts` | 0.2.0-alpha.12 (an alpha; the `latest` tag is an older line) | Apache-2.0, MIT | the MCP conformance suite, class `active-scan`; same container as the Inspector |
+| `inspector` | npm lockfile, `--ignore-scripts` | 2.21.0 (never the `latest` tag) | Apache-2.0, MIT | the MCP Inspector in `--cli` mode; runs in `debian-slim` under the pinned `node`; class `observe` for the list methods, `mutate` for a call |
+| `conformance` | npm lockfile, `--ignore-scripts` | 0.2.0 (stable; pinned by version, never by tag) | Apache-2.0, MIT | the MCP conformance suite, class `active-scan`; same container as the Inspector |
 | `mcp-proxy` | npm lockfile, `--ignore-scripts` | 6.11.8 | MIT | the stdio-to-HTTP bridge on the loopback address, class `mutate` |
 | `tma-node` | npm lockfile, `--ignore-scripts` | `@tma.js/sdk` 3.3.0, `@tma.js/init-data-node` 2.0.8 | MIT | `mockTelegramEnv` and initData signing for the Mini App layer; libraries with no bin |
-| `tui-test` | release archive, sha256 | 0.1.1 (the static musl build; one executable named `tui-test`) | MIT | a terminal program in a pseudo-terminal: screen, clipboard and title; class `observe`, never a tape |
+| `tui-test` | release archive, sha256 | 0.1.2 (the static musl build; one executable named `tui-test`) | MIT | a terminal program in a pseudo-terminal: screen, clipboard and title; class `observe`, never a tape |
 | `bats` | git, one commit | v1.14.0 at `eb7f42f8d608ac693d7a4b67474f6714ea68cfc5` | MIT | the Bash test runner for the CLI regression tests; class `mutate` |
 | `bats-support` | git, one commit | v0.3.0 at `24a72e14349690bcbf7c151b9d2d1cdd32d36eb1` | 0BSD | the helper library of `bats-assert` |
 | `bats-assert` | git, one commit | v2.2.4 at `f1e9280eaae8f86cbe278a687e6ba755bc802c1a` | CC0-1.0 | the assertions of the generated bats tests |
 | `telethon` | pip `--target`, hashed wheels, plus one unpacked source archive | 1.46.0 for the container's Python 3.12 | MIT | the MTProto user-account client of the Telegram test layer; a folder a container mounts read-only |
-| `hypothesis` | pip `--target`, hashed wheels | 6.173.2 for the container's Python 3.12 | MPL-2.0 | property-based argument generation for the CLI fuzz layer; only in a container |
+| `hypothesis` | pip `--target`, hashed wheels | 6.179.0 for the container's Python 3.12 | MPL-2.0 | property-based argument generation for the CLI fuzz layer; only in a container |
 
 AGPL, GPL and LGPL tools (TruffleHog, Opengrep and Squid) run only as downloaded processes or images; Squid only as an image. Nothing of theirs is
 committed to the plugin, and the committed asset folders hold lockfiles and requirements files only. MobSF (GPL-3.0) is
@@ -90,7 +90,7 @@ an image only; mobsfscan (LGPL-3.0) is a hash-pinned package of a virtual enviro
   no unpinned build requirement is fetched) and read no configuration of the user (`uv --no-config`, `pip --isolated`). The requirement
   sets of the mobile tools come from `uv pip compile --python-version 3.12 --generate-hashes --universal --no-header`; on 2026-12-11
   all three sets (`mobsfscan`, `mitmproxy`, `mitmproxy2swagger`) installed with exactly these flags with uv, and the two mobile sets with pip too, into a scratch
-  environment on Linux x86_64, so every pinned package has a wheel there.
+  environment on Linux x86_64, so every pinned package has a wheel there. On 2026-12-26 the recompiled `mitmproxy` and `mitmproxy2swagger` sets installed with uv the same way.
 - Git (`"source": "git"`; `bats`, `bats-support`, `bats-assert`): `git init --template=` into the install folder, `git fetch --depth 1 <repo> <commit>` of the 40-hex
   commit the entry names (a tag or a branch moves; the lock refuses anything but a commit), `git checkout --detach FETCH_HEAD`, then `git rev-parse HEAD` must equal the commit (exit 5 and the folder removed
   otherwise). No script of the repository runs: the commands are git's own, with an empty hooks path and template, `core.symlinks=false` (a link in the tree is written as a small file; a tree that still holds a link
@@ -191,19 +191,20 @@ there would hide, so the proxy starts from the Squid binary directly (`--entrypo
   digest was not touched. 0.69.3 is the last clean release and the owner chose it; it is pinned by index digest, and
   no 0.69.4, 0.69.5 or 0.69.6 may ever be written into the lock. The digest was read from GHCR, Docker Hub and ECR
   Public in December 2026 and the three agree. The advisory publishes no digest to compare with.
-- Betterleaks stays on 1.x. The 2.0 line exists only as release candidates; 1.10.1 is the newest stable release.
+- Betterleaks stays on 1.x (1.10.1) although 2.0 is stable: 2.x removes the `dir` command and the SARIF report this plugin
+  reads (`fs` with a JSON report instead), so moving needs a new report reader and a new secret scrubber, not a new pin.
 - A mutable tag is never used. Every image is `name@sha256:<index digest>`; the `tag` field is a label for people.
   The digest is the multi-platform index digest from `docker buildx imagetools inspect <image>:<tag>`, read without
   pulling, and each listed index offers linux/amd64 and linux/arm64.
-- `yq` was "the latest stable 4.x at build time": 4.54.3, whose tag `4` and tag `4.54.3` resolve to the same digest.
+- `yq` is the latest stable 4.x: 4.55.1, whose tag `4` and tag `4.55.1` resolve to the same digest (read on 2026-12-26).
 - `python-slim` and `debian-slim` are labelled by tag but pinned by digest like the rest; they move only by refresh.
 - Opengrep and CATS publish no checksum file. Each of the four Linux assets was downloaded once, hashed, and recorded
   (`sha256_source: "recorded"`); the hashes equal the digests GitHub shows for the release assets.
 - ast-grep's package has a `postinstall` script, so `npm_scripts` stays `false`. Its executable is the binary inside
   the platform package (`@ast-grep/cli-linux-x64-gnu`, `@ast-grep/cli-linux-arm64-gnu`); the lock's `bins` names the
   path per platform. It runs inside `debian-slim` with no network and is never run on the host.
-- `@playwright/cli` 0.1.25 is a pre-release line (`prerelease: true` on `web-node`); it depends on a Playwright
-  1.66 alpha that npm installs beside the pinned 1.65.2 runner. The lockfile fixes both.
+- `@playwright/cli` 0.1.27 is a pre-release line (`prerelease: true` on `web-node`); it depends on a Playwright
+  1.67 alpha that npm installs beside the pinned 1.66.1 runner. The lockfile fixes both.
 - The install layout is `<tools dir>/<name>/<version>`, so two versions never share a folder.
 - `web-node` records its `packages` map in the lock so the version check needs no extra file.
 

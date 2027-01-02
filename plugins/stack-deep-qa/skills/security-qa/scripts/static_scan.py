@@ -178,7 +178,7 @@ def scanner_argv(name: str, *, root: Path, out: Path, lock: dict, environ: Mappi
     mounts = [Mount(Path(root), "/src", "ro"), Mount(Path(out), "/out", "rw")]
     entrypoint: Optional[str] = None
     if name == "opengrep":
-        # Opengrep 2.1.0 reads a rule file given by name, but `--config <folder>` takes `.yaml` and `.yml` files only
+        # Opengrep 2.2.0 reads a rule file given by name, but `--config <folder>` takes `.yaml` and `.yml` files only
         # (Rule_file.is_valid_rule_filename), so each of our `.json` rules is a `--config` of its own. It has no
         # `--metrics` flag and never contacts a server.
         mounts += [Mount(provision.install_dir("opengrep", lock, environ), "/tools/opengrep", "ro"),

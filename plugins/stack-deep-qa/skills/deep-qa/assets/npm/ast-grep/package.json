@@ -4,6 +4,6 @@
   "private": true,
   "description": "Pinned ast-grep of the deep-qa plugin; installed with npm ci and no install scripts.",
   "dependencies": {
-    "@ast-grep/cli": "0.51.3"
+    "@ast-grep/cli": "0.51.4"
   }
 }

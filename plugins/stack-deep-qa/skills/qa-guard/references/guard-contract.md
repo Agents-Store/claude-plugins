@@ -70,9 +70,9 @@ writes an `action.refused` entry, when:
   words `approve` `grant` or `scope` `confirm` one after the other, in any program (`guard-recursion`): an
   approval or a scope confirmation is given by the human's own call, never from inside a wrapped command;
 - the command is a shell or runs a command string the guard cannot read (`shell-wrapper`);
-- the command is `playwright-cli` with `run-code` or a `--filename` option (`driver-code`): they run a function or a script file in the
-  driver's Node process, where `fetch` and `require` exist, so the browser's route list, WebSocket handler and resolver rule do not
-  govern what they send;
+- the command is `playwright-cli` with `run-code`, a `--filename` option, or `route`'s `--upstream`, `--allow-origin` or `--body-file` (`driver-code`):
+  the first two run a function or a script file in the driver's Node process, the next two make that process fetch the response itself and the last
+  reads a local file into the page. The browser's route list, WebSocket handler and resolver rule govern none of it;
 - the tool needs a higher class than declared (`class-too-low`; the refusal names `required_class`). `adb` is classed by its subcommand
   (`tools.adb_class`), and `observe` is an allow-list of read-only forms: `devices`, `get-state`, `get-serialno`, `version`, `pull`, `logcat` with read flags only
   (`-d -D -g -L -S -B -w -C -s`, `-v -b -t -T -m -e` with a value, `--format= --buffer= --pid= --uid= --tail= --max-count= --regex=`, and filter specs such as `*:S`; `-c`, `-G`, `-f`,
@@ -100,8 +100,8 @@ writes an `action.refused` entry, when:
   (`true;'adb' shell monkey`): the string is cut at white space and at `; | & < > $`, a backtick, `( )`, a backslash and a line break, and every command of it is read (a
   distinctive scanner name anywhere, `adb` by its subcommand, `emulator` at a command position by its options; an ordinary word such as `cats` inside a string stays prose);
 - the MCP, command-line and terminal tools of plan 5 have rows named by the `bin` maps of their pinned packages (`npm view PACKAGE bin`, metadata only): `inspector` and `mcp-inspector`
-  (`@modelcontextprotocol/inspector@2.19.0`, which also ships `mcpdo`, an experimental daemon CLI with no reader: `mutate`), `conformance`
-  (`@modelcontextprotocol/conformance@0.2.0-alpha.12`: `active-scan`), `mcp-proxy` (`mcp-proxy@6.11.8`: `mutate`, it starts a listener), `bats` (`mutate`), `tmux` and `tui-test` (the release
+  (`@modelcontextprotocol/inspector@2.21.0`, which also ships `mcpdo`, an experimental daemon CLI with no reader: `mutate`), `conformance`
+  (`@modelcontextprotocol/conformance@0.2.0`: `active-scan`), `mcp-proxy` (`mcp-proxy@6.11.8`: `mutate`, it starts a listener), `bats` (`mutate`), `tmux` and `tui-test` (the release
   archive's command: the npm package has no `bin`). `inspector`, `tmux` and `tui-test` are `observe` in the table, as `adb` is, and their readers raise the class from the words after the program.
   `tools.inspector_class` reads the Inspector the way its launcher does: the mode flag (`--web`, `--cli`, `--tui`) is read from a contiguous prefix of the arguments only, and the default mode is the web
   interface (a local server and a browser; `parse-launcher-argv.js` of the pinned package, read as text). So a command is `mutate` unless `--cli` is the first word after the program, whatever else it says
@@ -225,7 +225,7 @@ The PreToolUse hook reads command text only; it is a second layer, not a sandbox
 | `class-too-low` | deny | `run`: the tool needs a higher class |
 | `shell-wrapper` | deny | `run`: the command hides what it runs |
 | `guard-recursion` | deny | `run`: the command runs the guard or grants an approval |
-| `driver-code` | deny | `run`: `playwright-cli run-code` or a `--filename` option (Node-side code, outside the browser policy) |
+| `driver-code` | deny | `run`: `playwright-cli run-code`, a `--filename` option, or `--upstream`, `--allow-origin`, `--body-file` (Node-side code, fetch or file read, outside the browser policy) |
 | `argv-out-of-scope` | deny | `run`: a URL or IP in the command is not allowed |
 | `rate-limited` | deny | `run`: no token within the wait limit |
 

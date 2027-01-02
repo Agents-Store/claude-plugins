@@ -560,13 +560,16 @@ class CatsAndHurl(Base):
         doc = json.loads((FIX / "cats/Test12.json").read_text())
         bypass = dict(doc, fuzzer="BypassAuthenticationFuzzer", testId="Test 20")
         warn = dict(doc, result="warn", fuzzer="NullValuesInFieldsFuzzer", testId="Test 21")
+        anonymous = dict(doc, fuzzer="AccessPolicyFuzzer", testId="Test 22", resultReason="Protected endpoint accessible anonymously")
         d = self.folder({"Test12.json": json.dumps(doc), "Test20.json": json.dumps(bypass),
-                         "Test21.json": json.dumps(warn)}, tool="cats")
+                         "Test21.json": json.dumps(warn), "Test22.json": json.dumps(anonymous)}, tool="cats")
         got = {c["rule_id"]: c for c in api_results.candidates("cats", d, run_dir=self.run_dir)["candidates"]}
         self.assertEqual((got["CheckSecurityHeadersFuzzer"]["kind"], got["CheckSecurityHeadersFuzzer"]["cwe"]),
                          ("security", "CWE-693"))
         self.assertEqual((got["BypassAuthenticationFuzzer"]["cwe"], got["BypassAuthenticationFuzzer"]["severity"]),
                          ("CWE-287", "high"))
+        self.assertEqual((got["AccessPolicyFuzzer"]["kind"], got["AccessPolicyFuzzer"]["cwe"], got["AccessPolicyFuzzer"]["severity"]),
+                         ("security", "CWE-287", "high"))
         self.assertEqual((got["NullValuesInFieldsFuzzer"]["kind"], got["NullValuesInFieldsFuzzer"]["severity"]),
                          ("observation", "info"))
         self.assertNotIn("evidence", got["NullValuesInFieldsFuzzer"])

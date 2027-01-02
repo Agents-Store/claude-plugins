@@ -185,7 +185,7 @@ Settled on seeded pairs (an argparse pair with argcomplete 3.9.1, a Go 1.27.4 Co
 
 - argcomplete needs no `PYTHON_ARGCOMPLETE_OK` marker for a direct probe; Cobra's `__complete` answers `value<TAB>description` lines and `:4`; the whole Cobra tree came from the probe in the runner.
 - argparse help with `add_subparsers(metavar=...)` and a Cobra `Use: "greet NAME"` were read wrongly until the live run, and are fixed; the ast-grep rules for argparse and Cobra found every declared flag.
-- tui-test 0.1.1 (a static binary) runs offline: `run` spawns a daemon and returns, the exit code is `exited` of `state`, and a value that starts with `-` goes after `--` and after every flag. tmux 3.5a captures a crash
+- tui-test (a static binary; behaviour checked live on 0.1.1, pinned at 0.1.2) runs offline: `run` spawns a daemon and returns, the exit code is `exited` of `state`, and a value that starts with `-` goes after `--` and after every flag. tmux 3.5a captures a crash
   trace only with `-S -20` and the pane's status read first.
 - bats-core 1.14.0 with bats-support and bats-assert ran four generated files (three runs, one terminal session) and all four passed. A Go crash is confirmed only after the replay's `[recovered, repanicked]` suffix is cut.
 

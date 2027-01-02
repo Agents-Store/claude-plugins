@@ -22,7 +22,7 @@ mounts the folder read-only at `/rules` and passes each file with `--config` (a 
 
 ## Syntax
 
-The rules use only what Opengrep 2.1.0 documents in its rule parser: the rule keys `id`, `languages`, `message`,
+The rules use only what Opengrep 2.2.0 documents in its rule parser: the rule keys `id`, `languages`, `message`,
 `severity` (`ERROR`, `WARNING`, `INFO`), `metadata`, and the operators `pattern`, `patterns`, `pattern-either`,
 `pattern-not`, `pattern-inside`, `pattern-not-inside`, `pattern-regex`, `metavariable-regex` (sources:
 `src/parsing/Parse_rule.ml`, `src/parsing/Parse_rule_formula.ml`, `src/rule/Lang.ml`). `tests/test_opengrep_rules.py` checks

@@ -43,7 +43,7 @@ import state  # noqa: E402
 import termtext  # noqa: E402
 from findings import Exit, SEVERITIES, emit, is_confirmed, resolve_run  # noqa: E402
 
-TOOL_VERSION = "1.0.0"
+TOOL_VERSION = "1.0.1"
 MAX_CELL = 200
 MAX_BLOCKED = 50                        # blocked origins listed
 MAX_CANDIDATE_FILES = 200

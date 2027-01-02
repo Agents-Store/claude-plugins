@@ -4,6 +4,6 @@
   "private": true,
   "description": "Pinned MCP Inspector of the deep-qa plugin; installed with npm ci and no install scripts.",
   "dependencies": {
-    "@modelcontextprotocol/inspector": "2.19.0"
+    "@modelcontextprotocol/inspector": "2.21.0"
   }
 }

@@ -341,7 +341,8 @@ class Stub(unittest.TestCase):
         its `onEvent` records the method and never calls `next`."""
         fake = r"""
           const seen = []; let nexted = 0;
-          const win = { __tgLaunch: input.launch, console };
+          const store = {};
+          const win = { __tgLaunch: input.launch, console, sessionStorage: { setItem: (k, v) => { store[k] = v; } } };
           win.window = win; win.tmajs = { sdk: { mockTelegramEnv: function (options) { seen.push(options); } } };
           vm.createContext(win);
           const code = fs.readFileSync(input.file, 'utf8');
@@ -349,12 +350,13 @@ class Stub(unittest.TestCase):
           const options = seen[0];
           options.onEvent({ name: 'web_app_ready', params: undefined }, () => { nexted += 1; });
           options.onEvent({ name: 'web_app_setup_main_button', params: { text: 'x'.repeat(1000), is_visible: true } }, () => { nexted += 1; });
-          say({ count: seen.length, keys: Object.keys(options).sort(), launchParams: options.launchParams, reset: options.resetPostMessage, onEvent: typeof options.onEvent, nexted, calls: win.__tgCalls, error: win.__tgLaunchError || null });"""
+          say({ store, count: seen.length, keys: Object.keys(options).sort(), launchParams: options.launchParams, reset: options.resetPostMessage, onEvent: typeof options.onEvent, nexted, calls: win.__tgCalls, error: win.__tgLaunchError || null });"""
         built = tg_miniapp.build("direct-link", APP, start_param="p")
         launch = built.config["launch"]
         out = node_json(fake, {"launch": launch, "file": str(ASSETS / "launch-env.js")})
         self.assertEqual((out["count"], out["keys"], out["reset"], out["onEvent"]), (1, ["launchParams", "onEvent", "resetPostMessage"], True, "function"))
         self.assertEqual(out["launchParams"], launch["launchParams"])
+        self.assertEqual(out["store"], {"tma.js/launch-params": launch["launchParams"]})                    # the key SDK 4.x reads
         self.assertEqual(out["nexted"], 0)                                                                   # nothing is forwarded to a parent window
         self.assertEqual([c["m"] for c in out["calls"]], ["sdk.web_app_ready", "sdk.web_app_setup_main_button"])
         self.assertLessEqual(len(out["calls"][1]["a"][0]), 203)

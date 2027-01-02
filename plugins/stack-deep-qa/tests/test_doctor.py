@@ -1227,7 +1227,7 @@ class Capabilities(Base):
         self.plan5_installed = tuple(n for n in PLAN5_PINS if n != "inspector")
         missing = self.caps(True, True)["mcp"]
         self.assertEqual(missing["status"], "limited")
-        self.assertIn("inspector 2.19.0", missing["reason"])
+        self.assertIn("inspector 2.21.0", missing["reason"])
         self.assertIn("provision.py install --tool NAME", missing["reason"])
         self.plan5_installed = tuple(n for n in PLAN5_PINS if n != "node")                  # the Inspector runs under the pinned Node: without it the row is not ok either
         self.assertEqual(self.caps(True, True)["mcp"]["status"], "limited")
@@ -1258,8 +1258,8 @@ class Capabilities(Base):
         checks = self.run_doctor()["checks"]
         for row in PLAN5_ROW_IDS:
             self.assertEqual(checks[row]["status"], "ok", row)
-        self.assertIn("pinned inspector 2.19.0 installed", checks["inspector"]["detail"])
-        self.assertIn("pinned tui-test 0.1.1 installed", checks["tui_test"]["detail"])
+        self.assertIn("pinned inspector 2.21.0 installed", checks["inspector"]["detail"])
+        self.assertIn("pinned tui-test 0.1.2 installed", checks["tui_test"]["detail"])
         for row, gone, hint in (("inspector", "inspector", "inspector"), ("inspector", "node", "node"), ("conformance", "debian-slim", "debian-slim"), ("mcp_proxy", "mcp-proxy", "mcp-proxy"),
                                 ("tui_test", "tui-test", "tui-test"), ("bats", "bats-assert", "bats-assert"), ("telethon", "python-slim", "python-slim"),
                                 ("hypothesis", "hypothesis", "hypothesis"), ("tma_node", "tma-node", "tma-node")):

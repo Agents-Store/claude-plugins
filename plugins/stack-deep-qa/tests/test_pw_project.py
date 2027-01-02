@@ -24,8 +24,8 @@ class ProjectCase(unittest.TestCase):
     def setUp(self):
         self.root = make_project(self, {".deep-qa/scope.yml": (PLUGIN / "tests/fixtures/web/scope.yml").read_text()})
         (self.root / ".deep-qa/runs" / RUN).mkdir(parents=True)
-        self.tools = make_project(self, {"web-node/1.65.2/node_modules/.bin/playwright": "",
-                                         "web-node/1.65.2/node_modules/@playwright/test/package.json": "{}"})
+        self.tools = make_project(self, {"web-node/1.66.1/node_modules/.bin/playwright": "",
+                                         "web-node/1.66.1/node_modules/@playwright/test/package.json": "{}"})
         self.env = {"DEEP_QA_TOOLS_DIR": str(self.tools)}
         self.calls = []
 

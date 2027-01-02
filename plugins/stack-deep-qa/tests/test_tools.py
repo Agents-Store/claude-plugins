@@ -594,6 +594,10 @@ class DriverCode(unittest.TestCase):                                            
             self.assertIsNotNone(tools.driver_code_word(argv), argv)
         self.assertEqual(tools.driver_code_word(["playwright-cli", "run-code", "x"]), "run-code")
         self.assertEqual(tools.driver_code_word(["playwright-cli", "shot", "--filename=a.png"]), "--filename=a.png")
+        for option in ("--upstream", "--allow-origin", "--body-file"):                  # `route` options that leave the browser policy (@playwright/cli 0.1.27)
+            for tail in ([option, "value"], [option + "=value"]):
+                self.assertEqual(tools.driver_code_word(["playwright-cli", "route", "**/api/*"] + tail), tail[0], tail)
+        self.assertIsNone(tools.driver_code_word(["playwright-cli", "route", "**/api/*", "--status", "500", "--body", "x"]))
         for argv in (["playwright-cli", "snapshot", "--depth=4"], ["playwright-cli", "eval", "() => 1"],
                      ["playwright-cli", "click", "e12"], ["echo", "run-code"], ["ls", "--filename"], ["nuclei", "--filename", "x"],
                      ["playwright-cli"], []):

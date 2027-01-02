@@ -455,7 +455,7 @@ class PlanFiveRelease(unittest.TestCase):                                       
 
     def test_the_manual_checklist_names_the_four_traps_of_the_new_pins(self):
         text = " ".join(self.checklist().split())
-        for needle in ("the Inspector's npm `latest` tag is v2 today and `v1-latest` is the old line", "the conformance suite is an alpha line", "0.2.0-alpha.12",
+        for needle in ("the Inspector's npm `latest` tag is v2 today and `v1-latest` is the old line", "the conformance suite", "0.2.0", "no `--protocol-era` flag",
                        "tui-test", "Telethon", "archived on GitHub and developed on Codeberg", "peeled commit"):
             self.assertIn(needle, text, needle)
 
@@ -607,7 +607,7 @@ class PlanFiveRelease(unittest.TestCase):                                       
             self.assertEqual(lock[tool]["upstream"], {"kind": "npm", "id": package, "pinned": lock[tool]["version"]}, tool)
 
     def test_the_upstream_sources_were_reviewed_on_the_release_day(self):
-        self.assertIn("reviewed = 2026-12-25", TOML)
+        self.assertGreaterEqual(re.search(r"(?m)^reviewed = (\d{4}-\d{2}-\d{2})$", TOML).group(1), "2026-12-25")      # a later refresh moves the date on
         for source in ("@modelcontextprotocol/inspector", "mcp-proxy", "microsoft/tui-test", "bats-core/bats-core", "bats-core/bats-support", "bats-core/bats-assert", "@tma.js/sdk",
                        "@tma.js/init-data-node"):
             self.assertIn('id = "%s"' % source, TOML, source)
@@ -667,7 +667,7 @@ class PlanFiveRelease(unittest.TestCase):                                       
 
     def test_residual_risks_of_the_relay_the_bridge_and_the_runner_are_listed(self):
         text = " ".join(README.split("### Residual risks")[1].split("\n## ")[0].split())
-        for needle in ("**The MCP conformance suite is an alpha line, and its scenarios are fixture-bound.**", "`not_applicable`", "0.2.0-alpha.12",
+        for needle in ("**The MCP conformance suite's scenarios are fixture-bound.**", "`not_applicable`", "0.2.0",
                        "**The bridge hides what a server asks of its client.**", "elicitation, sampling and roots",
                        "**Probes and fuzz runs execute the target's code inside the runner.**", "A Python CLI fuzzed in-process shares the harness's process and scratch, so it can forge its own result",
                        "**The relay is the one container with a route out, and it says little.**", "`/bot<token>/test/<method>`", "three pinned test-DC addresses",
@@ -777,9 +777,11 @@ class PlanSixRelease(unittest.TestCase):                                        
     def market(self):
         return next(p for p in json.loads((REPO / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))["plugins"] if p["name"] == "stack-deep-qa")
 
-    def test_versions_agree_on_1_0_0(self):
-        self.assertEqual({self.manifest()["version"], self.market()["version"], report.TOOL_VERSION}, {"1.0.0"})
-        self.assertEqual(re.findall(r"(?m)^Release (\d+\.\d+\.\d+)", README.split("## Status")[1]), ["1.0.0"])    # the status line says the same version
+    def test_versions_agree(self):
+        version = self.manifest()["version"]
+        self.assertRegex(version, r"^1\.\d+\.\d+$")
+        self.assertEqual({version, self.market()["version"], report.TOOL_VERSION}, {version})
+        self.assertEqual(re.findall(r"(?m)^Release (\d+\.\d+\.\d+)", README.split("## Status")[1]), [version])    # the status line says the same version
 
     def test_descriptions_say_what_exists_and_no_plan_is_pending(self):
         manifest, market = self.manifest(), self.market()
@@ -899,7 +901,9 @@ class PlanSixRelease(unittest.TestCase):                                        
         order = [LEARNINGS.index(h) for h in ("## 2026-12-25 — calibration of the start limits on five pilots", "## 2026-12-25 — pilot P2:", "## 2026-12-25 — pilot P3:", "## 2026-12-25 — pilot P4:",
                                              "## 2026-12-25 — pilot P5:", self.FIX_HEADING, self.FINAL_HEADING, self.GATES_HEADING)]
         self.assertEqual(order, sorted(order))
-        self.assertEqual(len(re.findall(r"(?m)^## ", LEARNINGS[order[0]:])), 8)                              # nothing else sits between them, and the gates are last
+        self.assertEqual(len(re.findall(r"(?m)^## ", LEARNINGS[order[0]:order[-1]])), 7)                     # nothing else sits between them
+        later = re.findall(r"(?m)^## (\d{4}-\d{2}-\d{2})", LEARNINGS[order[-1]:])[1:]
+        self.assertTrue(all(date > "2026-12-25" for date in later), later)                                  # after the gates only what came after the release
         self.assertIn("## 2026-12-22 — pilot P1:", LEARNINGS)                                              # P1's record was already there
 
     def test_the_fix_lane_section_says_what_a_user_sees_per_surface_and_names_no_pilot(self):
@@ -977,9 +981,9 @@ class PlanSixRelease(unittest.TestCase):                                        
             self.assertNotIn("\n", item)
         self.assertNotRegex(" ".join(items).lower(), r"\bp[1-5]\b|pilot [a-z]")                            # generic words only
 
-    def test_the_status_says_release_1_0_0_and_what_it_rests_on(self):
+    def test_the_status_says_the_release_and_what_it_rests_on(self):
         status = " ".join(README.split("## Status")[1].split("## The surfaces")[0].split())
-        for needle in ("Release 1.0.0", "all six plans are built", "five pilots ran on real projects on rented machines", "the release gates of the spec are recorded in `LEARNINGS.md`",
+        for needle in ("Release " + self.manifest()["version"], "all six plans are built", "five pilots ran on real projects on rented machines", "the release gates of the spec are recorded in `LEARNINGS.md`",
                        "its offline layers", "private adapter", "the live layer is not released"):
             self.assertIn(needle, status, needle)
         self.assertNotIn("Not in the catalogue", status)

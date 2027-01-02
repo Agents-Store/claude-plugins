@@ -102,13 +102,13 @@ Checks
   nuclei            missing  docker not found
   dalfox            missing  docker not found
   egress            missing  docker not found
-  inspector         missing  not installed: inspector 2.19.0, node 24.24.0, debian-slim trixie-slim (provision.py install --tool NAME for each; the human agrees)
-  conformance       missing  not installed: conformance 0.2.0-alpha.12, node 24.24.0, debian-slim trixie-slim (provision.py install --tool NAME for each; the human agrees)
+  inspector         missing  not installed: inspector 2.21.0, node 24.24.0, debian-slim trixie-slim (provision.py install --tool NAME for each; the human agrees)
+  conformance       missing  not installed: conformance 0.2.0, node 24.24.0, debian-slim trixie-slim (provision.py install --tool NAME for each; the human agrees)
   mcp_proxy         missing  not installed: mcp-proxy 6.11.8, node 24.24.0, debian-slim trixie-slim (provision.py install --tool NAME for each; the human agrees)
-  tui_test          missing  not installed: tui-test 0.1.1 (provision.py install --tool NAME for each; the human agrees)
+  tui_test          missing  not installed: tui-test 0.1.2 (provision.py install --tool NAME for each; the human agrees)
   bats              missing  not installed: bats 1.14.0, bats-support 0.3.0, bats-assert 2.2.4, debian-slim trixie-slim (provision.py install --tool NAME for each; the human agrees)
   telethon          missing  not installed: telethon 1.46.0, python-slim 3.12-slim (provision.py install --tool NAME for each; the human agrees)
-  hypothesis        missing  not installed: hypothesis 6.173.2, python-slim 3.12-slim (provision.py install --tool NAME for each; the human agrees)
+  hypothesis        missing  not installed: hypothesis 6.179.0, python-slim 3.12-slim (provision.py install --tool NAME for each; the human agrees)
   tma_node          missing  not installed: tma-node 3.3.0, node 24.24.0, debian-slim trixie-slim (provision.py install --tool NAME for each; the human agrees)
   telegram_creds    ok       TG_TEST_API_ID unset, TG_TEST_API_HASH unset, TG_TEST_BOT_TOKEN unset; for information only: the public test-DC layer is parked, and live Telegram runs through the private add-on
   kvm               missing  KVM not present

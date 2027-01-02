@@ -1,6 +1,6 @@
 # Schemathesis
 
-Schemathesis 4.34.4 (tag `v4.34.4` of `schemathesis/schemathesis`, pinned in `tools.lock.json`) runs from its container
+Schemathesis 4.36.5 (tag `v4.36.5` of `schemathesis/schemathesis`, pinned in `tools.lock.json`) runs from its container
 image, behind the guard at class `active-scan`, against a port of the run's sandbox or a staging host. Source paths below are
 relative to the repository root at that tag.
 
@@ -31,7 +31,7 @@ its schema (`/openapi.json`) and is recorded as `spec_path`, never beside `spec`
 | `--config-file PATH` (before `run`) | a `schemathesis.toml` written in the run folder, only when `--peers` is given | `cli/commands/__init__.py` |
 | `run LOCATION` | the mounted spec, or the base URL plus `--spec-path` | `cli/commands/run/__init__.py` |
 | `-u/--url` | the sandbox's loopback base URL, or the `--target` origin | `cli/options.py` BASE_URL |
-| `--proxy URL` | only for a staging host: `http://qa-<run>-egress:3128`. "Set the proxy for all network requests"; the schema fetch (`schema_request_kwargs`, `proxies`) and every test request take it, so no request leaves outside the proxy | `cli/options.py` `PROXY`; `config/_projects.py` `schema_request_kwargs`, `proxy_for` (read at the tag `v4.34.4`) |
+| `--proxy URL` | only for a staging host: `http://qa-<run>-egress:3128`. "Set the proxy for all network requests"; the schema fetch (`schema_request_kwargs`, `proxies`) and every test request take it, so no request leaves outside the proxy | `cli/options.py` `PROXY`; `config/_projects.py` `schema_request_kwargs`, `proxy_for` (read at the tag `v4.36.5`) |
 | `--report json,ndjson,junit` and `--report-dir /out` | the report files; the NDJSON is the one `api_results.py` reads | `cli/options.py`; `config/_report.py` (`ReportFormat`, files are `<format>-<timestamp>.<ext>`) |
 | `--rate-limit N/m` | `N` is the scope target's requests per second times 60; the slowest covering target wins, the default rate when none covers it (`common.pace_for`: 2 a second is `120/m`, a drafted sandbox rate of 5 is `300/m`, the owner's ceiling of 10 is `600/m`; the same number as the guard's bucket for the target) | `cli/options.py`; `core/rate_limit.py` |
 | `--auth-wfc FILE`, `--auth-wfc-user NAME` | the role's token as an `Authorization` header (the scheme word of the login recipe, Bearer by default) in a private mode-0600 JSON file mounted at `/cfg/auth.json`; the user is `--role` | `cli/options.py`; `docs/guides/auth.md` |
@@ -40,18 +40,18 @@ its schema (`/openapi.json`) and is recorded as `spec_path`, never beside `spec`
 | `--checks` | check names, such as `object_level_authorization` | `cli/options.py`; `docs/reference/checks.md` |
 | `--max-examples`, `--seed` | the size of the run and the seed a replay repeats | `cli/options.py` |
 | `--include-name 'METHOD /path'` | one operation by its path template (the `--operation` option; repeats are de-duplicated, as duplicates are a usage error) | `cli/commands/run/filters.py` (a hidden option, absent from `--help`; accepted by 4.34.4 on a live run) |
-| `--exclude-name 'METHOD /path'` | one operation left out (the `--exclude-operation` option, repeatable; a bad value is exit 2, and naming the same operation in `--operation` is exit 2 too). `invocation.json` records it in `excluded` and the printed line says `excluded` | `cli/commands/run/filters.py` (`_with_filter(by="name", mode="exclude")`, a hidden option, at the tag `v4.34.4`) |
+| `--exclude-name 'METHOD /path'` | one operation left out (the `--exclude-operation` option, repeatable; a bad value is exit 2, and naming the same operation in `--operation` is exit 2 too). `invocation.json` records it in `excluded` and the printed line says `excluded` | `cli/commands/run/filters.py` (`_with_filter(by="name", mode="exclude")`, a hidden option, at the tag `v4.36.5`) |
 | `--exclude-path-regex REGEX` | with `--role` or `--peers`, `(?i)/(log-?out\|sign-?out\|log_out\|sign_out)(/\|$)` by default: a run that holds a session must not log it out half way (every later request would answer 401 and the run would prove little). Standard error says once that the default applied and the line says `excluded: ["default: logout"]`. `--keep-session-routes` turns it off, for a test of the logout route itself | same file (`by="path"`, `modifier="regex"`; the regex is searched in the path) |
 | `--workdir /out` (docker) | a writable working folder under `--read-only`, because TraceCov writes `schema-coverage.html` into the cwd | `Dockerfile`; `docs/guides/coverage.md` |
 
 ## Rulings
 
-- `--include-name` exists at 4.34.4, so no `--include-method` plus `--include-path` fallback is needed. It matches the
+- `--include-name` exists at 4.36.5, so no `--include-method` plus `--include-path` fallback is needed. It matches the
   spec's own path template, and `app_model.norm_path` keeps a named placeholder such as `{orderId}` as written, so a
   candidate's `route` goes back into `--operation` unchanged.
 - The rate-limit flag exists; there is no `--workers` fallback.
 - A role needs no extra mechanism: `--auth-wfc` and `--auth-wfc-user` exist.
-- There is no telemetry or update-check option at 4.34.4 (searched in `src`); `DO_NOT_TRACK=1` is set anyway.
+- There is no telemetry or update-check option at 4.36.5 (searched in `src`); `DO_NOT_TRACK=1` is set anyway.
 - The default report sanitization replaces credential headers with `[Filtered]`; the reader masks every text on top of that.
 
 ## What the reader takes from the NDJSON report
@@ -113,7 +113,7 @@ and `high` otherwise. Candidate ids of these runs differ from those of a run bef
 
 `--service` and `--target` both send the **loopback origin** the container reaches (`http://127.0.0.1:<port>` for the sandbox) as the request's Host. An app that redirects to a canonical host, or that keeps a Host allow-list, therefore answers a redirect or a refusal to every request, and a run of that app proves little. Give `--target` an origin the app accepts (a staging host the scope names), or test a route that does not look at the host, and say in the report which one was done.
 
-Schemathesis 4.34.4 has no progress option and its output is read when it ends, so a run of minutes would print nothing. The wrapper therefore writes `schemathesis still running, N s` to standard error every 60 seconds (`cats` and `hurl` too, with their own name). It is a sign of life, not a progress figure.
+Schemathesis 4.36.5 has no progress option and its output is read when it ends, so a run of minutes would print nothing. The wrapper therefore writes `schemathesis still running, N s` to standard error every 60 seconds (`cats` and `hurl` too, with their own name). It is a sign of life, not a progress figure.
 
 ## The answer tally and `coverage`
 

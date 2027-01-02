@@ -129,7 +129,7 @@ under `tests/fixtures/maestro/` stay as the shapes of a crash and an ANR, which 
   fallback of a private inlined copy is not needed. The environment of the flow (the first command of `commands.json`, `defineVariablesCommand`) holds the plugin's switches
   (`MAESTRO_CLI_NO_ANALYTICS=1`, `MAESTRO_DISABLE_UPDATE_CHECK=true`) and Maestro's own `MAESTRO_FILENAME`, `MAESTRO_DEVICE_UDID`, `MAESTRO_SHARD_ID`, `MAESTRO_SHARD_INDEX`.
 - **The shapes**: `report.xml` is `<testsuites><testsuite name="Test Suite" device="..." tests failures time timestamp><testcase id name classname file time timestamp status>`, `status` is `SUCCESS` or
-  `ERROR`, a failed case has a `<failure>` child (`Assertion is false: ...`, `Unknown error`, or the stack of a `DeviceServerDiedException`); the `device` attribute of the suite holds an error text
+  `ERROR`, a failed case has a `<failure>` child (`Assertion is false: ...`, `Unknown error`, or, for a lost device, one line in 2.14.0 where 2.13.0 wrote the stack of a `DeviceServerDiedException`); the `device` attribute of the suite holds an error text
   (`could not connect to TCP port 5554`: Maestro asks the console through the client). `commands.json` is a list of `{command: {<name>: {...}}, metadata: {status, timestamp, duration, sequenceNumber, depth,
   evaluatedCommand, error?}}`, `status` `COMPLETED` or `FAILED`, the names `defineVariablesCommand`, `applyConfigurationCommand`, `launchAppCommand`, `tapOnElement`, `inputTextCommand`,
   `hideKeyboardCommand`, `assertConditionCommand`. A flow's folder is named by its `name` (the file's stem): `artifacts/<YYYY-MM-DD_HHMMSS>/<name>/{commands.json, manifest.json, logs/maestro.log,

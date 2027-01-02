@@ -1815,7 +1815,7 @@ class DarwinPins(unittest.TestCase):
         self.assertEqual(jdk["assets"]["darwin-arm64"]["path"], jdk["assets"]["linux-x86_64"]["path"])
         self.assertEqual(jdk["bins"]["java"]["darwin-arm64"], "Contents/Home/bin/java")                                                       # a Mac's JDK is a bundle
         maestro = LOCK["tools"]["maestro"]
-        self.assertEqual({k: maestro["assets"][k]["sha256"] for k in self.PLATFORMS}, {k: "ccc536679ed35e3a84b7e9e5c364f2371204c291fb331fec8c00e3e496dda5ff" for k in self.PLATFORMS})
+        self.assertEqual({k: maestro["assets"][k]["sha256"] for k in self.PLATFORMS}, {k: "8ec4d45b57d8fe1cabac5063fba93fe8badd1b0768a01918be2c192b28b96500" for k in self.PLATFORMS})
         self.assertEqual(len({maestro["assets"][k]["url"] for k in self.PLATFORMS}), 1)                                                      # one archive for every platform
         base = {"DEEP_QA_TOOLS_DIR": "/__tools__"}
         self.assertTrue(str(provision.java_home(LOCK, base, "darwin-arm64")).endswith("jdk-17.0.21.1+2/Contents/Home"))

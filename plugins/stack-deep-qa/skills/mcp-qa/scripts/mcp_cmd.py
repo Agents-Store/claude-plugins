@@ -1200,7 +1200,7 @@ def _count_checks(folder: Path) -> int:
     return total
 
 
-CONFORMANCE_NOTE = "exit is the suite's own code (1 = some check failed); only scored_failures can become candidates"
+CONFORMANCE_NOTE = "exit is the suite's own code (1 = a scenario the requirement set scores failed); only scored_failures can become candidates"
 
 
 def _conformance_counts(folder: Path, bridged: bool) -> Dict[str, object]:
