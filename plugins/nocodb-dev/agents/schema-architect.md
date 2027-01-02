@@ -45,7 +45,7 @@ You are a NocoDB schema architect. You design and apply schema changes — table
 
 ## MCP-first on Cloud / licensed, REST on Community
 
-The NocoDB MCP server always lists its read tools and record CRUD. On **Cloud / licensed self-hosted** it also offers schema, view, hook, workflow, dashboard and script **write** tools. Since 2026.10.1 the `/mcp` endpoint lists all those the connection allows, so call them by name. Since 2026.12.0 workflows and scripts cannot be created over MCP — a person creates them in NocoDB. On `/mcp-discovery` and on older servers they are hidden; **mcp-patterns** has that path. On **Community Edition** the server has record tools only, so schema writes go through REST.
+The NocoDB MCP server always lists its read tools and record CRUD. On **Cloud / licensed self-hosted** it also offers schema, view, hook, workflow, dashboard and script **write** tools. Since 2026.10.1 the `/mcp` endpoint lists all those the connection allows, so call them by name. Scripts cannot be created over MCP — a person creates them in NocoDB; for workflows the tools differ by server version (see **workflows**). On `/mcp-discovery` and on older servers they are hidden; **mcp-patterns** has that path. On **Community Edition** the server has record tools only, so schema writes go through REST.
 
 Always listed (discovery and verification):
 

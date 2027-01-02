@@ -11,6 +11,14 @@ Accumulated fixes and discoveries for the `nocodb-dev` plugin. Append entries ch
 **Severity:** Critical / Major / Minor
 ```
 
+## 2027-01-02 — refresh: newer NocoDB servers author workflows with draft tools
+
+**Problem:** The nightly MCP check found the node-level workflow tools and `updateWorkflow` gone and `publishWorkflow` requiring `if_revision`. `workflows`, `mcp-patterns`, `api-reference` and `schema-architect` still taught the node tools, said MCP cannot create a workflow, and that REST cannot author one.
+**Fix:** Described both generations, told apart by the tool list (`putWorkflowDraft` vs `addWorkflowNode`) or by the `workflow-node-types` route, including the `/execute` body change (`trigger_data` to `data`). Added the `runWorkflowDraftSteps` opt-in tool. Removed the seven dropped tools from the MCP snapshot and added `if_revision` to `publishWorkflow`. The bundled specs stay at 2026.12.0.
+**Source:** https://nocodb.com/docs/mcp/automation and https://nocodb.com/docs/apis/workflows (2026-12-26); `swagger-v3.json` on the `develop` branch of nocodb/nocodb.
+**Root cause:** NocoDB changed the workflow API after the 2026.12.0 release.
+**Severity:** Major
+
 ## 2026-12-24 — refresh: NocoDB 2026.12.0 (no workflow or script creation over MCP, GeoData for maps, webhook retries, security upgrade)
 
 **Problem:**
