@@ -60,17 +60,6 @@
       "description": "",
       "inputSchema": {
         "required": [
-          "node",
-          "workflowId"
-        ],
-        "type": "object"
-      },
-      "name": "addWorkflowNode"
-    },
-    {
-      "description": "",
-      "inputSchema": {
-        "required": [
           "aggregations",
           "tableId"
         ],
@@ -110,18 +99,6 @@
         "type": "object"
       },
       "name": "clearRowColoring"
-    },
-    {
-      "description": "",
-      "inputSchema": {
-        "required": [
-          "source",
-          "target",
-          "workflowId"
-        ],
-        "type": "object"
-      },
-      "name": "connectWorkflowNodes"
     },
     {
       "description": "",
@@ -616,29 +593,6 @@
         "type": "object"
       },
       "name": "deleteWorkflow"
-    },
-    {
-      "description": "",
-      "inputSchema": {
-        "required": [
-          "nodeId",
-          "workflowId"
-        ],
-        "type": "object"
-      },
-      "name": "deleteWorkflowNode"
-    },
-    {
-      "description": "",
-      "inputSchema": {
-        "required": [
-          "source",
-          "target",
-          "workflowId"
-        ],
-        "type": "object"
-      },
-      "name": "disconnectWorkflowNodes"
     },
     {
       "description": "",
@@ -1516,6 +1470,7 @@
       "description": "",
       "inputSchema": {
         "required": [
+          "if_revision",
           "workflowId"
         ],
         "type": "object"
@@ -2096,27 +2051,6 @@
       "description": "",
       "inputSchema": {
         "required": [
-          "workflowId"
-        ],
-        "type": "object"
-      },
-      "name": "updateWorkflow"
-    },
-    {
-      "description": "",
-      "inputSchema": {
-        "required": [
-          "nodeId",
-          "workflowId"
-        ],
-        "type": "object"
-      },
-      "name": "updateWorkflowNode"
-    },
-    {
-      "description": "",
-      "inputSchema": {
-        "required": [
           "files"
         ],
         "type": "object"
@@ -2134,17 +2068,6 @@
         "type": "object"
       },
       "name": "upsertRecords"
-    },
-    {
-      "description": "",
-      "inputSchema": {
-        "required": [
-          "nodeId",
-          "workflowId"
-        ],
-        "type": "object"
-      },
-      "name": "validateWorkflowNode"
     },
     {
       "description": "",
