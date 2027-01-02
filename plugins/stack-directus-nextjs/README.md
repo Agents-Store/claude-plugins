@@ -34,9 +34,9 @@ Declared in `plugin.json` and installed together with the stack. They hold the t
 
 ## Prerequisites
 
-- Directus 12, current 12.7.0 (MCP is switched on in Settings → AI). Releases before 12.5.0 have published security advisories
-- Next.js 16, `next@^16.4.5` or later (current 16.5.0); earlier versions have security advisories
-- Node.js 22 or later for the app (`@directus/sdk` 27 requires it). Directus itself needs Node 26 from 12.6.0 if you run it outside its Docker image
+- Directus 12, current 12.8.0 (MCP is switched on in Settings → AI). Releases before 12.7.0 have published security advisories
+- Next.js 16, `next@^16.5.2` or later (current 16.5.3); earlier versions have security advisories
+- Node.js 22 or later for the app (`@directus/sdk` 28 requires it). Directus itself needs Node 26 from 12.6.0 if you run it outside its Docker image
 - Docker, for a local Directus
 
 ## Installation
