@@ -1,5 +1,12 @@
 # LEARNINGS
 
+## 2027-01-02 — refresh: NocoDB replaced its node-level workflow MCP tools
+
+**Problem:** The nightly check failed on the `nocodb` server: seven workflow tools that the test snapshot listed are gone (`addWorkflowNode`, `connectWorkflowNodes`, `deleteWorkflowNode`, `disconnectWorkflowNodes`, `updateWorkflow`, `updateWorkflowNode`, `validateWorkflowNode`), and `publishWorkflow` now requires `if_revision`. NocoDB's MCP docs mark this as a breaking change: draft tools replace the node tools.
+**Fix:** The snapshot was edited by hand from the nightly report, not re-taken. No skill, agent or template here named those tools, so their text is unchanged. Checked with no other change needed: the n8n 3.7.7–3.7.9 bug fixes and the `queryRecords` paging and filter parameters. `[upstream]` pinned to n8n 3.7.9.
+**Source:** https://nocodb.com/docs/mcp/automation ; https://github.com/n8n-io/n8n/releases/tag/n8n%403.7.9 (both read 2027-01-02)
+**Severity:** Minor
+
 ## 2026-12-26 — refresh: narrower private-network setting for NocoDB webhooks
 
 **Problem:** `nocodb-to-n8n` offered only `NC_WEBHOOK_ALLOW_PRIVATE_NETWORK=true` for a self-hosted NocoDB that calls n8n on a private network. That switch turns the address check off for every webhook. NocoDB 2026.12.0 added `NC_SSRF_ALLOWED_CIDRS`, which opens only the named ranges and keeps cloud metadata addresses refused. The same release dropped `createScript`, `createWorkflow`, `duplicateScript` and `duplicateWorkflow` from the MCP server, so the test snapshot still listed four tools that no longer exist.
