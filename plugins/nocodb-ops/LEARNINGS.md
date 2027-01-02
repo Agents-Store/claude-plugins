@@ -1,5 +1,12 @@
 # LEARNINGS.md
 
+## 2027-01-02 — refresh: link writes, `groupByRecords` sort, workflow tools replaced over MCP
+
+**Problem:** The nightly MCP check found the seven node-level workflow tools gone and `publishWorkflow` requiring `if_revision`. The plugin names none of those tools, but its MCP snapshot did. The same docs revision shows that link calls are now capped at 1,000 links and saved as a whole, and that `groupByRecords` can sort by `count`; the plugin mentioned neither. One line in cli-reference said MCP cannot upload attachments, while `uploadAttachment` exists.
+**Fix:** Added the link-call rules (marked as newer than 2026.12.0) and the `count` sort to mcp-patterns, narrowed the attachment sentence, and removed the seven tools from the snapshot with `if_revision` added to `publishWorkflow` (edited by hand from the nightly report, not re-taken). `[upstream]` stays at 2026.12.0, the latest release.
+**Source:** https://nocodb.com/docs/mcp/automation (2026-12-26); https://nocodb.com/docs/mcp/records (2026-12-22); `packages/nocodb/src/mcp/mcp.service.ts` on the `develop` branch of nocodb/nocodb (2027-01-02).
+**Severity:** Minor
+
 ## 2026-12-24 — refresh: NocoDB 2026.12.0 (delete confirmation, attachment limits, API tokens shown once, security upgrade)
 
 **Problem:** NocoDB 2026.12.0 changed behaviour the plugin did not mention: `deleteRecords` over MCP asks for confirmation above 10 records, `readAttachment` takes at most 10 files, API tokens are stored hashed, webhooks have a body limit and skip the outbound proxy, and `createScript`, `createWorkflow`, `duplicateScript`, `duplicateWorkflow` left the MCP server. Older errors: `create-view` mapped a Map view by a Geometry column (it takes GeoData), two files still said view tools need `listTools` / `callTool`, the marketplace description said the same, and the token menu paths were old.
