@@ -52,3 +52,10 @@ Accumulated fixes and discoveries for this plugin. Format:
 **Fix:** `cli-recipes` documents email recipients, `--dry-run`, JSON output on writes and the `assign` fixes and requires v0.8.1; `setup`, `troubleshoot`, the triage scenario and the agent follow. The API guides describe the v4.21.0 behaviour; the upgrade target is v4.21.0. Exports cover resolved contacts only, and agent and team are assigned in two requests. Vendored specs stay the v4.20.1 files. Source: release notes v4.21.0 and CLI v0.8.0/v0.8.1, `docs/release-notes/export-api-deprecations.md`, the controllers and services at v4.21.0 (github.com/chatwoot/chatwoot, github.com/chatwoot/cli).
 **Root cause:** New releases on 2026-12-17 and 2026-12-24; the export and assignment statements had not been checked against the server code.
 **Severity:** Major
+
+## 2026-12-31 — refresh: CLI v0.9.0, daily update check, snooze dates, upstream skill approvals
+
+**Problem:** The CLI text named v0.8.1 as the newest release it knew, did not say that the CLI now contacts GitHub to look for updates, gave `snooze --until` without saying that a date with no offset is UTC, and pointed to the upstream agent skill without saying that it now asks for approval on fewer writes than this plugin.
+**Fix:** `cli-recipes` and `setup` name v0.9.0, describe the daily check and `CHATWOOT_NO_UPDATE_CHECK=1`, and say where the upstream skill differs; `cli-recipes` gives the date formats and the UTC rule. This plugin still asks before every write. The minimum CLI version stays v0.8.1. Source: release notes CLI v0.8.2 and v0.9.0, the v0.8.1...v0.9.0 comparison and the `--help` output of the v0.9.0 binary (github.com/chatwoot/cli).
+**Root cause:** Two CLI releases on 2026-12-26. Date parsing is the same as in v0.8.1; v0.8.2 is where the help started to state it.
+**Severity:** Minor
