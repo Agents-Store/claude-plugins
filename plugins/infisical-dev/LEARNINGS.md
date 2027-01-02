@@ -10,6 +10,13 @@ Accumulated fixes and discoveries for the Infisical CLI plugin. Newest first.
 **Severity:** Critical / Major / Minor
 -->
 
+## 2027-01-01 — refresh: CLI 0.46.5, `infisical kms` exists and `kmip` moved under it
+
+**Problem:** the plugin said `infisical kms` is not a command and KMS is API/UI only, and taught the KMIP server as `infisical kmip start` / `kmip systemd install`. Both are outdated from CLI 0.46.5.
+**Fix:** `cli-reference` and the agent name `kms` (`projects`, `keys`, `kmip`), the new `kms kmip install|uninstall` forms and the hidden legacy `kmip` ones; `kms` commands do not read the instance from the project config file; `troubleshoot` has a row for the older binary.
+**Source:** https://github.com/Infisical/cli/releases/tag/v0.46.5 and https://github.com/Infisical/cli/pull/572, source diff v0.45.22...v0.46.5, `--help` of the 0.46.5 release binary (read 2027-01-01).
+**Severity:** Major
+
 ## 2026-12-15 — refresh: CLI 0.46.00, `login status` with an unreadable keyring
 
 **Problem:** the plugin was aligned with CLI 0.45.19. It did not say that `infisical login status` behaves differently from 0.46.00 when the system keyring cannot be read while a token session exists: older releases exit with the keyring error, newer ones report the session and warn.

@@ -4,7 +4,7 @@ Complete **Infisical CLI** coverage for Claude Code — a Technology (dev) plugi
 
 ## What it covers
 
-The Infisical CLI retrieves, modifies, exports, and **injects secrets into any process** as environment variables — plus scans code for leaked secrets, runs the Infisical Agent, and keeps several login profiles for multi-organization work. This plugin gives Claude accurate, task-oriented knowledge of that surface, checked against CLI 0.46.00. Examples use the `infisical secrets-manager` commands (CLI >= 0.45.2); the older `infisical run` / `secrets` / `export` forms keep working.
+The Infisical CLI retrieves, modifies, exports, and **injects secrets into any process** as environment variables — plus scans code for leaked secrets, runs the Infisical Agent, and keeps several login profiles for multi-organization work. This plugin gives Claude accurate, task-oriented knowledge of that surface, checked against CLI 0.46.5. Examples use the `infisical secrets-manager` commands (CLI >= 0.45.2); the older `infisical run` / `secrets` / `export` forms keep working.
 
 ## Skills
 
@@ -14,7 +14,7 @@ The Infisical CLI retrieves, modifies, exports, and **injects secrets into any p
 | `cli-recipes` | Everyday workflows: `init`, `secrets-manager run`, secrets (CRUD + folders), export, dynamic-secret leases |
 | `secret-scanning` | `infisical scan`, git-history/staged scans, pre-commit hooks, custom rules, baselines, `.infisicalignore` |
 | `ci-cd-auth` | Machine-identity auth (Universal Auth, Kubernetes, AWS/GCP/Azure, OIDC), Docker & pipeline injection, `bootstrap` |
-| `cli-reference` | Command / flag / environment-variable reference, including `agent`, `gateway`, `relay`, `proxy`, `pam`, `kmip`, `cert-manager` and `agent-vault` (manual-load only) |
+| `cli-reference` | Command / flag / environment-variable reference, including `agent`, `gateway`, `relay`, `proxy`, `pam`, `kms`, `cert-manager` and `agent-vault` (manual-load only) |
 | `troubleshoot` | Keyring/login failures, self-hosted/domain issues, token scope errors, missing secrets |
 
 ## Agent
