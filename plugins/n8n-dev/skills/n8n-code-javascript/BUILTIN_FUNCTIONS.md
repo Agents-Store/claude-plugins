@@ -47,7 +47,7 @@ n8n's source comment explains why: *"these rely on checking the credentials from
 const crypto = require('crypto');
 ```
 
-Built-in modules need `N8N_RUNNERS_ALLOWED_BUILT_IN_MODULES` (or legacy `NODE_FUNCTION_ALLOW_BUILTIN`) set to `*` or a comma-list including `crypto`. External npm packages need `N8N_RUNNERS_ALLOWED_EXTERNAL_MODULES` plus the package being installed in the runner image. On default installs neither is set — `require()` throws.
+Built-in modules need `NODE_FUNCTION_ALLOW_BUILTIN` set to `*` or a comma-list including the module. External npm packages need `NODE_FUNCTION_ALLOW_EXTERNAL` plus the package installed in the runner image. Where the allowlist lives depends on the runner mode: in **internal** mode (the default, deprecated since n8n 3.0) they are env vars on n8n and unset by default, so every `require()` throws; in **external** mode (an `n8nio/runners` sidecar) they are `env-overrides` in the sidecar's `/etc/n8n-task-runners.json`, and the stock image allows `crypto` and `moment` only. You can't tell the mode from inside the node, so treat `require()` as unavailable unless the user confirms otherwise.
 
 `Buffer` and `URL` are globals (not `require`'d), so they always work.
 
@@ -61,7 +61,7 @@ Built-in modules need `N8N_RUNNERS_ALLOWED_BUILT_IN_MODULES` (or legacy `NODE_FU
 
 ## 1. this.helpers.httpRequest() - HTTP Requests
 
-Make HTTP requests directly from Code nodes without using HTTP Request node. The accessor is `this.helpers.httpRequest()` — the bare `$helpers` global is undefined in the task-runner sandbox and throws `ReferenceError: $helpers is not defined`. For non-trivial calls (pagination, retries, credentials) prefer the HTTP Request node.
+Call an API from inside Code logic, for example one lookup per step of a recursive algorithm. A plain API call, paging, retries or credentials belong in the HTTP Request node. The accessor is `this.helpers.httpRequest()` — the bare `$helpers` global is undefined in the task-runner sandbox and throws `ReferenceError: $helpers is not defined`. For non-trivial calls (pagination, retries, credentials) prefer the HTTP Request node.
 
 ### Basic Usage
 
@@ -743,7 +743,7 @@ return [{
 
 ### crypto Module
 
-> **Gated**: `require('crypto')` only works if `N8N_RUNNERS_ALLOWED_BUILT_IN_MODULES` (or legacy `NODE_FUNCTION_ALLOW_BUILTIN`) includes `crypto` (or is `*`). On default installs it throws "Cannot find module 'crypto'". For hashing you control, prefer doing it before reaching the Code node, or — if you must — verify your instance's config first.
+> **Gated**: `require('crypto')` only works if `NODE_FUNCTION_ALLOW_BUILTIN` includes `crypto` (or is `*`). On an internal-mode install (the default) it throws "Cannot find module 'crypto'"; the stock external `n8nio/runners` sidecar does allow `crypto`. For hashing, HMAC, signing or UUIDs use the **Crypto node** instead (typeVersion 2; HMAC and signing secrets come from a `crypto` credential) — no allowlist needed. Use `require('crypto')` only for what the Crypto node can't do, and only after confirming the instance allows it.
 
 ```javascript
 const crypto = require('crypto');
@@ -806,7 +806,7 @@ return [{
 
 ## What's NOT Available
 
-**External npm packages are NOT available** (unless explicitly allowlisted via `N8N_RUNNERS_ALLOWED_EXTERNAL_MODULES` *and* installed in the runner image — rare):
+**External npm packages are NOT available** (unless explicitly allowlisted via `NODE_FUNCTION_ALLOW_EXTERNAL` *and* installed in the runner image — rare):
 - ❌ axios
 - ❌ lodash
 - ❌ moment (use DateTime/Luxon instead)
@@ -819,19 +819,19 @@ return [{
 
 **Conditionally blocked** (depends on instance config):
 - ⚠️ `$env.*` — blocked when `N8N_BLOCK_ENV_ACCESS_IN_NODE=true`
-- ⚠️ `require('crypto')` / `require('fs')` / etc. — blocked unless `N8N_RUNNERS_ALLOWED_BUILT_IN_MODULES` includes them
+- ⚠️ `require('crypto')` / `require('fs')` / etc. — blocked unless `NODE_FUNCTION_ALLOW_BUILTIN` includes them
 
 **Workarounds**:
 - HTTP with auth → HTTP Request node with credential attached, or sub-workflow pattern
 - Secrets → arrive as data from an upstream HTTP Request / credential-aware node
-- Hashing/crypto → do it in a service the workflow calls, or get your instance config updated
+- Hashing/crypto → the Crypto node (hash, HMAC, sign, UUID), no allowlist needed
 
 ---
 
 ## Summary
 
 **Most Useful Built-ins**:
-1. **this.helpers.httpRequest()** - API calls without HTTP Request node (the bare `$helpers` global is undefined)
+1. **this.helpers.httpRequest()** - API calls inside Code logic; a plain call belongs in the HTTP Request node (the bare `$helpers` global is undefined)
 2. **DateTime** - Professional date/time handling
 3. **$jmespath()** - Complex JSON queries
 4. **Math, JSON, Object, Array** - Standard JavaScript utilities
@@ -839,9 +839,9 @@ return [{
 **Common Patterns**:
 - API calls: Use this.helpers.httpRequest() (or, preferably, the HTTP Request node)
 - Date operations: Use DateTime (Luxon)
-- Data filtering: Use $jmespath() or JavaScript .filter()
+- Data filtering: a Filter node before the Code node; inside Code, $jmespath() or .filter()
 - Persistent data: Use $getWorkflowStaticData()
-- Hashing: Use crypto module
+- Hashing: the Crypto node; `require('crypto')` only if allowlisted
 
 **See Also**:
 - [SKILL.md](SKILL.md) - Overview

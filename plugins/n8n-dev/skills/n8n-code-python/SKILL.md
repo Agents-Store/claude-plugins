@@ -1,6 +1,6 @@
 ---
 name: n8n-code-python
-description: Write Python in n8n Code nodes (native Python, `language` pythonNative, n8n 2.x). Use when the user explicitly wants Python in a Code node, when migrating old Pyodide/"Python (Beta)" code that used _input/_json/_node/_now, or when a Python Code node fails with NameError, "Security violations detected", "Import of standard library module … is disallowed", "__build_class__ not found", "A 'json' property isn't a dictionary", or "Python runner unavailable". Covers the only two variables (_items/_item), dict-only access, imports blocked by default, the sandbox's denied builtins, accepted return shapes, and how errors interact with onError. JavaScript is the default for Code nodes — native Python has no n8n helpers and, by default, no imports. EXCEPTION — for Python in the AI-agent-callable Custom Code Tool (@n8n/n8n-nodes-langchain.toolCode), use the n8n-code-tool skill instead (input is _query, return must be a string).
+description: Write Python in n8n Code nodes (native Python, `language` pythonNative, n8n ≥ 2.0 incl. 3.x). Use when the user explicitly wants Python in a Code node, when migrating old Pyodide/"Python (Beta)" code that used _input/_json/_node/_now, or when a Python Code node fails with NameError, "Security violations detected", "Import of standard library module … is disallowed", "__build_class__ not found", "A 'json' property isn't a dictionary", or "Python runner unavailable". Covers the only two variables (_items/_item), dict-only access, imports blocked by default, the sandbox's denied builtins, accepted return shapes, and how errors interact with onError. JavaScript is the default for Code nodes — native Python has no n8n helpers and, by default, no imports. EXCEPTION — for Python in the AI-agent-callable Custom Code Tool (@n8n/n8n-nodes-langchain.toolCode), use the n8n-code-tool skill instead (input is _query, return must be a string).
 ---
 
 # Python Code Node (native)
@@ -97,7 +97,7 @@ Line 1: Import of standard library module 'json' is disallowed. Allowed stdlib m
   one-line test node `import json` + `return [{"json": {"ok": True}}]`, or ask the user. Never
   assume.
 - Without imports: parse JSON strings upstream (`{{ JSON.parse($json.payload) }}` in Edit Fields).
-  Do date math in expressions (Luxon) or JS. ISO-8601 strings still compare and sort correctly as
+  Do date math with the Date & Time node or Luxon in an expression. ISO-8601 strings still compare and sort correctly as
   plain strings. Use the Crypto node for hashing.
 - `requests`, `pandas` and `numpy` are never available unless the admin built a custom runner
   image. Use the HTTP Request node for HTTP.
