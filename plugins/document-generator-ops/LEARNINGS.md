@@ -35,3 +35,10 @@
 **Fix:** `package.json` and `package-lock.json` moved to Playwright 1.66.0. The release's one breaking change (`locator.waitForFunction()` now awaits a promise returned by its predicate) and its other additions (test-runner retries, project web servers, `locateOnlyVisible`, MP4 screencasts) do not touch the generators, which use only `chromium.launch`, `page.setContent`, `page.evaluate` and `page.pdf`. As with every Playwright minor, the new version needs its own Chromium build: `check_deps.js` reports it as missing and lists `npx playwright install chromium`.
 **Source:** Playwright 1.66.0 release notes and the npm registry (checked 2026-12-10).
 **Severity:** Minor
+
+## 2027-01-01 — refresh: docx 9.24, pdfkit 0.22, Playwright 1.66.1, real Node floor (3.1.11)
+
+**Problem:** The lock trailed upstream: docx 9.16.2 (latest 9.24.0), pdfkit 0.21.0 (0.22.0), Playwright 1.66.0 (1.66.1). The declared Node floor (20.16+ or 22.3+) was too low: pdfkit loads ES modules through `require()`, so on Node 20.16-20.18 and 22.3-22.11 `engine: "pdfkit"` failed with `ERR_REQUIRE_ESM` while `check_deps.js` reported `ready: true` (same with pdfkit 0.21.0).
+**Fix:** Lock and `package.json` moved to the current releases. `engines`, `check_deps.js` and the agent doc now say Node 20.19+ (not 21) or 22.12+, checked by loading the libraries on 20.18.3, 20.19.0, 22.11.0 and 22.12.0. The generators need no code change: every JSON example in the skills renders. One visible difference: since docx 9.19.0 a single line break inside a text run is a real line break in Word (before, it showed as a space), so lettered lists in contract clauses now stay on separate lines. Playwright 1.66.1 ships a new Chromium build even though it is a patch release: `check_deps.js` reports it as missing and lists `npx playwright install chromium`.
+**Source:** https://github.com/dolanmiu/docx/releases (9.17.0-9.24.0), https://github.com/foliojs/pdfkit/blob/master/CHANGELOG.md (0.22.0), https://github.com/microsoft/playwright/releases/tag/v1.66.1, the `engines` fields in the npm registry (checked 2027-01-01).
+**Severity:** Minor
