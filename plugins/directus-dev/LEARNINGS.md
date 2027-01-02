@@ -65,3 +65,11 @@
 **Source:** https://github.com/directus/directus/releases (v12.5.0 to v12.7.0), the MCP tool code under `api/src/ai/` at tag `v12.7.0`, and calls against a throwaway Directus 12.7.0 on PostgreSQL; SDK snippets type-checked and partly run with `@directus/sdk` 27.2.0.
 **Root cause:** The MCP examples had never been replayed against a live server.
 **Severity:** Critical
+
+## 2026-12-30 — refresh: Directus 12.8.0, @directus/sdk 28.0.0, one MCP tool fewer
+
+**Problem:** 12.8.0 removed the `system-prompt` MCP tool, which the skills, a command and the assistant told the model to call first. It also turned MCP OAuth on by default, rejects `/mcp` requests that do not accept both `application/json` and `text/event-stream`, marks license-deactivated collections and flows `inactive-license`, and runs flow item operations on `directus_*` collections with the API's side effects.
+**Fix:** The plugin now lists 11 tools and starts with `schema` (`system-prompt` only where a pre-12.8.0 server lists it); OAuth, `406`, license status and flow behaviour are documented; versions moved to 12.8.0 and SDK 28. The mcp-tools eval no longer expects `system-prompt`.
+**Source:** https://github.com/directus/directus/releases/tag/v12.8.0, the code at that tag, a throwaway 12.8.0 instance (tool list, `system-prompt`, `406`, OAuth defaults) and `tsc --strict` on the SDK snippets with 27.2.0 and 28.0.0.
+**Root cause:** Service change.
+**Severity:** Major

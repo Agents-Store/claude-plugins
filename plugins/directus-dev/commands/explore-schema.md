@@ -9,7 +9,7 @@ Explore the Directus data model.
 
 ## Process
 
-1. If this is the first call in the session, call `system-prompt` tool first (no params)
+1. If this is the first call in the session and a `system-prompt` tool is listed (servers before 12.8.0), call it first (no params)
 
 2. **No argument provided:**
    - Call `schema` tool with no parameters (discovery mode)
