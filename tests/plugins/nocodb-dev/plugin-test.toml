@@ -7,7 +7,7 @@ snapshot = "names"
 # (0.301.x) — the version is driven only by the GitHub release. The official nocodb.sh script lives in nocodb/agent-skills and is not vendored.
 # No vendored paths: skip_paths is empty.
 [upstream]
-reviewed = 2026-12-24
+reviewed = 2027-01-02
 skip_paths = []
 [[upstream.source]]
 kind = "github-release"
